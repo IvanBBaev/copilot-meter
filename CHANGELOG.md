@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Warning lamps left of the amount in the status bar: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. Each has its own tooltip; turn them off with `copilotMeter.statusBarLamps`.
+- The lamp glyphs ship as a small icon font, built by `scripts/build-icons.py`.
+
 ## 0.4.0
 
 - Prepared for public release on the VS Code Marketplace and npm (GPL-3.0).

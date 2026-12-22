@@ -139,6 +139,7 @@ function activate(context) {
   }
   let cfg = readConfig();
   let item = createItem();
+  let lamps = createLamps();
   /** @type {NodeJS.Timeout | undefined} */
   let timer;
   /** @type {vscode.WebviewPanel | undefined} */
@@ -183,6 +184,88 @@ function activate(context) {
     return it;
   }
 
+  /**
+   * Warning lamps left of the amount. Each is its own item because a status bar item has one colour.
+   * Priorities sit just above the amount's, so the lamps stay directly to its left.
+   */
+  function createLamps() {
+    /** @param {string} id @param {number} offset @param {string} name */
+    const lamp = (id, offset, name) => {
+      const it = vscode.window.createStatusBarItem(`copilotMeter.lamp.${id}`, vscode.StatusBarAlignment.Right, cfg.statusBarPriority + offset);
+      it.name = `Copilot Spend Guard: ${name}`;
+      it.command = 'copilotMeter.showDetails';
+      return it;
+    };
+    return {
+      budget: lamp('budget', 0.0004, 'budget'),
+      effort: lamp('effort', 0.0003, 'expensive settings'),
+      stop: lamp('stop', 0.0002, 'hard stops'),
+      live: lamp('live', 0.0001, 'live session'),
+    };
+  }
+
+  const LAMP_COLORS = {
+    ok: new vscode.ThemeColor('charts.green'),
+    warning: new vscode.ThemeColor('charts.yellow'),
+    error: new vscode.ThemeColor('charts.red'),
+    live: new vscode.ThemeColor('charts.blue'),
+    off: new vscode.ThemeColor('disabledForeground'),
+  };
+
+  /**
+   * @param {vscode.StatusBarItem} it
+   * @param {string} icon
+   * @param {vscode.ThemeColor | undefined} color
+   * @param {string} tip
+   */
+  function setLamp(it, icon, color, tip) {
+    it.text = `$(${icon})`;
+    it.color = color;
+    it.tooltip = tip;
+    it.show();
+  }
+
+  function hideLamps() {
+    for (const it of Object.values(lamps)) it.hide();
+  }
+
+  /**
+   * @param {import('./usage').Summary} summary
+   * @param {import('./usage').Status} status
+   * @param {boolean} live
+   */
+  function updateLamps(summary, status, live) {
+    if (!cfg.statusBarLamps) return hideLamps();
+    const last = live ? summary.lastSession : null;
+
+    setLamp(lamps.budget, 'spend-guard-dollar', LAMP_COLORS[status.level === 'error' ? 'error' : status.level === 'warning' ? 'warning' : 'ok'],
+      `Budget: ${int.format(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${int.format(status.dayPct)}% of today's share`);
+
+    const costly = [];
+    if (last && last.effort === 'max') costly.push('reasoning effort is max, the most expensive setting');
+    if (last && cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens) costly.push(`context is ${tokens(last.contextTokens)} tokens per call`);
+    setLamp(lamps.effort, 'spend-guard-warning', costly.length ? LAMP_COLORS.warning : LAMP_COLORS.off,
+      costly.length ? `Live session: ${costly.join('; ')}` : 'No expensive settings in the live session');
+
+    const paused = pausedUntil() * 1000 > Date.now();
+    const reached = [];
+    if (cfg.hardStopEnabled) {
+      if (last && cfg.hardStopSessionCredits > 0 && last.credits >= cfg.hardStopSessionCredits) reached.push('session');
+      if (cfg.hardStopDailyCredits > 0 && summary.dayCredits >= cfg.hardStopDailyCredits) reached.push('daily');
+      if (cfg.hardStopMonthlyCredits > 0 && summary.monthCredits >= cfg.hardStopMonthlyCredits) reached.push('monthly');
+      if (last && cfg.hardStopMaxEffort && last.effort === 'max') reached.push('max effort');
+    }
+    setLamp(lamps.stop, 'spend-guard-stop',
+      !cfg.hardStopEnabled ? LAMP_COLORS.off : paused ? LAMP_COLORS.warning : reached.length ? LAMP_COLORS.error : undefined,
+      !cfg.hardStopEnabled ? 'Hard stops are off'
+        : paused ? `Hard stops paused until ${new Date(pausedUntil() * 1000).toLocaleTimeString()}`
+          : reached.length ? `Hard stop reached (${reached.join(', ')}): Copilot CLI asks before the next tool call`
+            : 'Hard stops are armed');
+
+    setLamp(lamps.live, 'spend-guard-clock', last ? LAMP_COLORS.live : LAMP_COLORS.off,
+      last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls` : 'No Copilot CLI session running');
+  }
+
   async function refresh() {
     if (refreshing) return;
     refreshing = true;
@@ -191,6 +274,7 @@ function activate(context) {
         item.text = '$—';
         item.tooltip = `Copilot CLI session store not found: ${cfg.dbPath}`;
         item.backgroundColor = undefined;
+        hideLamps();
         return;
       }
       const summary = await getSummary(cfg.dbPath, history(), queryOpts());
@@ -209,7 +293,7 @@ function activate(context) {
       const second = cfg.statusBarSecondPeriod !== 'none' && cfg.statusBarSecondPeriod !== cfg.statusBarPeriod
         ? `${usd(byPeriod[cfg.statusBarSecondPeriod] ?? 0, cfg, true)} · `
         : '';
-      item.text = `${live && cfg.showLiveIndicator ? '$(pulse) ' : ''}${second}${usd(byPeriod[cfg.statusBarPeriod] ?? summary.monthCredits, cfg, true)}`;
+      item.text = `${live && cfg.showLiveIndicator && !cfg.statusBarLamps ? '$(pulse) ' : ''}${second}${usd(byPeriod[cfg.statusBarPeriod] ?? summary.monthCredits, cfg, true)}`;
       item.backgroundColor =
         status.level === 'error'
           ? new vscode.ThemeColor('statusBarItem.errorBackground')
@@ -217,6 +301,7 @@ function activate(context) {
             ? new vscode.ThemeColor('statusBarItem.warningBackground')
             : undefined;
       item.tooltip = tooltip(summary, status, live);
+      updateLamps(summary, status, live);
 
       if (cfg.notifyThresholds) notifyThresholds(summary, status);
       if (live && last) warnAboutSession(last);
@@ -224,6 +309,7 @@ function activate(context) {
       item.text = '$ ⚠';
       item.tooltip = `Copilot Spend Guard: ${err instanceof Error ? err.message : String(err)}`;
       item.backgroundColor = undefined;
+      hideLamps();
     } finally {
       refreshing = false;
     }
@@ -369,6 +455,8 @@ function activate(context) {
       if (cfg.statusBarPriority !== prevPriority) {
         item.dispose();
         item = createItem();
+        for (const it of Object.values(lamps)) it.dispose();
+        lamps = createLamps();
       }
       writeHookConfig(cfg, pausedUntil());
       schedule();
@@ -376,7 +464,7 @@ function activate(context) {
       if (panel) renderSafe(panel);
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
-    { dispose: () => { if (timer) clearInterval(timer); if (historyTimer) clearInterval(historyTimer); item.dispose(); } }
+    { dispose: () => { if (timer) clearInterval(timer); if (historyTimer) clearInterval(historyTimer); item.dispose(); for (const it of Object.values(lamps)) it.dispose(); } }
   );
 
   schedule();

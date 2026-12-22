@@ -2,7 +2,7 @@
   "name": "copilot-meter",
   "displayName": "Copilot Spend Guard",
   "description": "See what GitHub Copilot CLI costs you in dollars, next to the Copilot icon, with budget alerts, opt-in hard stops and a full usage breakdown. Not affiliated with GitHub or Microsoft.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "ivanbbaev",
   "author": "Ivan Baev",
   "license": "GPL-3.0-only",
@@ -58,6 +58,7 @@
     "settings.js",
     "extension.js",
     "images/icon.png",
+    "images/icons.woff",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -175,6 +176,11 @@
           "default": 100,
           "description": "Percent of the chosen budget at which the item turns red.",
           "minimum": 1
+        },
+        "copilotMeter.statusBarLamps": {
+          "type": "boolean",
+          "default": true,
+          "description": "Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. Replaces the pulse icon."
         },
         "copilotMeter.showLiveIndicator": {
           "type": "boolean",
@@ -319,6 +325,36 @@
           "type": "string",
           "default": "",
           "description": "Path to the Copilot CLI session-store.db. Empty uses $COPILOT_HOME or ~/.copilot."
+        }
+      }
+    },
+    "icons": {
+      "spend-guard-dollar": {
+        "description": "Copilot Spend Guard: budget lamp",
+        "default": {
+          "fontPath": "./images/icons.woff",
+          "fontCharacter": "\\E001"
+        }
+      },
+      "spend-guard-warning": {
+        "description": "Copilot Spend Guard: expensive settings lamp",
+        "default": {
+          "fontPath": "./images/icons.woff",
+          "fontCharacter": "\\E002"
+        }
+      },
+      "spend-guard-stop": {
+        "description": "Copilot Spend Guard: hard stop lamp",
+        "default": {
+          "fontPath": "./images/icons.woff",
+          "fontCharacter": "\\E003"
+        }
+      },
+      "spend-guard-clock": {
+        "description": "Copilot Spend Guard: live session lamp",
+        "default": {
+          "fontPath": "./images/icons.woff",
+          "fontCharacter": "\\E004"
         }
       }
     }
