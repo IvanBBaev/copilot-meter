@@ -177,3 +177,28 @@ test('the initiator breakdown combines missing and empty labels before averaging
     { initiator: 'user', calls: 1, credits: 1, avgContext: 40 },
   ]);
 });
+
+test('top session prompts and files respect the selected period across midnight', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu) VALUES
+      (1, 'sample', '2001-01-02T03:04:05Z', 2000000000),
+      (2, 'sample', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1000000000);
+    INSERT INTO turns VALUES ('sample', 0, 'old', '2001-01-02 03:04:05'),
+      ('sample', 1, 'new', datetime('now')), ('sample', 2, '', datetime('now'));
+    INSERT INTO session_files VALUES ('sample', 'edit', '2001-01-02 03:04:05'),
+      ('sample', 'edit', datetime('now'));
+  ` });
+  for (const period of /** @type {const} */ (['today', 'all'])) {
+    const details = await getDetails(f.dbPath, period, f.outPath);
+    const session = details.topSessions[0];
+    const expected = period === 'today' ? 1 : 2;
+    assert.equal(session.calls, expected);
+    assert.equal(session.prompts, expected);
+    assert.equal(session.files, expected);
+    assert.equal(session.prompts, details.totals.prompts);
+    assert.equal(session.files, details.files[0].files);
+  }
+});

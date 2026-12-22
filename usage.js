@@ -314,10 +314,12 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
                MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt, MAX(e.input_tokens) AS maxContext
         FROM ${E} GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, s.summary AS summary, s.cwd AS cwd, s.branch AS branch,
-        (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> '') AS prompts,
-        (SELECT COUNT(*) FROM session_files f WHERE f.session_id = top.id) AS files,
+        (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> ''
+          AND replace(t.timestamp, ' ', 'T') >= p.s) AS prompts,
+        (SELECT COUNT(*) FROM session_files f WHERE f.session_id = top.id
+          AND replace(f.first_seen_at, ' ', 'T') >= p.s) AS files,
         (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id ORDER BY x.created_at DESC LIMIT 1) AS effort
-      FROM top LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`),
+      FROM top CROSS JOIN p LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`),
     q(`WITH ${P}, top AS (
         SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
                MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
