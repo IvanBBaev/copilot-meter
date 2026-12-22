@@ -10,17 +10,24 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
+const { runQuery, getSummary, getDetails, computeStatus, toBudget, PERIOD_LABELS } = require('./usage');
+const { getComparison } = require('./compare');
 const { buildHistory } = require('./history');
 const db = require('./db');
 const paths = require('./paths');
-const { SETTINGS, validateSetting, reconcileSettings } = require('./settings');
+const { ALL_SETTINGS, LEGACY_SETTINGS, validateSetting, reconcileSettings } = require('./settings');
+const { deriveConfig, migrationUpdates, copiedKeys } = require('./settings-migration');
+const onboarding = require('./onboarding');
+const quickpick = require('./quickpick');
 const lifecycle = require('./hook-lifecycle');
 const { acquireLock, releaseLock } = require('./owner-lock');
-const { usd, tokens, highestLevel, MONTH_LEVELS, DAY_LEVELS } = require('./format');
+const { usd } = require('./format');
 const status = require('./status');
 const { readOverrides } = require('./hook-state');
 const view = require('./view');
+const alerts = require('./alerts');
+const exporter = require('./export');
+const { createSessionCommand } = require('./session-view');
 
 /** @typedef {import('./usage').Period} Period */
 
@@ -32,22 +39,71 @@ const view = require('./view');
 /**
  * Reads only the user (global) value of every setting. Workspace values are ignored even where
  * VS Code would apply them, so a repository cannot change budgets, hard stops or the data path.
+ * @param {readonly string[]} [copied] 0.5.x keys already copied to their replacement; they are ignored.
  * @returns {Config}
  */
-function readConfig() {
+function readConfig(copied = []) {
   const c = vscode.workspace.getConfiguration('copilotMeter');
   /** @type {Record<string, any>} */
   const values = {};
-  for (const def of SETTINGS) {
+  /** @type {Set<string>} */
+  const userSet = new Set();
+  for (const def of ALL_SETTINGS) {
     const info = c.inspect(def.key);
     const raw = info && info.globalValue !== undefined ? info.globalValue : def.default;
     const checked = validateSetting(def.key, raw);
     values[def.key] = checked.ok ? checked.value : def.default;
+    if (checked.ok && info && info.globalValue !== undefined) userSet.add(def.key);
   }
   reconcileSettings(values);
+  // Budget and hard-stop limits are stored in dollars; the credit values used downstream are derived.
+  const legacy = legacyValues(c);
+  for (const def of LEGACY_SETTINGS) {
+    // Only a removed replacement means "back to the default"; an invalid one must not lift a limit.
+    if (copied.includes(def.key) && c.inspect(def.replacedBy)?.globalValue === undefined) delete legacy[def.key];
+  }
+  deriveConfig(values, userSet, legacy);
   // $COPILOT_HOME or ~/.copilot by default; a relative dbPath is ignored (paths.js).
   return { ...values, dbPathRaw: values.dbPath, dbPath: paths.resolveDbPath(values.dbPath) };
 }
+
+/**
+ * User values of the 0.5.x settings that were replaced or dropped.
+ * @param {vscode.WorkspaceConfiguration} c
+ * @returns {Record<string, unknown>}
+ */
+function legacyValues(c) {
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const def of LEGACY_SETTINGS) {
+    const info = c.inspect(def.key);
+    if (info && info.globalValue !== undefined) out[def.key] = info.globalValue;
+  }
+  return out;
+}
+
+/**
+ * True when config.env is missing, or allows more than the hard-stop limits in the settings.
+ * @param {string} file
+ * @param {Record<string, any>} cfg
+ */
+function hookConfigNeedsRepair(file, cfg) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT';
+  }
+  if (!cfg.hardStopEnabled) return false;
+  return [['SESSION', cfg.hardStopSessionCredits], ['DAY', cfg.hardStopDailyCredits], ['MONTH', cfg.hardStopMonthlyCredits]].some(([name, limit]) => {
+    const m = new RegExp(`^TOKEN_ALERT_HARD_STOP_${name}=([0-9.]+)$`, 'm').exec(text);
+    const inFile = m ? Number(m[1]) : 0;
+    return limit > 0 && (!(inFile > 0) || inFile > limit + 1e-6);
+  });
+}
+
+/** Fixed position: just left of the Language Mode / Copilot icon group. */
+const STATUS_BAR_PRIORITY = 100.11;
 
 /** @param {unknown} err */
 const errText = (err) => String(err instanceof Error ? err.message : err).split('\n')[0].slice(0, 300);
@@ -58,16 +114,22 @@ function activate(context) {
   if (!db.available()) {
     const message = db.unavailableMessage();
     const explain = () => vscode.window.showErrorMessage(message);
-    for (const id of ['copilotMeter.refresh', 'copilotMeter.rebuildHistory', 'copilotMeter.showDetails']) {
+    for (const id of ['copilotMeter.refresh', 'copilotMeter.rebuildHistory', 'copilotMeter.showDetails', 'copilotMeter.showSession', 'copilotMeter.quickActions', 'copilotMeter.setup', 'copilotMeter.setBudget', 'copilotMeter.pauseHardStops', 'copilotMeter.resumeHardStops', 'copilotMeter.export']) {
       context.subscriptions.push(vscode.commands.registerCommand(id, explain));
     }
     explain();
     return;
   }
   const log = vscode.window.createOutputChannel('Copilot Spend Guard', { log: true });
-  let cfg = readConfig();
-  let item = createItem();
-  let lamps = createLamps();
+  const COPIED_KEY = 'copiedSettings';
+  /** @returns {string[]} */
+  const copied = () => {
+    const v = /** @type {unknown} */ (context.globalState.get(COPIED_KEY));
+    return Array.isArray(v) ? v.map(String) : [];
+  };
+  let cfg = readConfig(copied());
+  const item = createItem();
+  const lamps = createLamps();
   /** @type {NodeJS.Timeout | undefined} */
   let timer;
   /** @type {vscode.WebviewPanel | undefined} */
@@ -94,10 +156,10 @@ function activate(context) {
   let rebuilding = false;
   /** @type {NodeJS.Timeout | undefined} */
   let historyTimer;
-  /** Sessions already warned about, so each warning shows once per session. */
-  const warnedMaxEffort = new Set();
-  const warnedContext = new Set();
   const storageDir = context.globalStorageUri.fsPath;
+  /** Markers shared by every window, so each alert shows once, in one window (alerts.js). */
+  const alertDir = path.join(storageDir, 'alerts');
+  const alertGrace = new alerts.Grace();
   // The pause is shared by every window through a file; globalState holds the value of 0.5.x.
   const PAUSE_KEY = 'hardStopPausedUntil';
   const pauseFile = path.join(storageDir, 'hard-stop-pause');
@@ -139,14 +201,18 @@ function activate(context) {
   /**
    * Writes config.env next to the installed hook when its content changes. The pause is re-read
    * just before, so a window never writes back a pause state it has not seen.
-   * @param {boolean} [onlyIfMissing] Periodic calls only create a missing file (hook installed
-   *   while VS Code runs); a window that has not yet seen a settings change must not undo it.
+   * @param {boolean} [periodic] Periodic calls only create a missing file (hook installed while
+   *   VS Code runs) or tighten limits that are looser than the settings, which a window running
+   *   0.5.x can leave behind. Only tightening keeps two editors with different settings from
+   *   overwriting each other on every refresh.
    */
-  function syncHookConfig(onlyIfMissing = false) {
+  function syncHookConfig(periodic = false) {
     const home = copilotHome();
-    if (onlyIfMissing && fs.existsSync(lifecycle.hookPaths(home).config)) return;
     try {
-      lifecycle.writeHookConfigFile(home, lifecycle.hookConfigText(cfg, pausedUntil()));
+      // Re-read: this window may not have seen the latest settings change yet.
+      const current = periodic ? readConfig(copied()) : cfg;
+      if (periodic && !hookConfigNeedsRepair(lifecycle.hookPaths(home).config, current)) return;
+      lifecycle.writeHookConfigFile(home, lifecycle.hookConfigText(current, pausedUntil()));
     } catch (err) {
       logError('Could not write the hook config', err);
     }
@@ -229,6 +295,141 @@ function activate(context) {
     await refresh();
     await renderSafe();
     vscode.window.showInformationMessage(`Copilot Spend Guard: removed the hook from ${paths.hooksDir}.`);
+  }
+
+  // Setup, budget, pause and the status bar menu (roadmap 4.1, 4.5). The flows live in
+  // onboarding.js and quickpick.js; these functions only connect them to VS Code.
+
+  /** @returns {import('./onboarding').SetupUi} */
+  function setupUi() {
+    return {
+      pick: (items, options) => vscode.window.showQuickPick(items, { ...options, ignoreFocusOut: true, matchOnDescription: true }),
+      input: (options) => vscode.window.showInputBox({ ...options, ignoreFocusOut: true }),
+    };
+  }
+
+  /** @param {Record<string, any>} updates User settings to write. */
+  async function writeSettings(updates) {
+    const c = vscode.workspace.getConfiguration('copilotMeter');
+    for (const [k, v] of Object.entries(updates)) await c.update(k, v, vscode.ConfigurationTarget.Global);
+  }
+
+  async function setupCommand() {
+    await context.globalState.update(onboarding.SETUP_OFFERED_KEY, true);
+    checkHook();
+    const problem = hookProblem();
+    const result = await onboarding.runSetup(setupUi(), { cfg, hookFix: problem ? problem.fix : '' });
+    if (!result) return;
+    await writeSettings(result.updates);
+    if (result.installHook) await installHookCommand();
+    vscode.window.showInformationMessage(`Copilot Spend Guard: ${result.summary}`);
+  }
+
+  async function setBudgetCommand() {
+    if (!(cfg.usdPerCredit > 0)) {
+      vscode.window.showWarningMessage('Copilot Spend Guard: set a price per AI credit (copilotMeter.usdPerCredit) above 0 before a budget in dollars.');
+      return;
+    }
+    const text = await vscode.window.showInputBox({ ...onboarding.budgetInput(cfg, 'Copilot Spend Guard: monthly budget'), ignoreFocusOut: true });
+    if (text === undefined) return;
+    await writeSettings({ monthlyBudgetUsd: onboarding.parseAmount(text) });
+  }
+
+  /** @param {number} minutes 0 resumes. */
+  async function pauseHardStops(minutes) {
+    const m = Math.min(1440, Math.max(0, Number(minutes) || 0));
+    await setPause(m > 0 ? Math.floor(Date.now() / 1000) + m * 60 : 0);
+    syncHookConfig();
+    await renderSafe();
+    refresh();
+  }
+
+  async function pauseCommand() {
+    if (!cfg.hardStopEnabled) {
+      vscode.window.showInformationMessage('Copilot Spend Guard: hard stops are off, so there is nothing to pause.');
+      return;
+    }
+    const choice = await vscode.window.showQuickPick(quickpick.PAUSE_CHOICES.map((p) => ({ label: p.label, minutes: p.minutes })), { title: 'Copilot Spend Guard: pause hard stops', placeHolder: 'Copilot CLI is not stopped at any limit for' });
+    if (choice) await pauseHardStops(choice.minutes);
+  }
+
+  /** @param {string} id */
+  async function hasCommand(id) {
+    try {
+      return (await vscode.commands.getCommands(true)).includes(id);
+    } catch {
+      return false;
+    }
+  }
+
+  async function quickActionsCommand() {
+    const problem = hookProblem();
+    const items = quickpick.menuItems({
+      cfg,
+      pausedUntil: pausedUntil(),
+      hookFix: problem ? problem.fix : '',
+      hookInstalled: !!hook && hook.state !== 'missing',
+      hasExport: await hasCommand(quickpick.EXPORT_COMMAND),
+    });
+    const choice = await vscode.window.showQuickPick(items, { title: 'Copilot Spend Guard', placeHolder: 'Choose an action' });
+    if (!choice) return;
+    switch (choice.action) {
+      case 'details': return showDetails();
+      case 'pause': return pauseHardStops(choice.minutes || 0);
+      case 'resume': return pauseHardStops(0);
+      case 'hook': return installHookCommand();
+      case 'budget': return setBudgetCommand();
+      case 'setup': return setupCommand();
+      case 'export': return vscode.commands.executeCommand(quickpick.EXPORT_COMMAND);
+      default:
+    }
+  }
+
+  /** Offers the setup once per installation; not to users who already configured a budget or hard stops. */
+  function offerSetup() {
+    if (context.globalState.get(onboarding.SETUP_OFFERED_KEY, false)) return;
+    const c = vscode.workspace.getConfiguration('copilotMeter');
+    const userSet = new Set(onboarding.CONFIGURED_KEYS.filter((k) => {
+      const info = c.inspect(k);
+      return !!info && info.globalValue !== undefined;
+    }));
+    const offer = onboarding.shouldOfferSetup(false, userSet);
+    context.globalState.update(onboarding.SETUP_OFFERED_KEY, true);
+    if (!offer) return;
+    const keep = `Use plan default: ${usd(cfg.includedCredits, cfg)}`;
+    vscode.window.showInformationMessage('Copilot Spend Guard needs one number to be useful: how much Copilot CLI usage per month is OK for you?', 'Set up', keep)
+      .then((/** @type {string|undefined} */ a) => (a === 'Set up' ? setupCommand() : undefined))
+      .then(undefined, (/** @type {unknown} */ err) => logError('Setup failed', err));
+  }
+
+  /** Copies the 0.5.x credit settings to their dollar replacements and clears dropped ones (4.2, 4.8). */
+  async function migrateSettings() {
+    const c = vscode.workspace.getConfiguration('copilotMeter');
+    const user = migrationInput();
+    for (const def of LEGACY_SETTINGS) if (copied().includes(def.key) && user[def.replacedBy] === undefined) delete user[def.key];
+    const updates = migrationUpdates(user, cfg.usdPerCredit);
+    for (const u of updates) await c.update(u.key, u.value, vscode.ConfigurationTarget.Global);
+    if (updates.length) log.info(`Copied settings of an earlier version: ${updates.map((u) => `${u.key}${u.value === undefined ? ' (removed)' : ` = ${u.value}`}`).join(', ')}`);
+    await noteCopied();
+  }
+
+  /** Records which 0.5.x settings have a replacement, so they do not apply again when that is reset. */
+  async function noteCopied() {
+    const before = copied();
+    const now = copiedKeys(migrationInput(), before);
+    if (now.join() !== before.join()) await context.globalState.update(COPIED_KEY, now);
+  }
+
+  /** User values of the 0.5.x settings and their replacements. */
+  function migrationInput() {
+    const c = vscode.workspace.getConfiguration('copilotMeter');
+    /** @type {Record<string, unknown>} */
+    const user = {};
+    for (const key of LEGACY_SETTINGS.flatMap((d) => [d.key, d.replacedBy]).filter(Boolean)) {
+      const info = c.inspect(key);
+      if (info && info.globalValue !== undefined) user[key] = info.globalValue;
+    }
+    return user;
   }
 
   /**
@@ -314,9 +515,9 @@ function activate(context) {
   }
 
   function createItem() {
-    const it = vscode.window.createStatusBarItem('copilotMeter.cost', vscode.StatusBarAlignment.Right, cfg.statusBarPriority);
+    const it = vscode.window.createStatusBarItem('copilotMeter.cost', vscode.StatusBarAlignment.Right, STATUS_BAR_PRIORITY);
     it.name = 'Copilot Spend Guard';
-    it.command = 'copilotMeter.showDetails';
+    it.command = 'copilotMeter.quickActions';
     it.text = '$(sync~spin)';
     it.accessibilityInformation = { label: 'Copilot Spend Guard: loading usage' };
     it.show();
@@ -330,7 +531,7 @@ function activate(context) {
   function createLamps() {
     /** @param {string} id @param {number} offset @param {string} name */
     const lamp = (id, offset, name) => {
-      const it = vscode.window.createStatusBarItem(`copilotMeter.lamp.${id}`, vscode.StatusBarAlignment.Right, cfg.statusBarPriority + offset);
+      const it = vscode.window.createStatusBarItem(`copilotMeter.lamp.${id}`, vscode.StatusBarAlignment.Right, STATUS_BAR_PRIORITY + offset);
       it.name = `Copilot Spend Guard: ${name}`;
       it.command = 'copilotMeter.showDetails';
       return it;
@@ -440,9 +641,7 @@ function activate(context) {
       lastLoggedError = '';
       updateLamps(summary, st, live);
 
-      if (cfg.notifyThresholds) notifyThresholds(summary, st);
-      const last = summary.lastSession;
-      if (live && last) warnAboutSession(last);
+      showAlerts(summary, st, live);
     } catch (err) {
       const message = status.explainError(err);
       if (errText(err) !== lastLoggedError) {
@@ -454,39 +653,46 @@ function activate(context) {
     }
   }
 
-  /** @param {import('./usage').LastSession} last */
-  function warnAboutSession(last) {
-    if (cfg.warnOnMaxEffort && last.effort === 'max' && !warnedMaxEffort.has(last.id)) {
-      warnedMaxEffort.add(last.id);
-      vscode.window.showWarningMessage('Copilot: the running session uses reasoning effort "max", the most expensive setting. Consider High or Auto.');
+  /**
+   * Budget and session alerts. Only the focused window asks; alerts.collect claims each alert for
+   * one window and skips what the Copilot CLI hook has already shown.
+   * @param {import('./usage').Summary} summary
+   * @param {import('./usage').Status} st
+   * @param {boolean} live
+   */
+  function showAlerts(summary, st, live) {
+    let notices;
+    try {
+      const stateDir = hook && hook.working && hook.home === copilotHome() ? lifecycle.hookPaths(copilotHome()).state : '';
+      // Before the focus check: the hook's marker is gone once the session has ended.
+      alerts.noteHookEffort(alertDir, stateDir, summary, cfg, live);
+      if (vscode.window.state && !vscode.window.state.focused) return;
+      notices = alerts.collect({ dir: alertDir, stateDir, summary, status: st, cfg, live, pausedUntil: pausedUntil(), grace: alertGrace });
+    } catch (err) {
+      logError('Could not check the alerts', err);
+      return;
     }
-    if (cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens && !warnedContext.has(last.id)) {
-      warnedContext.add(last.id);
-      vscode.window.showWarningMessage(`Copilot: the running session sends ${tokens(last.contextTokens)} tokens of context per call. A new session or /compact makes every later call cheaper.`);
+    for (const n of notices) {
+      vscode.window.showWarningMessage(n.text, ...n.actions).then(async (/** @type {string|undefined} */ a) => {
+        if (a === alerts.ACTION_DETAILS) await showDetails();
+        else if (a === alerts.ACTION_SNOOZE) alerts.snoozeToday(alertDir, new Date());
+        else if (a === alerts.ACTION_PAUSE) {
+          await setPause(Math.floor(Date.now() / 1000) + 3600);
+          syncHookConfig();
+          refresh();
+        }
+      }).then(undefined, (/** @type {unknown} */ err) => logError('Alert action failed', err));
     }
   }
 
-  /**
-   * @param {import('./usage').Summary} summary
-   * @param {import('./usage').Status} st
-   */
-  function notifyThresholds(summary, st) {
-    const now = new Date();
-    const cycleStart = billingCycle(cfg.billingCycleStartDay, now).start;
-    const monthKey = `month-${cycleStart.getFullYear()}-${cycleStart.getMonth() + 1}-${cycleStart.getDate()}`;
-    const dayKey = `day-${now.toDateString()}`;
-    const m = highestLevel(st.monthPct, MONTH_LEVELS);
-    const d = highestLevel(st.dayPct, DAY_LEVELS);
-    const mPrev = context.globalState.get(monthKey, 0);
-    const dPrev = context.globalState.get(dayKey, 0);
-    const openDetails = (/** @type {string|undefined} */ a) => a && vscode.commands.executeCommand('copilotMeter.showDetails');
-    if (m > mPrev) {
-      context.globalState.update(monthKey, m);
-      context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${m}% of the monthly AI credits used — ${usd(summary.monthCredits, cfg)} this month, ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
-    } else if (d > dPrev) {
-      context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${d}% of today's budget used — ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
+  /** Threshold levels of 0.5.x lived in globalState, one key per day and never removed. */
+  function migrateAlertState() {
+    const keys = typeof context.globalState.keys === 'function' ? context.globalState.keys() : [];
+    try {
+      const legacy = alerts.migrateLegacy(alertDir, keys.map((k) => [k, Number(context.globalState.get(k, 0))]), new Date(), cfg.billingCycleStartDay, cfg.monthlyBudget);
+      for (const k of legacy) context.globalState.update(k, undefined);
+    } catch (err) {
+      logError('Could not migrate the alert state', err);
     }
   }
 
@@ -499,8 +705,13 @@ function activate(context) {
   async function viewModel() {
     if (!fs.existsSync(cfg.dbPath)) return { ...baseModel(), noStore: true };
     if (cfg.importHistory && !historyStats) await loadHistoryStats();
+    // The comparison is extra: if its query fails the view still shows the period.
+    const comparison = getComparison(cfg.dbPath, panelPeriod, history(), { cycleStartDay: cfg.billingCycleStartDay }).catch((err) => {
+      logError('Could not compare with the previous period', err);
+      return null;
+    });
     const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
-    return { ...baseModel(), summary, status: computeStatus(summary, toBudget(cfg)), details };
+    return { ...baseModel(), summary, status: computeStatus(summary, toBudget(cfg)), details, comparison: await comparison };
   }
 
   /**
@@ -572,24 +783,19 @@ function activate(context) {
       }
       case 'resetSettings': {
         const ok = await vscode.window.showWarningMessage(
-          'Reset every Copilot Spend Guard setting to its default? This includes budgets, hard-stop limits and the session store path.',
+          'Reset every Copilot Spend Guard setting to its default? This includes budgets, hard-stop limits and the session store path, and turns hard stops off.',
           { modal: true }, 'Reset all');
         if (ok !== 'Reset all') return;
         const c = vscode.workspace.getConfiguration('copilotMeter');
-        for (const def of SETTINGS) await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
+        for (const def of [...ALL_SETTINGS, ...LEGACY_SETTINGS]) await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
         return;
       }
       case 'openSettings':
         vscode.commands.executeCommand('workbench.action.openSettings', '@ext:ivanbbaev.copilot-meter');
         return;
-      case 'pauseHardStops': {
-        const minutes = Math.min(1440, Math.max(0, Number(msg.minutes) || 0));
-        await setPause(minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0);
-        syncHookConfig();
-        await renderSafe();
-        refresh();
+      case 'pauseHardStops':
+        await pauseHardStops(Number(msg.minutes) || 0);
         return;
-      }
       case 'refresh':
         await renderSafe();
         refresh();
@@ -630,6 +836,7 @@ function activate(context) {
     historyTimer = setInterval(() => rebuildHistory(), cfg.historyRebuildMinutes * 60 * 1000);
   }
 
+  const showSession = createSessionCommand({ vscode, getConfig: () => cfg, getHistoryPath: history, logError });
   context.subscriptions.push(
     log,
     vscode.commands.registerCommand('copilotMeter.refresh', refresh),
@@ -637,19 +844,20 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.installHook', installHookCommand),
     vscode.commands.registerCommand('copilotMeter.removeHook', removeHookCommand),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
+    // Optional argument: a session id (string or { sessionId }); without one a quick pick opens.
+    vscode.commands.registerCommand('copilotMeter.showSession', showSession),
     vscode.commands.registerCommand('copilotMeter.showLog', () => log.show(true)),
+    vscode.commands.registerCommand('copilotMeter.quickActions', quickActionsCommand),
+    vscode.commands.registerCommand('copilotMeter.setup', setupCommand),
+    vscode.commands.registerCommand('copilotMeter.setBudget', setBudgetCommand),
+    vscode.commands.registerCommand('copilotMeter.pauseHardStops', pauseCommand),
+    vscode.commands.registerCommand('copilotMeter.resumeHardStops', () => pauseHardStops(0)),
+    vscode.commands.registerCommand('copilotMeter.export', () => exporter.exportCommand(vscode, { cfg, historyPath: history(), logError })),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
       const prev = cfg;
-      cfg = readConfig();
-      // Priority is fixed at creation, so the item must be recreated to move it.
-      if (cfg.statusBarPriority !== prev.statusBarPriority) {
-        item.dispose();
-        item = createItem();
-        for (const it of Object.values(lamps)) it.dispose();
-        lamps = createLamps();
-        if (lastGood) setItem(lastGood);
-      }
+      cfg = readConfig(copied());
+      noteCopied().catch((err) => logError('Could not record the copied settings', err));
       if (cfg.defaultDetailsPeriod !== prev.defaultDetailsPeriod) panelPeriod = cfg.defaultDetailsPeriod;
       const storeChanged = cfg.dbPath !== prev.dbPath;
       // Values from another store, or from before the budget changed, must not come back on a failure.
@@ -658,8 +866,6 @@ function activate(context) {
         log.info(`Session store is now ${cfg.dbPath}`);
         historyStats = null;
         historyError = '';
-        warnedMaxEffort.clear();
-        warnedContext.clear();
       }
       syncHookConfig();
       offeredFor = '';
@@ -675,6 +881,8 @@ function activate(context) {
         refresh();
       }
       renderSafe();
+      // An open session panel follows hidePrompts and the price too.
+      if (prev.hidePrompts !== cfg.hidePrompts || prev.usdPerCredit !== cfg.usdPerCredit || storeChanged) showSession.update().catch((err) => logError('Could not update the session view', err));
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
     { dispose: () => {
@@ -686,6 +894,7 @@ function activate(context) {
     } }
   );
 
+  migrateAlertState();
   schedule();
   refresh();
   // Parsing older sessions takes a second or two; keep it off the startup path.
@@ -693,6 +902,7 @@ function activate(context) {
   setTimeout(() => rebuildHistory(), 5000);
   syncHookConfig();
   if (!cfg.importHistory) dropHistory();
+  migrateSettings().catch((err) => logError('Could not move the settings of an earlier version', err)).then(offerSetup);
 }
 
 /** Ends the SQLite worker thread (db.js). */

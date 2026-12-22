@@ -9,8 +9,6 @@ const fs = require('fs');
 const path = require('path');
 const { ROOT, tempDir } = require('./helpers');
 
-const SKIP = process.platform === 'darwin' ? false : 'the extension activates on macOS only';
-
 const home = tempDir();
 const storage = path.join(home, 'storage');
 const db = path.join(home, 'session-store.db');
@@ -30,6 +28,18 @@ const warnings = [];
 let panel = null;
 /** @type {Function} */
 let configListener = () => {};
+/** Answers for showQuickPick (by item action or label) and showInputBox, in order. */
+/** @type {Array<string | undefined>} */
+const answers = [];
+/** @type {any[][]} */
+const picked = [];
+/** @param {any[]} list */
+const pickNext = (list) => {
+  picked.push(list);
+  const a = answers.shift();
+  return list.find((i) => i.action === a || i.id === a || i.label === a);
+};
+const typeNext = () => answers.shift();
 
 const vscode = {
   StatusBarAlignment: { Right: 2 },
@@ -47,6 +57,8 @@ const vscode = {
     showWarningMessage: async (/** @type {string} */ m, /** @type {any[]} */ ...choices) => { warnings.push({ m, choices }); return undefined; },
     showInformationMessage: async () => undefined,
     showErrorMessage: async () => undefined,
+    showQuickPick: async (/** @type {any[]} */ list) => pickNext(list),
+    showInputBox: async () => typeNext(),
     onDidChangeWindowState: () => ({ dispose() {} }),
     createWebviewPanel(/** @type {string} */ _id, /** @type {string} */ _title, /** @type {any} */ _col, /** @type {any} */ options) {
       /** @type {Function[]} */
@@ -119,7 +131,7 @@ async function setSettings(values) {
   await tick(100);
 }
 
-test('extension wiring', { skip: SKIP }, async (t) => {
+test('extension wiring', async (t) => {
   // No session store yet.
   ext.activate(context);
   await tick();
@@ -152,7 +164,7 @@ test('extension wiring', { skip: SKIP }, async (t) => {
   });
 
   await t.test('Bug A: the stop lamp reads the hook\'s "Allow" override', async () => {
-    const r = lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin', requiredBins: [] });
+    const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: lifecycle.ownRuntime() });
     assert.equal(r.ok, true, r.message);
     const st = lifecycle.hookPaths(home).state;
     fs.mkdirSync(st, { recursive: true });
@@ -252,15 +264,80 @@ test('extension wiring', { skip: SKIP }, async (t) => {
 
   await t.test('a hook registration that cannot start is offered for reinstall, even with hard stops off', async () => {
     await setSettings({ hardStopEnabled: false });
-    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin', requiredBins: [] }).ok, true);
-    fs.rmSync(lifecycle.hookPaths(home).script);
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: lifecycle.ownRuntime() }).ok, true);
+    const installed = lifecycle.hookPaths(home);
+    fs.rmSync(process.platform === 'win32' ? installed.nodeScript : installed.script);
     warnings.length = 0;
     await commands['copilotMeter.refresh']();
     const w = warnings.find((x) => /cannot start/.test(x.m));
     assert.ok(w, 'a warning is shown');
     assert.match(w.m, /blocks every tool call/);
     assert.deepEqual(w.choices, ['Install hook again', 'Remove hook', 'Later']);
-    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin', requiredBins: [] }).ok, true);
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: lifecycle.ownRuntime() }).ok, true);
+  });
+
+  await t.test('4.1/4.5: the amount opens the quick actions; setup, budget and pause write settings', async () => {
+    assert.equal(item().command, 'copilotMeter.quickActions');
+    assert.equal(state.get('setupOffered'), true, 'the first-run offer is shown once');
+    answers.push('budget', '42');
+    await commands['copilotMeter.quickActions']();
+    assert.equal(settings.monthlyBudgetUsd, 42);
+    await setSettings({}); // The stub does not fire the configuration listener by itself.
+    assert.equal(picked[picked.length - 1].some((/** @type {any} */ i) => i.action === 'export'), false, 'no export command registered');
+    answers.push('preset', 'keep', 'on', '5', '0', '0', 'no');
+    await commands['copilotMeter.setup']();
+    answers.length = 0;
+    await setSettings({});
+    assert.equal(settings.hardStopEnabled, true);
+    assert.equal(settings.hardStopSessionUsd, 5);
+    const env = fs.readFileSync(lifecycle.hookPaths(home).config, 'utf8');
+    assert.match(env, /^TOKEN_ALERT_HARD_STOP_SESSION=500$/m, 'the hook gets credits');
+    assert.match(env, /^TOKEN_ALERT_MONTHLY_BUDGET=4200$/m);
+    answers.push('pause');
+    await commands['copilotMeter.quickActions']();
+    assert.ok(Number(fs.readFileSync(path.join(storage, 'hard-stop-pause'), 'utf8')) > Date.now() / 1000 + 3000, 'paused for an hour');
+    answers.push('resume');
+    await commands['copilotMeter.quickActions']();
+    assert.equal(Number(fs.readFileSync(path.join(storage, 'hard-stop-pause'), 'utf8')), 0);
+    await setSettings({ hardStopEnabled: false, hardStopSessionUsd: undefined, monthlyBudgetUsd: undefined });
+  });
+
+  await t.test('P4-1/P4-3: the refresh repairs limits a 0.5.x window loosened; a price of 0 keeps them', async () => {
+    const file = lifecycle.hookPaths(home).config;
+    const day = () => (/^TOKEN_ALERT_HARD_STOP_DAY=(.*)$/m.exec(fs.readFileSync(file, 'utf8')) || [])[1];
+    const put = (/** @type {number} */ n) => fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^TOKEN_ALERT_HARD_STOP_DAY=.*$/m, `TOKEN_ALERT_HARD_STOP_DAY=${n}`));
+    await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 20 });
+    assert.equal(day(), '2000');
+    for (const looser of [0, 5000]) {
+      put(looser);
+      await commands['copilotMeter.refresh']();
+      assert.equal(day(), '2000', `${looser} is looser than the setting`);
+    }
+    put(1500);
+    await commands['copilotMeter.refresh']();
+    assert.equal(day(), '1500', 'a stricter limit of another editor is left alone');
+    await setSettings({ usdPerCredit: 0 });
+    assert.equal(day(), '2000');
+    await setSettings({ usdPerCredit: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });
+  });
+
+  await t.test('P4-13: a limit reset in VS Code Settings does not bring the 0.5.x limit back', async () => {
+    const day = () => (/^TOKEN_ALERT_HARD_STOP_DAY=(.*)$/m.exec(fs.readFileSync(lifecycle.hookPaths(home).config, 'utf8')) || [])[1];
+    // Earlier subtests copied this key; without an old value that is forgotten.
+    await setSettings({ hardStopDailyCredits: undefined, hardStopDailyUsd: undefined });
+    await setSettings({ hardStopEnabled: true, hardStopDailyCredits: 2000, hardStopDailyUsd: undefined });
+    assert.equal(day(), '2000', 'not copied yet: the old limit applies');
+    await setSettings({ hardStopDailyUsd: 20 });
+    assert.deepEqual(state.get('copiedSettings'), ['hardStopDailyCredits']);
+    await setSettings({ hardStopDailyUsd: -1 });
+    assert.equal(day(), '2000', 'an invalid value does not lift the limit');
+    // Typing 0 in the Settings editor removes the key.
+    await setSettings({ hardStopDailyUsd: undefined });
+    assert.equal(day(), '0');
+    await commands['copilotMeter.refresh']();
+    assert.equal(day(), '0');
+    await setSettings({ hardStopEnabled: false, hardStopDailyCredits: undefined });
+    assert.deepEqual(state.get('copiedSettings'), [], 'forgotten with the old value');
   });
 
   for (const s of context.subscriptions) s.dispose();

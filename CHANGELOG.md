@@ -31,6 +31,18 @@ the Node.js hook.
   it, also with hard stops off. `copilot-meter install-hook --runtime <path>`, `--bash` and `--shell`.
 - The details view lists breakdowns that could not be computed, with the reason, instead of failing.
 - `SECURITY.md`, `CONTRIBUTING.md`, issue templates and Dependabot configuration.
+- Details view: live session panel, budget meter, insights and a daily spend chart (daily budget line; cumulative month against the budget and an even pace) come first, breakdowns follow, rarer metrics sit under "More metrics" and the settings form moved to the end; the period is compared with as long a stretch of the previous one, and a filter box narrows the repository, model, session and prompt tables.
+- Alerts: budget levels reduced to 50/75/90/100% of the month then every further 50%, and 100/200/500/1000% of the day; each alert shows once in one window (shared marker files), is skipped when the Copilot CLI hook already popped up for that level, is signed "Copilot Spend Guard" and offers Details, Pause hard stops and Snooze today. New command `copilotMeter.export`: per-call CSV, JSON or Markdown for a period, and a Markdown monthly report for the current or previous billing cycle; prompt text is left out unless asked for (never with `hidePrompts`).
+- **Copilot Meter: Analyse a Session** (`copilotMeter.showSession`): prompt timeline with cost per turn, context growth and compactions, cost per sub-agent run and type, cache rebuilds after idle gaps, and tools with estimated cost (`analytics.js`, `session-view.js`).
+- Details view: the cost VS Code recorded for Copilot Chat requests, in its own column, with "not recorded" where
+  there is none and the share of requests it covers. It is not added to the totals, budget or forecast.
+- Upgrading copies the credit limits of 0.5.x to the dollar settings and keeps the old keys, so a window or
+  machine still on 0.5.x does not switch hard stops off. The hook's config is repaired when its limits are looser
+  than the settings, and the price per credit must be above 0.
+  Reload or close every VS Code window after updating: a window still on 0.5.x keeps writing its old limits.
+- Exports contain folder names instead of full paths.
+- CLI: `report --period`, `--by`, `--since` and `--verbose` (`--json` no longer prints the last
+  session's summary or working directory without it), `doctor` and `watch [--interval N]`.
 
 ### Changed
 
@@ -41,6 +53,7 @@ the Node.js hook.
   versions do not set. The installer checks the runtime and runs the hook once as a self-test.
 - The Node.js hook ends every hook event with exit status 0, also on an unexpected error or a
   signal: Copilot CLI denies a tool call whose hook exits non-zero.
+- Extension: first-run setup (plan amount, own budget in dollars, hard stops in dollars, hook), shown once and reopened with **Open Setup**; clicking the amount opens a menu (details, pause / resume hard stops, install or update the hook, set budget, setup; export when available), plus commands for each. The budget and hard-stop limits are entered in dollars (`monthlyBudgetUsd`, `hardStop{Session,Daily,Monthly}Usd`, `includedCredits` for the plan), migrated once from `monthlyBudget` and `hardStop*Credits`; the hook still receives credits. `statusBarPriority` and `showLiveIndicator` are removed; internal tuning settings are no longer in the details-view form.
 - Extension: the hard-stop lamp shows limits lifted by "Allow" ("allowed until $X") and a session held by Stop; the hover follows `warnContextTokens`; `defaultDetailsPeriod`, `importHistory` (off deletes history.db) and `dbPath` changes apply at once; a failed refresh keeps the last amount and logs to the "Copilot Spend Guard" output channel; the details view updates in place, has a stricter CSP, empty and error states and screen-reader labels; status and view logic moved to testable modules.
 - The hook skips the usage query on `postToolUse` and `agentStop` when popups, the max-effort notice
   and hard stops are all off.

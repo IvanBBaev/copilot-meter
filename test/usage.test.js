@@ -4,9 +4,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { computeStatus, toBudget } = require('../usage');
 const { cycleDays, forecast } = require('../stats');
-const { SETTINGS } = require('../settings');
+const { defaultValues } = require('../settings-migration');
 
-const defaults = Object.fromEntries(SETTINGS.map((s) => [s.key, s.default]));
+const defaults = defaultValues();
 
 test('QA-1: the forecast follows the billing cycle start day', () => {
   // Day 8 of a cycle that started on 15 December; 150 credits so far.

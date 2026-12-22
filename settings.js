@@ -33,8 +33,9 @@ const PERIOD_OPTIONS = [
 /** @type {SettingDef[]} */
 const SETTINGS = [
   // Budget
-  { key: 'monthlyBudget', group: 'Budget', type: 'number', default: 1900, min: 1, step: 100, label: 'Monthly budget (AI credits)', description: 'AI credits included per user per month.' },
-  { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0, step: 0.001, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD.' },
+  { key: 'includedCredits', group: 'Budget', type: 'number', default: 1900, min: 1, step: 100, label: 'Included in your plan (AI credits per month)', description: 'AI credits your Copilot plan includes per user per month. Used as your budget while "My monthly budget" is 0.' },
+  { key: 'monthlyBudgetUsd', group: 'Budget', type: 'number', default: 0, min: 0, max: 1000000, step: 5, label: 'My monthly budget (USD, 0 = what the plan includes)', description: 'The monthly amount in dollars that the colours, lamps, alerts and forecast compare against. 0 uses the amount your plan includes.' },
+  { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0.0001, step: 0.001, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD. Your budget and hard stops are set in dollars, so changing the price changes how many credits they allow.' },
   { key: 'workdays', group: 'Budget', type: 'number', default: 21, min: 1, max: 31, step: 1, integer: true, label: 'Working days per month', description: 'Used to derive the daily budget from the monthly budget.' },
   { key: 'billingCycleStartDay', group: 'Budget', type: 'number', default: 1, min: 1, max: 28, step: 1, integer: true, label: 'Billing cycle starts on day', description: 'Day of the month on which the billing month starts. "This month" and the forecast follow it.' },
 
@@ -44,10 +45,7 @@ const SETTINGS = [
   { key: 'colorBy', group: 'Status bar', type: 'enum', default: 'month', options: [{ value: 'month', label: 'Monthly budget' }, { value: 'day', label: 'Daily budget' }, { value: 'off', label: 'No colour' }], label: 'Colour follows', description: 'Which budget turns the status bar item yellow and red.' },
   { key: 'warningAtPercent', group: 'Status bar', type: 'number', default: 75, min: 1, step: 5, label: 'Yellow at (% of budget)', description: 'Percent of the chosen budget at which the item turns yellow.' },
   { key: 'errorAtPercent', group: 'Status bar', type: 'number', default: 100, min: 1, step: 5, label: 'Red at (% of budget)', description: 'Percent of the chosen budget at which the item turns red.' },
-  { key: 'statusBarLamps', group: 'Status bar', type: 'boolean', default: true, label: 'Show warning lamps', description: 'Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. Replaces the pulse icon.' },
-  { key: 'showLiveIndicator', group: 'Status bar', type: 'boolean', default: true, label: 'Pulse icon while a session is running', description: 'Show a pulse icon while a Copilot CLI session is making model calls.' },
-  { key: 'refreshSeconds', group: 'Status bar', type: 'number', default: 30, min: 5, max: 3600, step: 5, integer: true, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
-  { key: 'statusBarPriority', group: 'Status bar', type: 'number', default: 100.11, step: 0.01, label: 'Position (priority)', description: '100.11 places the item just left of the Language Mode / Copilot icon group; a higher value moves it left.' },
+  { key: 'statusBarLamps', group: 'Status bar', type: 'boolean', default: true, label: 'Show warning lamps', description: 'Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. When off, a pulse icon marks a live session.' },
 
   // Alerts in VS Code
   { key: 'notifyThresholds', group: 'Alerts in VS Code', type: 'boolean', default: false, label: 'Warn when budget thresholds are crossed', description: 'Show a VS Code warning when a monthly or daily budget threshold is crossed. The Copilot CLI hook shows its own popups.' },
@@ -58,13 +56,12 @@ const SETTINGS = [
   { key: 'hookPopups', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Budget popups', description: 'The token-alert hook shows a popup when a budget threshold is crossed.' },
   { key: 'hookMaxEffortNotice', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Max-effort notification', description: 'The token-alert hook notifies once per session that reasoning effort is "max".' },
   { key: 'hookSessionSummary', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Cost notification when a session ends', description: 'The token-alert hook shows what the session cost when it ends.' },
-  { key: 'hookThrottleSeconds', group: 'Copilot CLI hook', type: 'number', default: 60, min: 5, max: 3600, step: 5, integer: true, label: 'Check at most every (seconds)', description: 'Minimum time between two budget checks made after tool calls.' },
 
   // Hard stops: the hook denies tool calls, which ends the agent's run. Off unless enabled.
   { key: 'hardStopEnabled', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Enable hard stops', description: 'Let the token-alert hook block Copilot CLI tool calls once a limit below is reached. After Stop, the session stays blocked until you send it a new prompt, raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.' },
-  { key: 'hardStopSessionCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 50, label: 'Stop a session at (AI credits, 0 = off)', description: 'Block further tool calls in a session once it has used this many AI credits.' },
-  { key: 'hardStopDailyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 50, label: 'Stop for the day at (AI credits, 0 = off)', description: 'Block tool calls in every session once today\'s usage reaches this many AI credits.' },
-  { key: 'hardStopMonthlyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 100, label: 'Stop for the month at (AI credits, 0 = off)', description: 'Block tool calls in every session once this billing month\'s usage reaches this many AI credits.' },
+  { key: 'hardStopSessionUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, max: 1000000, step: 1, label: 'Stop a session at (USD, 0 = off)', description: 'Block further tool calls in a session once it has cost this many dollars. The hook receives it in AI credits at the price per credit.' },
+  { key: 'hardStopDailyUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, max: 1000000, step: 1, label: 'Stop for the day at (USD, 0 = off)', description: 'Block tool calls in every session once today\'s usage has cost this many dollars.' },
+  { key: 'hardStopMonthlyUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, max: 1000000, step: 5, label: 'Stop for the month at (USD, 0 = off)', description: 'Block tool calls in every session once this billing month\'s usage has cost this many dollars.' },
   { key: 'hardStopAskToContinue', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: true, label: 'Ask whether to continue', description: 'When a limit is reached, hold the tool call and show a dialog with Stop and Allow more. Allowing lifts only the limit that was reached: the session limit for that session, the daily limit for today, the monthly limit for this billing month. No answer within 60 seconds stops. When off, the call is blocked without asking.' },
   { key: 'hardStopRepeatUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 20, min: 0, max: 100000, step: 5, label: 'Allow more by (USD, 0 = rest of the period)', description: 'How much more the Allow button lets the reached limit spend before the dialog asks again. 0 lifts the limit until the session ends or the day or billing month resets.' },
   { key: 'hardStopFailClosed', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Block when usage cannot be read', description: 'When hard stops are on and the hook cannot read the Copilot usage database (missing, locked, changed format), block tool calls instead of allowing them. Either way the failure is logged and notified.' },
@@ -72,14 +69,48 @@ const SETTINGS = [
 
   // Details view
   { key: 'defaultDetailsPeriod', group: 'Details view', type: 'enum', default: 'month', options: [{ value: 'today', label: 'Today' }, { value: 'week', label: 'Last 7 days' }, { value: 'month', label: 'This month' }, { value: '30d', label: 'Last 30 days' }, { value: 'all', label: 'All time' }], label: 'Opens with period', description: 'Period the details view opens with.' },
-  { key: 'topN', group: 'Details view', type: 'number', default: 15, min: 5, max: 200, step: 5, integer: true, label: 'Rows in "most expensive" tables', description: 'How many sessions, prompts and repositories the "most expensive" tables list.' },
   { key: 'hidePrompts', group: 'Details view', type: 'boolean', default: false, label: 'Hide prompt and session text', description: 'Replace prompt text and session summaries with placeholders, for screen sharing.' },
-  { key: 'showVscodeChat', group: 'Details view', type: 'boolean', default: true, label: 'Show the VS Code Copilot Chat section', description: 'Show token usage of Copilot Chat in VS Code (no cost is recorded for it).' },
+  { key: 'showVscodeChat', group: 'Details view', type: 'boolean', default: true, label: 'Show the VS Code Copilot Chat section', description: 'Show token usage of Copilot Chat in VS Code, and its cost where VS Code recorded one. It is not part of the budget.' },
 
-  // Data
-  { key: 'importHistory', group: 'Data', type: 'boolean', default: true, label: 'Import older sessions and VS Code Chat', description: 'Import Copilot CLI sessions that exist only as events.jsonl, and VS Code Chat requests, into the extension\'s own history database.' },
-  { key: 'historyRebuildMinutes', group: 'Data', type: 'number', default: 15, min: 1, max: 1440, step: 5, integer: true, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
+  // Data: kept in the form, because the no-store panel points here.
   { key: 'dbPath', group: 'Data', type: 'string', default: '', label: 'Path to session-store.db', description: 'Absolute path to the Copilot CLI session-store.db (~ is allowed). Empty uses $COPILOT_HOME or ~/.copilot. Only the user setting is read.' },
+];
+
+/**
+ * Internal tuning: contributed (VS Code Settings and settings.json) and read like the others, but
+ * not shown in the Settings form of the details view (UX-11).
+ * @type {SettingDef[]}
+ */
+const ADVANCED_SETTINGS = [
+  { key: 'refreshSeconds', group: 'Advanced', type: 'number', default: 30, min: 5, max: 3600, step: 5, integer: true, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
+  { key: 'hookThrottleSeconds', group: 'Advanced', type: 'number', default: 60, min: 5, max: 3600, step: 5, integer: true, label: 'Check at most every (seconds)', description: 'Minimum time between two budget checks the Copilot CLI hook makes after tool calls.' },
+  { key: 'topN', group: 'Advanced', type: 'number', default: 15, min: 5, max: 200, step: 5, integer: true, label: 'Rows in "most expensive" tables', description: 'How many sessions, prompts and repositories the "most expensive" tables list.' },
+  { key: 'importHistory', group: 'Advanced', type: 'boolean', default: true, label: 'Import older sessions and VS Code Chat', description: 'Import Copilot CLI sessions that exist only as events.jsonl, and VS Code Chat requests, into the extension\'s own history database. Off deletes that database.' },
+  { key: 'historyRebuildMinutes', group: 'Advanced', type: 'number', default: 15, min: 1, max: 1440, step: 5, integer: true, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
+];
+
+/** Every setting the extension reads: the form's and the advanced ones. */
+const ALL_SETTINGS = [...SETTINGS, ...ADVANCED_SETTINGS];
+
+/**
+ * Settings of 0.5.x that are no longer used. They stay contributed, marked deprecated (VS Code hides
+ * them unless set), so settings-migration.js can read them.
+ * @typedef {Object} LegacySettingDef
+ * @property {string} key
+ * @property {'number'|'boolean'} type
+ * @property {any} default
+ * @property {string} replacedBy The new key, or '' when the setting was dropped.
+ * @property {string} deprecationMessage
+ */
+
+/** @type {LegacySettingDef[]} */
+const LEGACY_SETTINGS = [
+  { key: 'monthlyBudget', type: 'number', default: 1900, replacedBy: 'includedCredits', deprecationMessage: 'Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Copied automatically; ignored once includedCredits is set.' },
+  { key: 'hardStopSessionCredits', type: 'number', default: 0, replacedBy: 'hardStopSessionUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopSessionUsd (dollars). Copied automatically; ignored once that is set.' },
+  { key: 'hardStopDailyCredits', type: 'number', default: 0, replacedBy: 'hardStopDailyUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopDailyUsd (dollars). Copied automatically; ignored once that is set.' },
+  { key: 'hardStopMonthlyCredits', type: 'number', default: 0, replacedBy: 'hardStopMonthlyUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Copied automatically; ignored once that is set.' },
+  { key: 'showLiveIndicator', type: 'boolean', default: true, replacedBy: '', deprecationMessage: 'No longer used: with the lamps off, a pulse icon always marks a live session.' },
+  { key: 'statusBarPriority', type: 'number', default: 100.11, replacedBy: '', deprecationMessage: 'No longer used: the item always sits just left of the Language Mode / Copilot icons.' },
 ];
 
 /**
@@ -89,7 +120,7 @@ const SETTINGS = [
  * @returns {{ ok: true, value: any } | { ok: false }}
  */
 function validateSetting(key, value) {
-  const def = SETTINGS.find((s) => s.key === key);
+  const def = ALL_SETTINGS.find((s) => s.key === key);
   if (!def) return { ok: false };
   switch (def.type) {
     case 'boolean':
@@ -127,7 +158,7 @@ function reconcileSettings(values) {
 function contributedProperties() {
   /** @type {Record<string, any>} */
   const props = {};
-  for (const s of SETTINGS) {
+  for (const s of ALL_SETTINGS) {
     /** @type {Record<string, any>} */
     // Application scope: a workspace's .vscode/settings.json must not change budgets, hard stops or
     // the data path, which are machine-wide and also drive the Copilot CLI hook (SEC-2).
@@ -141,7 +172,10 @@ function contributedProperties() {
     if (s.integer) p.type = 'integer';
     props[`copilotMeter.${s.key}`] = p;
   }
+  for (const s of LEGACY_SETTINGS) {
+    props[`copilotMeter.${s.key}`] = { type: s.type, default: s.default, description: s.deprecationMessage, scope: 'application', deprecationMessage: s.deprecationMessage };
+  }
   return props;
 }
 
-module.exports = { SETTINGS, validateSetting, reconcileSettings, contributedProperties };
+module.exports = { SETTINGS, ADVANCED_SETTINGS, ALL_SETTINGS, LEGACY_SETTINGS, validateSetting, reconcileSettings, contributedProperties };

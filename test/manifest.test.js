@@ -77,9 +77,12 @@ function npmPackFiles(cwd) {
   return JSON.parse(r.stdout.slice(r.stdout.indexOf('[')))[0].files.map((/** @type {{ path: string }} */ f) => f.path.replace(/\\/g, '/')).sort();
 }
 
-/** The runtime modules each entry point needs, and the hook files the installer copies. */
-function runtimeClosure() {
-  const bins = typeof pkg.bin === 'string' ? [pkg.bin] : Object.values(pkg.bin);
+/**
+ * The runtime modules each entry point needs, and the hook files the installer copies.
+ * @param {boolean} [cli] Include the command line, which the npm package ships and package.sh does not.
+ */
+function runtimeClosure(cli = true) {
+  const bins = !cli ? [] : typeof pkg.bin === 'string' ? [pkg.bin] : Object.values(pkg.bin);
   const entries = [path.posix.normalize(pkg.main), ...bins.map((b) => path.posix.normalize(/** @type {string} */ (b))), 'hook/token-alert.js'];
   /** @type {Set<string>} */
   const all = new Set();
@@ -106,5 +109,5 @@ test('every runtime module is shipped, and nothing that is not', () => {
 
 test('scripts/package.sh copies the same runtime files as "files"', () => {
   const sh = fs.readFileSync(path.join(ROOT, 'scripts', 'package.sh'), 'utf8');
-  for (const f of runtimeClosure().filter((x) => x !== 'bin/cli.js')) assert.match(sh, new RegExp(`\\$ROOT/${f.replace(/[.]/g, '\\.')}"`), `package.sh does not copy ${f}`);
+  for (const f of runtimeClosure(false)) assert.match(sh, new RegExp(`\\$ROOT/${f.replace(/[.]/g, '\\.')}"`), `package.sh does not copy ${f}`);
 });

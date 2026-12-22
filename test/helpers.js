@@ -29,6 +29,20 @@ function openDb(file) {
 }
 
 /**
+ * Runs SQL statements against a database file (created when missing).
+ * @param {string} file
+ * @param {string} sql
+ */
+function sqlite(file, sql) {
+  const conn = openDb(file);
+  try {
+    conn.exec(sql);
+  } finally {
+    conn.close();
+  }
+}
+
+/**
  * Rows of a SELECT against a database file, as plain objects.
  * @param {string} file
  * @param {string} sql
@@ -150,6 +164,6 @@ function decision(stdout) {
 
 module.exports = {
   ROOT, tempDir,
-  openDb, query, createStore, insertRows, writeSessionEvents, usageRecord, STORE_TABLES,
+  openDb, sqlite, query, createStore, insertRows, writeSessionEvents, usageRecord, STORE_TABLES,
   hookHome, decision,
 };

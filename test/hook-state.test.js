@@ -70,13 +70,13 @@ for (const impl of /** @type {const} */ (['node', 'bash'])) {
     h.config({ HARD_STOP: 1, HARD_STOP_MONTH: 100, HARD_STOP_REPEAT_CREDITS: 50, CYCLE_START_DAY: 15 });
     assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '', 'allowed');
     assert.equal(readOverrides(h.state, SESSION, { cycleStartDay: 15 }).month, 550);
-
+  
     const d = hookHome({ impl });
     d.addUsage(SESSION, 500);
     d.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_REPEAT_CREDITS: 0 });
     d.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW });
     assert.equal(readOverrides(d.state, SESSION).day, 999999999999, 'repeat 0 lifts the limit for the rest of the day');
-
+  
     const s = hookHome({ impl });
     s.addUsage(SESSION, 500);
     s.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
