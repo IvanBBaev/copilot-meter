@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { SETTINGS, LEGACY_SETTINGS } = require('../settings');
+const { SETTINGS, LEGACY_SETTINGS, validateSetting } = require('../settings');
 const { deriveConfig, migrationUpdates, defaultValues } = require('../settings-migration');
 const { hookConfigText } = require('../hook-lifecycle');
 
@@ -56,28 +56,40 @@ test('4.2: the hook still receives credits in config.env', () => {
   assert.match(env, /^TOKEN_ALERT_HARD_STOP_MONTH=10000$/m);
 });
 
-test('4.2/4.8: migration writes the replacements first, then removes the old keys', () => {
-  const u = migrationUpdates({ monthlyBudget: 2500, hardStopSessionCredits: 500, hardStopDailyCredits: 0, hardStopMonthlyCredits: 3333, statusBarPriority: 200, showLiveIndicator: false }, 0.01);
+test('4.2/P4-1: migration writes the replacements and keeps the old credit keys', () => {
+  const user = { monthlyBudget: 2500, hardStopSessionCredits: 500, hardStopDailyCredits: 0, hardStopMonthlyCredits: 3333, statusBarPriority: 200, showLiveIndicator: false };
+  const u = migrationUpdates(user, 0.01);
   assert.deepEqual(u, [
     { key: 'includedCredits', value: 2500 },
     { key: 'hardStopSessionUsd', value: 5 },
     { key: 'hardStopMonthlyUsd', value: 33.33 },
-    { key: 'monthlyBudget', value: undefined },
-    { key: 'hardStopSessionCredits', value: undefined },
-    { key: 'hardStopDailyCredits', value: undefined },
-    { key: 'hardStopMonthlyCredits', value: undefined },
     { key: 'showLiveIndicator', value: undefined },
     { key: 'statusBarPriority', value: undefined },
   ]);
+  // A second run (every activation) has nothing left to do.
+  const after = Object.fromEntries(Object.entries({ ...user, ...Object.fromEntries(u.map((w) => [w.key, w.value])) }).filter(([, v]) => v !== undefined));
+  assert.deepEqual(migrationUpdates(after, 0.01), []);
 });
 
-test('4.2: migration never overwrites a new value and keeps credit limits while no price is set', () => {
-  assert.deepEqual(migrationUpdates({ monthlyBudget: 2500, includedCredits: 1000, hardStopDailyCredits: 100, hardStopDailyUsd: 7 }, 0.01), [
-    { key: 'monthlyBudget', value: undefined },
-    { key: 'hardStopDailyCredits', value: undefined },
-  ]);
+test('4.2: migration never overwrites a valid new value, an explicit 0 included', () => {
+  assert.deepEqual(migrationUpdates({ monthlyBudget: 2500, includedCredits: 1000, hardStopDailyCredits: 100, hardStopDailyUsd: 7 }, 0.01), []);
+  assert.deepEqual(migrationUpdates({ hardStopDailyCredits: 100, hardStopDailyUsd: 0 }, 0.01), []);
   assert.deepEqual(migrationUpdates({ hardStopDailyCredits: 100 }, 0), [], 'nothing to express in dollars: left for deriveConfig');
   assert.deepEqual(migrationUpdates({}, 0.01), [], 'nothing to do on a clean install');
+});
+
+test('P4-4: strings, oversized limits and invalid new values never lose a limit', () => {
+  assert.deepEqual(migrationUpdates({ hardStopDailyCredits: '2000' }, 0.01), [{ key: 'hardStopDailyUsd', value: 20 }]);
+  assert.equal(deriveConfig(values(), new Set(), { hardStopDailyCredits: '2000' }).hardStopDailyCredits, 2000);
+  assert.deepEqual(migrationUpdates({ hardStopMonthlyCredits: 300000 }, 5), [], 'above the dollar maximum');
+  assert.equal(deriveConfig(values({ usdPerCredit: 5 }), new Set(), { hardStopMonthlyCredits: 300000 }).hardStopMonthlyCredits, 300000);
+  assert.deepEqual(migrationUpdates({ hardStopDailyCredits: 100, hardStopDailyUsd: -1 }, 0.01), [{ key: 'hardStopDailyUsd', value: 1 }]);
+  for (const bad of ['', 'abc', '-5', true, null, NaN]) assert.deepEqual(migrationUpdates({ hardStopDailyCredits: bad }, 0.01), []);
+});
+
+test('P4-3: a price of 0 is not a valid setting, so it cannot turn dollar limits off', () => {
+  assert.equal(validateSetting('usdPerCredit', 0).ok, false);
+  assert.equal(validateSetting('usdPerCredit', 0.0001).ok, true);
 });
 
 test('4.8: removed and replaced settings are deprecated in package.json and gone from the form', () => {

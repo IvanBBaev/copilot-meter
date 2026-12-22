@@ -278,5 +278,24 @@ test('extension wiring', { skip: SKIP }, async (t) => {
     await setSettings({ hardStopEnabled: false, hardStopSessionUsd: undefined, monthlyBudgetUsd: undefined });
   });
 
+  await t.test('P4-1/P4-3: the refresh repairs limits a 0.5.x window loosened; a price of 0 keeps them', async () => {
+    const file = lifecycle.hookPaths(home).config;
+    const day = () => (/^TOKEN_ALERT_HARD_STOP_DAY=(.*)$/m.exec(fs.readFileSync(file, 'utf8')) || [])[1];
+    const put = (/** @type {number} */ n) => fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^TOKEN_ALERT_HARD_STOP_DAY=.*$/m, `TOKEN_ALERT_HARD_STOP_DAY=${n}`));
+    await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 20 });
+    assert.equal(day(), '2000');
+    for (const looser of [0, 5000]) {
+      put(looser);
+      await commands['copilotMeter.refresh']();
+      assert.equal(day(), '2000', `${looser} is looser than the setting`);
+    }
+    put(1500);
+    await commands['copilotMeter.refresh']();
+    assert.equal(day(), '1500', 'a stricter limit of another editor is left alone');
+    await setSettings({ usdPerCredit: 0 });
+    assert.equal(day(), '2000');
+    await setSettings({ usdPerCredit: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });
+  });
+
   for (const s of context.subscriptions) s.dispose();
 });

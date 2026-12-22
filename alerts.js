@@ -179,13 +179,21 @@ function isFile(file) {
  * The budget levels the hook recorded for this billing month and today. Read-only; anything that
  * is not a regular small file holding a number counts as 0.
  * @param {string} stateDir <hook dir>/state
- * @param {{ now: Date, cycleStartDay?: number }} opts
+ * @param {{ now: Date, cycleStartDay?: number, since?: number }} opts since: epoch ms; levels recorded earlier count as 0.
  * @returns {Levels}
  */
 function readHookLevels(stateDir, opts) {
   /** @param {string} name */
   const level = (name) => {
-    const line = firstLine(path.join(stateDir, name));
+    const file = path.join(stateDir, name);
+    const line = firstLine(file);
+    if (line !== null && opts.since) {
+      try {
+        if (fs.statSync(file).mtimeMs < opts.since) return 0;
+      } catch {
+        return 0;
+      }
+    }
     return line !== null && LEVEL_RE.test(line) ? Math.floor(Number(line)) : 0;
   };
   return {
@@ -204,12 +212,38 @@ function hookNotifiedEffort(stateDir, sid) {
 }
 
 /**
- * Marker names. A billing month or day key followed by the level.
+ * Marker names: a billing month or day key and the budget, followed by the level. Levels are
+ * percentages, so those shown for one budget say nothing about another.
  * @param {Date} now
  * @param {number} cycleStartDay
+ * @param {number} budget Monthly budget in credits.
  */
-function periodPrefixes(now, cycleStartDay) {
-  return { month: `month-${cycleKey(cycleStartDay, now)}-`, day: `day-${localDay(now)}-` };
+function periodPrefixes(now, cycleStartDay, budget) {
+  const b = `b${Math.round(Number(budget) || 0)}`;
+  return { month: `month-${cycleKey(cycleStartDay, now)}-${b}-`, day: `day-${localDay(now)}-${b}-` };
+}
+
+/**
+ * When the budget last changed (epoch ms), 0 when it has not since it was first seen. The hook
+ * records levels without the budget, so those written before a change do not count.
+ * @param {string} dir
+ * @param {number} budget
+ * @param {number} now Epoch ms.
+ */
+function budgetSince(dir, budget, now) {
+  const file = path.join(dir, 'budget');
+  const b = Math.round(Number(budget) || 0);
+  const m = /^(\d+) (\d+)$/.exec(firstLine(file) || '');
+  if (m && Number(m[1]) === b) return Number(m[2]);
+  const since = m ? now : 0;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, `${b} ${since}\n`);
+  } catch {
+    // Not writable: the hook's levels count as before.
+    return 0;
+  }
+  return since;
 }
 
 /**
@@ -237,19 +271,27 @@ function shownLevels(dir, prefixes) {
   return out;
 }
 
+/** Markers this window claimed but could not write. */
+/** @type {Set<string>} */
+const unwritten = new Set();
+
 /**
  * Creates a marker exclusively. True when this call created it (this window shows the alert).
- * When the folder cannot be written, the alert is shown rather than lost.
+ * When the folder cannot be written, the alert is shown rather than lost, once per window.
  * @param {string} dir
  * @param {string} name
  */
 function claim(dir, name) {
+  const file = path.join(dir, name);
+  if (unwritten.has(file)) return false;
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, name), '', { flag: 'wx' });
+    fs.writeFileSync(file, '', { flag: 'wx' });
     return true;
   } catch (err) {
-    return /** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST';
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'EEXIST') return false;
+    unwritten.add(file);
+    return true;
   }
 }
 
@@ -287,7 +329,7 @@ function prune(dir, now, maxAgeDays = 40) {
     return;
   }
   for (const n of names) {
-    if (n === stamp) continue;
+    if (n === stamp || n === 'budget') continue;
     const file = path.join(dir, n);
     try {
       const st = fs.lstatSync(file);
@@ -308,12 +350,13 @@ function prune(dir, now, maxAgeDays = 40) {
  * @param {Array<[string, number]>} entries globalState keys and values.
  * @param {Date} now
  * @param {number} cycleStartDay
+ * @param {number} budget Monthly budget in credits.
  */
-function migrateLegacy(dir, entries, now, cycleStartDay) {
+function migrateLegacy(dir, entries, now, cycleStartDay, budget) {
   const start = billingCycle(cycleStartDay, now).start;
   const monthKey = `month-${start.getFullYear()}-${start.getMonth() + 1}-${start.getDate()}`;
   const dayKey = `day-${now.toDateString()}`;
-  const prefixes = periodPrefixes(now, cycleStartDay);
+  const prefixes = periodPrefixes(now, cycleStartDay, budget);
   /** @type {string[]} */
   const legacy = [];
   for (const [k, v] of entries) {
@@ -365,12 +408,13 @@ function collect(input) {
 
   if (cfg.notifyThresholds) {
     const hookBudget = !!stateDir && cfg.hookPopups !== false;
-    const prefixes = periodPrefixes(now, cycleStartDay);
+    const prefixes = periodPrefixes(now, cycleStartDay, cfg.monthlyBudget);
+    const since = budgetSince(dir, cfg.monthlyBudget, ms);
     const alert = decideBudgetAlert({
       monthPct: st.monthPct,
       dayPct: st.dayPct,
       shown: shownLevels(dir, prefixes),
-      hook: hookBudget ? readHookLevels(stateDir, { now, cycleStartDay }) : null,
+      hook: hookBudget ? readHookLevels(stateDir, { now, cycleStartDay, since }) : null,
       snoozed: isSnoozed(dir, now),
     });
     const key = alert ? `${prefixes[alert.kind]}${alert.level}` : '';
@@ -388,7 +432,9 @@ function collect(input) {
       const hookEffort = !!stateDir && cfg.hookMaxEffortNotice !== false;
       const key = `effort-${sid}`;
       const hookSaid = hookEffort && hookNotifiedEffort(stateDir, sid);
-      if (!hookSaid && (!hookEffort || grace.due(key, ms, graceMs)) && claim(dir, key)) {
+      // The hook deletes its marker when the session ends, while VS Code still counts it as live.
+      if (hookSaid) claim(dir, key);
+      else if ((!hookEffort || grace.due(key, ms, graceMs)) && claim(dir, key)) {
         out.push({ kind: 'effort', text: `${PRODUCT}: this Copilot CLI session runs on reasoning effort "max", the most expensive setting. /model switches to High or Auto.`, actions: [ACTION_DETAILS] });
       }
     }

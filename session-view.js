@@ -281,7 +281,7 @@ function sessionPickItems(list, cfg, separatorKind) {
  *   getHistoryPath: () => string,
  *   logError?: (what: string, err?: unknown) => void,
  * }} deps
- * @returns {(arg?: unknown) => Promise<void>}
+ * @returns {((arg?: unknown) => Promise<void>) & { update: () => Promise<void> }} update() renders an open panel again.
  */
 function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = () => {} }) {
   /** @type {import('vscode').WebviewPanel | undefined} */
@@ -339,7 +339,8 @@ function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = ()
     }
   }
 
-  return async function showSession(arg) {
+  /** @param {unknown} [arg] */
+  async function showSession(arg) {
     const cfg = getConfig();
     if (!fs.existsSync(cfg.dbPath)) {
       vscode.window.showInformationMessage('Copilot Spend Guard: there is no Copilot CLI session store yet.');
@@ -366,7 +367,8 @@ function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = ()
       panel.reveal();
     }
     await render();
-  };
+  }
+  return Object.assign(showSession, { update: render });
 }
 
 module.exports = { sessionHtml, sessionPickItems, createSessionCommand, contextChart, SCRIPT };

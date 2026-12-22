@@ -303,12 +303,14 @@ function table(headers, rows, align) {
 }
 
 /**
- * One line of text, shortened to `max` characters.
+ * One line of text without control characters (a session title must not drive the terminal),
+ * shortened to `max` characters.
  * @param {string} s
  * @param {number} max
  */
 function clip(s, max) {
-  const flat = s.replace(/\s+/g, ' ').trim();
+  // eslint-disable-next-line no-control-regex
+  const flat = s.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 

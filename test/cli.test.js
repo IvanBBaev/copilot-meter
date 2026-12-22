@@ -7,7 +7,7 @@ const path = require('path');
 const { spawnSync, spawn } = require('child_process');
 const { ROOT, tempDir, sqlite } = require('./helpers');
 const { billingCycle } = require('../usage');
-const { parseOptions, parseDay, periodStart, readHookConfig, budgetFrom, parseReportArgs } = require('../cli-report');
+const { parseOptions, parseDay, periodStart, readHookConfig, budgetFrom, parseReportArgs, clip } = require('../cli-report');
 const { parseWatchArgs } = require('../cli-watch');
 
 const CLI = path.join(ROOT, 'bin', 'cli.js');
@@ -360,6 +360,23 @@ test('watch prints a live line per interval without clearing a non-terminal, and
   const lines = r.stdout.trim().split('\n');
   assert.ok(lines.length >= 2);
   assert.match(lines[0], /^\d\d:\d\d:\d\d {2}· {2}session \$0\.05 \(1 call, live\) {2}· {2}today \$0\.45 {2}· {2}month \$0\.45 \(2%\) {2}· {2}last hour \$0\.45\/h$/);
+});
+
+test('P4-11: watch ends quietly when its reader goes away', async () => {
+  const h = populated();
+  const p = spawn(process.execPath, [CLI, 'watch', '--interval', '1'], { env: h.env() });
+  let stderr = '';
+  p.stderr.on('data', (c) => { stderr += c; });
+  p.stdout.once('data', () => p.stdout.destroy());
+  const timer = setTimeout(() => p.kill('SIGKILL'), 20000);
+  const status = await new Promise((r) => p.on('close', r));
+  clearTimeout(timer);
+  assert.equal(status, 0);
+  assert.equal(stderr, '');
+});
+
+test('P4-11: control characters of session texts do not reach the terminal', () => {
+  assert.equal(clip('a\x1b[31mred\x07\x9b2J\nb', 60), 'a [31mred 2J b');
 });
 
 test('watch validates --interval and needs the store', () => {

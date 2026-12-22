@@ -170,7 +170,45 @@ test('EXT-6: markers older than 40 days are pruned once a day', () => {
 
 test('EXT-6: the levels of 0.5.x in globalState become markers and the keys are dropped', () => {
   const dir = path.join(tempDir(), 'alerts');
-  const legacy = alerts.migrateLegacy(dir, [['month-2026-12-1', 150], [`day-${NOW.toDateString()}`, 300], ['day-Mon Nov 02 2026', 100], ['hardStopPausedUntil', 5]], NOW, 1);
+  const legacy = alerts.migrateLegacy(dir, [['month-2026-12-1', 150], [`day-${NOW.toDateString()}`, 300], ['day-Mon Nov 02 2026', 100], ['hardStopPausedUntil', 5]], NOW, 1, 1900);
   assert.deepEqual(legacy, ['month-2026-12-1', `day-${NOW.toDateString()}`, 'day-Mon Nov 02 2026']);
-  assert.deepEqual(alerts.shownLevels(dir, { month: `month-${cycleKey(1, NOW)}-`, day: `day-${localDay(NOW)}-` }), { month: 150, day: 200 });
+  assert.deepEqual(alerts.shownLevels(dir, { month: `month-${cycleKey(1, NOW)}-b1900-`, day: `day-${localDay(NOW)}-b1900-` }), { month: 150, day: 200 });
+});
+
+test('P4-5: the max-effort notice the hook showed does not come back after the session ends', () => {
+  const state = tempDir();
+  const a = /** @type {any} */ (input({ stateDir: state, cfg: { ...cfg, notifyThresholds: false, warnContextTokens: 0 } }));
+  fs.writeFileSync(path.join(state, 'max-sess-1'), '');
+  assert.deepEqual(alerts.collect(a), []);
+  fs.rmSync(path.join(state, 'max-sess-1'));
+  for (const s of [30, 95, 125]) assert.deepEqual(alerts.collect({ ...a, now: new Date(NOW.getTime() + s * 1000) }), []);
+});
+
+test('P4-6: a changed budget starts its own ladder, for VS Code and for the levels of the hook', () => {
+  const at = (/** @type {number} */ monthPct, /** @type {number} */ monthlyBudget, over = {}) => /** @type {any} */ ({ ...base, cfg: { ...cfg, monthlyBudget }, status: { ...base.status, dayPct: 0, monthPct }, ...over });
+  let base = /** @type {any} */ (input({ live: false }));
+  assert.equal(alerts.collect(at(105, 1900)).length, 1);
+  assert.equal(alerts.collect(at(40, 10000)).length, 0);
+  assert.equal(alerts.collect(at(75, 10000)).length, 1);
+  assert.equal(alerts.collect(at(76, 10000)).length, 0, 'once');
+  // The hook recorded 100% of the old budget.
+  const state = tempDir();
+  const file = path.join(state, `month-${cycleKey(1, NOW)}`);
+  fs.writeFileSync(file, '100\n');
+  const before = new Date(NOW.getTime() - 60000);
+  fs.utimesSync(file, before, before);
+  base = /** @type {any} */ (input({ live: false, stateDir: state }));
+  const later = (/** @type {number} */ s) => ({ now: new Date(NOW.getTime() + s * 1000) });
+  alerts.collect(at(100, 1900));
+  assert.equal(alerts.collect(at(100, 1900, later(200))).length, 0, 'the hook showed it');
+  alerts.collect(at(75, 10000, later(210)));
+  assert.equal(alerts.collect(at(75, 10000, later(310))).length, 1, 'the old level does not silence the new budget');
+});
+
+test('P4-7: with an unwritable marker folder an alert shows once per window, not on every refresh', () => {
+  const blocked = path.join(tempDir(), 'file');
+  fs.writeFileSync(blocked, '');
+  const a = /** @type {any} */ (input({ live: false, dir: path.join(blocked, 'alerts') }));
+  assert.equal(alerts.collect(a).length, 1);
+  assert.equal(alerts.collect(a).length, 0);
 });

@@ -125,6 +125,8 @@ function runWatch(args, ctx) {
       resolve(0);
     };
 
+    // The reader went away (`watch | head -1`): stop quietly. Stays attached for writes in flight.
+    stdout.on('error', stop);
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
     timer = setInterval(tick, parsed.interval * 1000);

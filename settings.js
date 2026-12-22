@@ -35,7 +35,7 @@ const SETTINGS = [
   // Budget
   { key: 'includedCredits', group: 'Budget', type: 'number', default: 1900, min: 1, step: 100, label: 'Included in your plan (AI credits per month)', description: 'AI credits your Copilot plan includes per user per month. Used as your budget while "My monthly budget" is 0.' },
   { key: 'monthlyBudgetUsd', group: 'Budget', type: 'number', default: 0, min: 0, max: 1000000, step: 5, label: 'My monthly budget (USD, 0 = what the plan includes)', description: 'The monthly amount in dollars that the colours, lamps, alerts and forecast compare against. 0 uses the amount your plan includes.' },
-  { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0, step: 0.001, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD.' },
+  { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0.0001, step: 0.001, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD. Your budget and hard stops are set in dollars, so changing the price changes how many credits they allow.' },
   { key: 'workdays', group: 'Budget', type: 'number', default: 21, min: 1, max: 31, step: 1, integer: true, label: 'Working days per month', description: 'Used to derive the daily budget from the monthly budget.' },
   { key: 'billingCycleStartDay', group: 'Budget', type: 'number', default: 1, min: 1, max: 28, step: 1, integer: true, label: 'Billing cycle starts on day', description: 'Day of the month on which the billing month starts. "This month" and the forecast follow it.' },
 
@@ -94,7 +94,7 @@ const ALL_SETTINGS = [...SETTINGS, ...ADVANCED_SETTINGS];
 
 /**
  * Settings of 0.5.x that are no longer used. They stay contributed, marked deprecated (VS Code hides
- * them unless set), so the one-time migration in settings-migration.js can read and clear them.
+ * them unless set), so settings-migration.js can read them.
  * @typedef {Object} LegacySettingDef
  * @property {string} key
  * @property {'number'|'boolean'} type
@@ -105,10 +105,10 @@ const ALL_SETTINGS = [...SETTINGS, ...ADVANCED_SETTINGS];
 
 /** @type {LegacySettingDef[]} */
 const LEGACY_SETTINGS = [
-  { key: 'monthlyBudget', type: 'number', default: 1900, replacedBy: 'includedCredits', deprecationMessage: 'Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Moved automatically.' },
-  { key: 'hardStopSessionCredits', type: 'number', default: 0, replacedBy: 'hardStopSessionUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopSessionUsd (dollars). Moved automatically.' },
-  { key: 'hardStopDailyCredits', type: 'number', default: 0, replacedBy: 'hardStopDailyUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopDailyUsd (dollars). Moved automatically.' },
-  { key: 'hardStopMonthlyCredits', type: 'number', default: 0, replacedBy: 'hardStopMonthlyUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Moved automatically.' },
+  { key: 'monthlyBudget', type: 'number', default: 1900, replacedBy: 'includedCredits', deprecationMessage: 'Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Copied automatically; ignored once includedCredits is set.' },
+  { key: 'hardStopSessionCredits', type: 'number', default: 0, replacedBy: 'hardStopSessionUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopSessionUsd (dollars). Copied automatically; ignored once that is set.' },
+  { key: 'hardStopDailyCredits', type: 'number', default: 0, replacedBy: 'hardStopDailyUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopDailyUsd (dollars). Copied automatically; ignored once that is set.' },
+  { key: 'hardStopMonthlyCredits', type: 'number', default: 0, replacedBy: 'hardStopMonthlyUsd', deprecationMessage: 'Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Copied automatically; ignored once that is set.' },
   { key: 'showLiveIndicator', type: 'boolean', default: true, replacedBy: '', deprecationMessage: 'No longer used: with the lamps off, a pulse icon always marks a live session.' },
   { key: 'statusBarPriority', type: 'number', default: 100.11, replacedBy: '', deprecationMessage: 'No longer used: the item always sits just left of the Language Mode / Copilot icons.' },
 ];

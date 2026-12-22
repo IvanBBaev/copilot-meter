@@ -272,11 +272,12 @@ test('2.1: VS Code Chat cost is shown apart: partial, complete, not recorded, ne
     });
     return markup(view.detailsHtml(/** @type {any} */ (model({ details }, cfg({ usdPerCredit: 0.01 }))), 'n'));
   };
-  const row = (/** @type {string} */ html, /** @type {string} */ name) => (html.match(/<tr>.*?<\/tr>/gs) || []).find((r) => r.includes(name)) || '';
+  const row = (/** @type {string} */ html, /** @type {string} */ name) => (html.match(/<tr[ >].*?<\/tr>/gs) || []).find((r) => r.includes(name)) || '';
   const html = render({});
   assert.match(html, /Recorded cost<\/div><div class="v">\$8\.10<\/div><div class="s">recorded for 64 of 517 requests · not part of the budget above/);
   assert.match(row(html, '>partial<'), /\$8\.10 <span class="muted">\(64 of 517 requests\)/);
   assert.match(row(html, '>none<'), /<td class="n">not recorded<\/td>/);
+  assert.match(row(html, '>full<'), /^<tr data-match="\/w\/full">/, 'the filter also matches the full path');
   assert.match(row(html, '>full<'), /<td class="n">\$1\.00<\/td>/);
   assert.match(row(html, '2026-12-01'), /not recorded/, 'a usage.js without the cost fields');
   assert.match(render({ credits: null, requestsWithCost: 0, requestsWithoutCost: 517 }), /<div class="v">not recorded<\/div><div class="s">VS Code recorded no cost/);

@@ -171,9 +171,9 @@
         "copilotMeter.usdPerCredit": {
           "type": "number",
           "default": 0.01,
-          "description": "Price of one AI credit in USD.",
+          "description": "Price of one AI credit in USD. Your budget and hard stops are set in dollars, so changing the price changes how many credits they allow.",
           "scope": "application",
-          "minimum": 0
+          "minimum": 0.0001
         },
         "copilotMeter.workdays": {
           "type": "integer",
@@ -441,30 +441,30 @@
         "copilotMeter.monthlyBudget": {
           "type": "number",
           "default": 1900,
-          "description": "Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Moved automatically.",
+          "description": "Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Copied automatically; ignored once includedCredits is set.",
           "scope": "application",
-          "deprecationMessage": "Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Moved automatically."
+          "deprecationMessage": "Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Copied automatically; ignored once includedCredits is set."
         },
         "copilotMeter.hardStopSessionCredits": {
           "type": "number",
           "default": 0,
-          "description": "Replaced by copilotMeter.hardStopSessionUsd (dollars). Moved automatically.",
+          "description": "Replaced by copilotMeter.hardStopSessionUsd (dollars). Copied automatically; ignored once that is set.",
           "scope": "application",
-          "deprecationMessage": "Replaced by copilotMeter.hardStopSessionUsd (dollars). Moved automatically."
+          "deprecationMessage": "Replaced by copilotMeter.hardStopSessionUsd (dollars). Copied automatically; ignored once that is set."
         },
         "copilotMeter.hardStopDailyCredits": {
           "type": "number",
           "default": 0,
-          "description": "Replaced by copilotMeter.hardStopDailyUsd (dollars). Moved automatically.",
+          "description": "Replaced by copilotMeter.hardStopDailyUsd (dollars). Copied automatically; ignored once that is set.",
           "scope": "application",
-          "deprecationMessage": "Replaced by copilotMeter.hardStopDailyUsd (dollars). Moved automatically."
+          "deprecationMessage": "Replaced by copilotMeter.hardStopDailyUsd (dollars). Copied automatically; ignored once that is set."
         },
         "copilotMeter.hardStopMonthlyCredits": {
           "type": "number",
           "default": 0,
-          "description": "Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Moved automatically.",
+          "description": "Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Copied automatically; ignored once that is set.",
           "scope": "application",
-          "deprecationMessage": "Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Moved automatically."
+          "deprecationMessage": "Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Copied automatically; ignored once that is set."
         },
         "copilotMeter.showLiveIndicator": {
           "type": "boolean",

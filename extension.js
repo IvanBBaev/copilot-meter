@@ -78,6 +78,26 @@ function legacyValues(c) {
   return out;
 }
 
+/**
+ * True when config.env is missing, or allows more than the hard-stop limits in the settings.
+ * @param {string} file
+ * @param {Record<string, any>} cfg
+ */
+function hookConfigNeedsRepair(file, cfg) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT';
+  }
+  if (!cfg.hardStopEnabled) return false;
+  return [['SESSION', cfg.hardStopSessionCredits], ['DAY', cfg.hardStopDailyCredits], ['MONTH', cfg.hardStopMonthlyCredits]].some(([name, limit]) => {
+    const m = new RegExp(`^TOKEN_ALERT_HARD_STOP_${name}=([0-9.]+)$`, 'm').exec(text);
+    const inFile = m ? Number(m[1]) : 0;
+    return limit > 0 && (!(inFile > 0) || inFile > limit + 1e-6);
+  });
+}
+
 /** Fixed position: just left of the Language Mode / Copilot icon group. */
 const STATUS_BAR_PRIORITY = 100.11;
 
@@ -164,14 +184,18 @@ function activate(context) {
   /**
    * Writes config.env next to the installed hook when its content changes. The pause is re-read
    * just before, so a window never writes back a pause state it has not seen.
-   * @param {boolean} [onlyIfMissing] Periodic calls only create a missing file (hook installed
-   *   while VS Code runs); a window that has not yet seen a settings change must not undo it.
+   * @param {boolean} [periodic] Periodic calls only create a missing file (hook installed while
+   *   VS Code runs) or tighten limits that are looser than the settings, which a window running
+   *   0.5.x can leave behind. Only tightening keeps two editors with different settings from
+   *   overwriting each other on every refresh.
    */
-  function syncHookConfig(onlyIfMissing = false) {
+  function syncHookConfig(periodic = false) {
     const home = copilotHome();
-    if (onlyIfMissing && fs.existsSync(lifecycle.hookPaths(home).config)) return;
     try {
-      lifecycle.writeHookConfigFile(home, lifecycle.hookConfigText(cfg, pausedUntil()));
+      // Re-read: this window may not have seen the latest settings change yet.
+      const current = periodic ? readConfig() : cfg;
+      if (periodic && !hookConfigNeedsRepair(lifecycle.hookPaths(home).config, current)) return;
+      lifecycle.writeHookConfigFile(home, lifecycle.hookConfigText(current, pausedUntil()));
     } catch (err) {
       logError('Could not write the hook config', err);
     }
@@ -353,7 +377,7 @@ function activate(context) {
       .then(undefined, (/** @type {unknown} */ err) => logError('Setup failed', err));
   }
 
-  /** Moves the 0.5.x credit settings to their dollar replacements and clears dropped ones (4.2, 4.8). */
+  /** Copies the 0.5.x credit settings to their dollar replacements and clears dropped ones (4.2, 4.8). */
   async function migrateSettings() {
     const c = vscode.workspace.getConfiguration('copilotMeter');
     /** @type {Record<string, unknown>} */
@@ -364,7 +388,7 @@ function activate(context) {
     }
     const updates = migrationUpdates(user, cfg.usdPerCredit);
     for (const u of updates) await c.update(u.key, u.value, vscode.ConfigurationTarget.Global);
-    if (updates.length) log.info(`Moved settings of an earlier version: ${updates.map((u) => `${u.key}${u.value === undefined ? ' (removed)' : ` = ${u.value}`}`).join(', ')}`);
+    if (updates.length) log.info(`Copied settings of an earlier version: ${updates.map((u) => `${u.key}${u.value === undefined ? ' (removed)' : ` = ${u.value}`}`).join(', ')}`);
   }
 
   /**
@@ -622,7 +646,7 @@ function activate(context) {
   function migrateAlertState() {
     const keys = typeof context.globalState.keys === 'function' ? context.globalState.keys() : [];
     try {
-      const legacy = alerts.migrateLegacy(alertDir, keys.map((k) => [k, Number(context.globalState.get(k, 0))]), new Date(), cfg.billingCycleStartDay);
+      const legacy = alerts.migrateLegacy(alertDir, keys.map((k) => [k, Number(context.globalState.get(k, 0))]), new Date(), cfg.billingCycleStartDay, cfg.monthlyBudget);
       for (const k of legacy) context.globalState.update(k, undefined);
     } catch (err) {
       logError('Could not migrate the alert state', err);
@@ -769,6 +793,7 @@ function activate(context) {
     historyTimer = setInterval(() => rebuildHistory(), cfg.historyRebuildMinutes * 60 * 1000);
   }
 
+  const showSession = createSessionCommand({ vscode, getConfig: () => cfg, getHistoryPath: history, logError });
   context.subscriptions.push(
     log,
     vscode.commands.registerCommand('copilotMeter.refresh', refresh),
@@ -777,7 +802,7 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.removeHook', removeHookCommand),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
     // Optional argument: a session id (string or { sessionId }); without one a quick pick opens.
-    vscode.commands.registerCommand('copilotMeter.showSession', createSessionCommand({ vscode, getConfig: () => cfg, getHistoryPath: history, logError })),
+    vscode.commands.registerCommand('copilotMeter.showSession', showSession),
     vscode.commands.registerCommand('copilotMeter.showLog', () => log.show(true)),
     vscode.commands.registerCommand('copilotMeter.quickActions', quickActionsCommand),
     vscode.commands.registerCommand('copilotMeter.setup', setupCommand),
@@ -812,6 +837,8 @@ function activate(context) {
         refresh();
       }
       renderSafe();
+      // An open session panel follows hidePrompts and the price too.
+      showSession.update().catch((err) => logError('Could not update the session view', err));
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
     { dispose: () => {

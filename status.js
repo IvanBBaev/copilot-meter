@@ -146,7 +146,7 @@ function tooltipMarkdown(summary, status, cfg, live) {
   md += `| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${int(summary.weekCredits)} | |\n`;
   md += `| This month | ${usd(month, cfg)} | ${int(month)} | ${int(status.monthPct)}% of ${int(budget)} |\n`;
   if (status.overBudgetCredits > 0) {
-    md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int(status.overBudgetCredits)} | above your included share |\n`;
+    md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int(status.overBudgetCredits)} | above your monthly budget |\n`;
   } else {
     md += `| Remaining | ${usd(budget - month, cfg)} | ${int(budget - month)} | this month |\n`;
   }

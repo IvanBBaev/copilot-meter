@@ -21,6 +21,10 @@ dates are those of the first commit.
 - **Copilot Meter: Analyse a Session** (`copilotMeter.showSession`): prompt timeline with cost per turn, context growth and compactions, cost per sub-agent run and type, cache rebuilds after idle gaps, and tools with estimated cost (`analytics.js`, `session-view.js`).
 - Details view: the cost VS Code recorded for Copilot Chat requests, in its own column, with "not recorded" where
   there is none and the share of requests it covers. It is not added to the totals, budget or forecast.
+- Upgrading copies the credit limits of 0.5.x to the dollar settings and keeps the old keys, so a window or
+  machine still on 0.5.x does not switch hard stops off. The hook's config is repaired when its limits are looser
+  than the settings, and the price per credit must be above 0.
+- Exports contain folder names instead of full paths.
 - CLI: `report --period`, `--by`, `--since` and `--verbose` (`--json` no longer prints the last
   session's summary or working directory without it), `doctor` and `watch [--interval N]`.
 

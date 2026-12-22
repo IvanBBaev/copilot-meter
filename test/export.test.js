@@ -134,7 +134,7 @@ test('6.5: queryCalls returns one row per call in the range, ready for the CSV',
   assert.equal(all.length, 3);
   const dec = await ex.queryCalls(db, '', ex.periodRange('month', 1, NOW));
   assert.equal(dec.length, 1);
-  assert.equal(dec[0].repo, '/w/b');
+  assert.equal(dec[0].repo, 'b', 'the folder name, not its path (P4-10)');
   const csv = ex.callsCsv(dec, cfg);
   assert.match(csv, /,dev,'=cmd,user,max,300,/);
   assert.doesNotMatch(csv, /add tests|Dec work/);
@@ -184,4 +184,28 @@ test('6.5: the export command writes the chosen format to the chosen file', asyn
   const vs3 = fakeVscode(['Today', 'JSON', 'Without prompt text'], undefined);
   await ex.exportCommand(vs3, { cfg: { ...cfg, dbPath: db }, historyPath: '', logError: () => {}, now: NOW });
   assert.ok(!vs3.shown.some((s) => s.info || s.error));
+});
+
+test('P4-10: exports hold folder names, never paths or the user name', () => {
+  assert.equal(ex.folderName('/Users/jane.doe/secret-client'), 'secret-client');
+  assert.equal(ex.folderName('/Users/jane.doe'), '~');
+  assert.equal(ex.folderName('C:\\Users\\jane.doe\\'), '~');
+  assert.equal(ex.folderName('C:\\src\\app'), 'app');
+  assert.equal(ex.folderName('org/repo'), 'org/repo');
+  assert.equal(ex.folderName(null), '');
+  const d = { ...details, byRepo: [{ repo: '/Users/jane.doe/secret-client', sessions: 1, calls: 1, credits: 1 }], topSessions: [{ id: 's', cwd: '/Users/jane.doe', calls: 1, credits: 1 }], vscode: { byWorkspace: [{ workspace: '/Users/jane.doe/w' }] } };
+  for (const includePrompts of [false, true]) {
+    const ctx = { title: 't', label: 'l', range, cfg, includePrompts, now: NOW };
+    for (const out of [ex.toJson(d, ctx), ex.markdownReport(d, ctx)]) assert.doesNotMatch(out, /jane\.doe|Users/);
+  }
+  assert.equal(d.topSessions[0].cwd, '/Users/jane.doe', 'the input is not changed');
+});
+
+test('P4-2: fractions of a credit survive the CSV and the monthly report', async () => {
+  const db = store();
+  sqlite(db, 'DELETE FROM assistant_usage_events WHERE id > (SELECT MIN(id) FROM assistant_usage_events); UPDATE assistant_usage_events SET total_nano_aiu = 900000000;');
+  const all = { start: null, end: null };
+  assert.deepEqual((await ex.queryCalls(db, '', all)).map((r) => r.credits), [0.9]);
+  const r = await ex.queryRange(db, '', all, 5);
+  for (const v of [r.totals.credits, r.byModel[0].credits, r.byRepo[0].credits, r.topSessions[0].credits, r.daily[0].credits]) assert.equal(v, 0.9);
 });

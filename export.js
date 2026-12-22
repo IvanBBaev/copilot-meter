@@ -149,12 +149,38 @@ function callsCsv(rows, cfg) {
 // ---------------------------------------------------------------- JSON
 
 /**
+ * The last part of a folder path, so an export does not reveal where it is or the user name; a home
+ * folder becomes "~". Repository names ("owner/name") are returned as they are.
+ * @param {unknown} v
+ */
+function folderName(v) {
+  const s = String(v ?? '');
+  if (!/^(?:[/\\~]|[A-Za-z]:[/\\])/.test(s)) return s;
+  if (s === os.homedir() || /^(?:[A-Za-z]:)?[/\\](?:Users|home)[/\\][^/\\]+[/\\]?$/.test(s)) return '~';
+  return s.split(/[/\\]+/).filter(Boolean).pop() || s;
+}
+
+/**
+ * Shortens every folder path in a Details-like object, in place.
+ * @param {any} v
+ * @returns {any}
+ */
+function foldersOnly(v) {
+  if (!v || typeof v !== 'object') return v;
+  for (const [k, x] of Object.entries(v)) {
+    if (typeof x === 'string' && ['repo', 'cwd', 'workspace'].includes(k)) v[k] = folderName(x);
+    else foldersOnly(x);
+  }
+  return v;
+}
+
+/**
  * A copy of a Details-like object without prompt text and session summaries, unless included.
  * @param {Record<string, any>} d
  * @param {boolean} includePrompts
  */
 function sanitizeDetails(d, includePrompts) {
-  const copy = JSON.parse(JSON.stringify(d));
+  const copy = foldersOnly(JSON.parse(JSON.stringify(d)));
   if (includePrompts) return copy;
   for (const r of copy.topPrompts || []) delete r.prompt;
   for (const r of copy.topSessions || []) delete r.summary;
@@ -257,14 +283,14 @@ function markdownReport(d, ctx) {
   out.push('## Who made the calls\n');
   out.push(mdTable(['Initiator', '#Calls', '#Cost', '#Share'], list('byInitiator').map((r) => [mdCell(r.initiator), n(r.calls), $(r.credits), share(r.credits)])));
   out.push('## Repositories\n');
-  out.push(mdTable(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share'], list('byRepo').map((r) => [mdCell(r.repo), n(r.sessions), n(r.calls), $(r.credits), share(r.credits)])));
+  out.push(mdTable(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share'], list('byRepo').map((r) => [mdCell(folderName(r.repo)), n(r.sessions), n(r.calls), $(r.credits), share(r.credits)])));
 
   out.push('## Most expensive sessions\n');
   const withText = ctx.includePrompts;
   out.push(mdTable(
     ['Session', 'Folder', ...(withText ? ['Summary'] : []), '#Calls', '#Cost', 'Last call (UTC)'],
     list('topSessions').map((r) => [
-      mdCell(r.id), mdCell(path.basename(String(r.cwd || ''))),
+      mdCell(r.id), mdCell(folderName(r.cwd)),
       ...(withText ? [mdCell(String(r.summary || '').slice(0, 110))] : []),
       n(r.calls), $(r.credits), mdCell(String(r.lastAt || '').slice(0, 16).replace('T', ' ')),
     ])
@@ -295,7 +321,8 @@ function defaultFileName(what, format, date) {
 
 // ---------------------------------------------------------------- Queries
 
-const CR = `/ ${usage.NANO_PER_CREDIT}`;
+// .0: total_nano_aiu is an INTEGER column, and integer division would drop the fraction of a credit.
+const CR = `/ ${usage.NANO_PER_CREDIT}.0`;
 // A session can appear in the store and in history.db; take one row per id.
 const SES = 'LEFT JOIN (SELECT id, MAX(repository) AS repository, MAX(cwd) AS cwd, MAX(branch) AS branch, MAX(summary) AS summary FROM ses GROUP BY id) s ON s.id = e.session_id';
 
@@ -316,7 +343,7 @@ async function queryCalls(dbPath, historyPath, range) {
         e.total_nano_aiu ${CR} AS credits, e.duration_ms AS durationMs
       FROM ev e ${SES} WHERE ${rangeSql(range)}
       ORDER BY e.created_at, e.session_id, e.turn_index LIMIT ${PAGE} OFFSET ${offset}`, historyPath);
-    rows.push(...page);
+    for (const r of page) rows.push({ ...r, repo: folderName(r.repo) });
     if (page.length < PAGE) return rows;
   }
 }
@@ -481,6 +508,6 @@ async function exportCommand(vscode, deps) {
 }
 
 module.exports = {
-  CALL_COLUMNS, periodRange, cycleRange, rangeLabel, rangeSql, csvCell, toCsv, callsCsv, sanitizeDetails, toJson,
+  CALL_COLUMNS, periodRange, cycleRange, rangeLabel, rangeSql, csvCell, toCsv, callsCsv, folderName, sanitizeDetails, toJson,
   mdCell, mdTable, markdownReport, defaultFileName, queryCalls, queryRange, exportCommand,
 };

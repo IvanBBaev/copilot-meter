@@ -204,7 +204,7 @@ function noStoreHtml(cfg) {
     <p>Copilot Spend Guard shows what GitHub Copilot CLI costs you, from the session store Copilot CLI keeps on this Mac.
       That store does not exist yet: <code>${escapeHtml(cfg.dbPath)}</code>.</p>
     <p>It appears after your first Copilot CLI session. If Copilot CLI uses another folder (COPILOT_HOME), set
-      <em>Data › Session store path</em> under Settings below.</p>
+      <em>Data › Path to session-store.db</em> under Settings below.</p>
     <p><button data-action="refresh">Check again</button></p>
   </section>`;
 }
@@ -746,7 +746,7 @@ function dataHtml(m) {
         <section><h2>VS Code Chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', '#Recorded cost', ''],
           v.byModel.map((r) => `<tr><td>${e(r.model)}</td><td class="n">${int(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byModel, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'model')}</section>
         <section><h2>VS Code Chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', '#Recorded cost', ''],
-          v.byWorkspace.map((r) => `<tr><td>${e(path.basename(String(r.workspace || '')) || r.workspace)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byWorkspace, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'repo')}</section>
+          v.byWorkspace.map((r) => `<tr data-match="${e(r.workspace)}"><td>${e(path.basename(String(r.workspace || '')) || r.workspace)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byWorkspace, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'repo')}</section>
         <section><h2>VS Code Chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', '#Recorded cost', ''],
           v.daily.map((r) => `<tr><td>${e(r.day)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.daily, 'promptTokens'), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`), 'day')}</section>
       </div>`;
@@ -754,7 +754,7 @@ function dataHtml(m) {
   const history = cfg.importHistory ? m.history || null : null;
   const historyError = cfg.importHistory ? m.historyError || '' : '';
   const historyNote = !cfg.importHistory
-    ? 'Importing older sessions is off (Data › Import history).'
+    ? 'Importing older sessions is off (copilotMeter.importHistory in VS Code Settings).'
     : (history
       ? `History: ${int(history.cliCalls)} older Copilot CLI calls from ${int(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int(history.vscodeRequests)} VS Code Chat requests from ${int(history.vscodeSessions)} sessions; rebuilt ${e(localTime(history.builtAt))}.${num(history.skipped) ? ` ${int(history.skipped)} unreadable records were left out.` : ''}`
       : historyError ? '' : 'History of older sessions is being imported…')
@@ -910,7 +910,7 @@ const SCRIPT = `
       const active = q !== '' && (scope === 'all' || box.dataset.filter === scope);
       let visible = 0;
       box.querySelectorAll('tbody tr').forEach((tr) => {
-        const hit = !active || tr.textContent.toLowerCase().includes(q);
+        const hit = !active || (tr.textContent + ' ' + (tr.dataset.match || '')).toLowerCase().includes(q);
         tr.hidden = !hit;
         if (hit) visible++;
         if (active) { total++; if (hit) shown++; }
@@ -993,19 +993,28 @@ const SCRIPT = `
     el.dispatchEvent(new Event('change'));
   }));
 
+  // A selector that finds the focused control again after its part of the page was replaced.
+  const focusSelector = (el) => {
+    if (!el || !(byId('data').contains(el) || byId('header').contains(el))) return '';
+    if (el.id) return '#' + CSS.escape(el.id);
+    if (el.tagName === 'SUMMARY' && el.parentElement.id) return '#' + CSS.escape(el.parentElement.id) + ' > summary';
+    const attrs = ['data-period', 'data-action', 'data-pause', 'data-hook', 'data-set-filter', 'data-scope'].filter((a) => el.hasAttribute(a));
+    return attrs.map((a) => '[' + a + '="' + CSS.escape(el.getAttribute(a)) + '"]').join('');
+  };
+
   window.addEventListener('message', (event) => {
     const m = event.data;
     if (!m || typeof m !== 'object') return;
     if (m.type === 'update') {
-      // The focused control inside the data part (the filter box) keeps focus and caret.
+      // The focused control keeps focus, the filter box also its caret.
       const active = document.activeElement;
-      const keepId = active && active.id && byId('data').contains(active) ? active.id : '';
+      const keep = focusSelector(active);
       const caret = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null;
       byId('header').innerHTML = m.header;
       byId('data').innerHTML = m.data;
       applyOpen();
       applyFilter();
-      const again = keepId ? byId(keepId) : null;
+      const again = keep ? document.querySelector(keep) : null;
       if (again) {
         again.focus();
         if (caret && again instanceof HTMLInputElement) try { again.setSelectionRange(caret[0], caret[1]); } catch (err) { /* not a text input */ }

@@ -8,8 +8,12 @@
  * config.env) keeps working in credits: deriveConfig adds the credit values to the configuration
  * once, at the boundary where settings are read.
  *
- * The 0.5.x credit settings are moved once by migrationUpdates and, until then, still honoured.
+ * The 0.5.x credit settings are copied by migrationUpdates and honoured while their replacement is
+ * unset. They are not deleted in this release: a window still running 0.5.x, a synced machine or a
+ * downgrade reads them, and would write limits of 0 (hard stops off) for the hook if they were gone.
  */
+
+const { validateSetting } = require('./settings');
 
 /** Pairs of [new USD key, credit key used downstream and by 0.5.x]. */
 const LIMITS = /** @type {const} */ ([
@@ -24,10 +28,19 @@ const DROPPED = ['showLiveIndicator', 'statusBarPriority'];
 /** Rounds away binary noise such as 0.07 / 0.01 = 7.000000000000001. */
 const round6 = (/** @type {number} */ n) => Math.round(n * 1e6) / 1e6;
 
-/** @param {unknown} v @returns {number | null} A finite, non-negative number, or null. */
+/**
+ * A 0.5.x value by the 0.5.x rules: a finite, non-negative number or a numeric string, else null.
+ * @param {unknown} v
+ * @returns {number | null}
+ */
 function amount(v) {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v !== 'number' && !(typeof v === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(v))) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
+
+/** @param {string} key @param {unknown} v True when `v` is a usable user value of the setting. */
+const isSet = (key, v) => v !== undefined && validateSetting(key, v).ok;
 
 /**
  * USD to AI credits; 0 when no price is set (a dollar limit cannot be converted).
@@ -68,9 +81,10 @@ function deriveConfig(values, userSet, legacy) {
 }
 
 /**
- * The one-time move of the 0.5.x settings: new values first, then the old keys removed (undefined),
- * so an interrupted migration never loses a limit. Credit limits stay where they are while no price
- * per credit is set, because they cannot be expressed in dollars; deriveConfig keeps applying them.
+ * Copies the 0.5.x credit settings to their replacements and clears the dropped display settings.
+ * The credit settings themselves stay (see above). A limit that has no valid dollar equivalent (no
+ * price, or above the maximum) is not written; deriveConfig keeps applying the credit value. An
+ * invalid value in the new key counts as unset.
  * @param {Record<string, unknown>} user User values of the legacy and the new keys, by key.
  * @param {number} usdPerCredit The effective price per credit.
  * @returns {Array<{ key: string, value: any }>}
@@ -78,24 +92,16 @@ function deriveConfig(values, userSet, legacy) {
 function migrationUpdates(user, usdPerCredit) {
   /** @type {Array<{ key: string, value: any }>} */
   const writes = [];
-  /** @type {Array<{ key: string, value: any }>} */
-  const removals = [];
-  if (user.monthlyBudget !== undefined) {
-    const old = amount(user.monthlyBudget);
-    if (user.includedCredits === undefined && old !== null && old >= 1) writes.push({ key: 'includedCredits', value: old });
-    removals.push({ key: 'monthlyBudget', value: undefined });
-  }
+  const oldBudget = amount(user.monthlyBudget);
+  if (!isSet('includedCredits', user.includedCredits) && oldBudget !== null && oldBudget >= 1) writes.push({ key: 'includedCredits', value: oldBudget });
   for (const [usdKey, creditKey] of LIMITS) {
-    if (user[creditKey] === undefined) continue;
     const old = amount(user[creditKey]);
-    if (old !== null && old > 0) {
-      if (!(usdPerCredit > 0)) continue;
-      if (user[usdKey] === undefined) writes.push({ key: usdKey, value: round6(old * usdPerCredit) });
-    }
-    removals.push({ key: creditKey, value: undefined });
+    if (old === null || old === 0 || !(usdPerCredit > 0) || isSet(usdKey, user[usdKey])) continue;
+    const value = round6(old * usdPerCredit);
+    if (value > 0 && isSet(usdKey, value)) writes.push({ key: usdKey, value });
   }
-  for (const key of DROPPED) if (user[key] !== undefined) removals.push({ key, value: undefined });
-  return [...writes, ...removals];
+  for (const key of DROPPED) if (user[key] !== undefined) writes.push({ key, value: undefined });
+  return writes;
 }
 
 /**

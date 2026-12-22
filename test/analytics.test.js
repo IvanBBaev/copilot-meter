@@ -321,7 +321,8 @@ test('copilotMeter.showSession: argument, quick pick, hardened panel, package.js
       },
     },
   });
-  const show = sv.createSessionCommand({ vscode, getConfig: () => ({ dbPath: fx.db, usdPerCredit: 0.01 }), getHistoryPath: () => '' });
+  let hidePrompts = false;
+  const show = sv.createSessionCommand({ vscode, getConfig: () => ({ dbPath: fx.db, usdPerCredit: 0.01, hidePrompts }), getHistoryPath: () => '' });
 
   await show(S1);
   assert.equal(picks.length, 0, 'an id argument skips the quick pick');
@@ -329,6 +330,10 @@ test('copilotMeter.showSession: argument, quick pick, hardened panel, package.js
   assert.equal(panel.options.enableScripts, true);
   assert.equal(panel.title, 'Session sess-111');
   assert.match(panel.html, /second prompt/);
+  hidePrompts = true;
+  await show.update();
+  assert.doesNotMatch(panel.html, /second prompt/, 'P4-9: an open panel follows hidePrompts');
+  hidePrompts = false;
 
   await show({ sessionId: S2 });
   assert.equal(panel.revealed, 1, 'the panel is reused');
