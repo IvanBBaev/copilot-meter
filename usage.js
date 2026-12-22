@@ -239,7 +239,11 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
 async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const P = `p AS (SELECT ${sinceExpr(period, opts.cycleStartDay)} AS s)`;
   const TOP = Math.min(200, Math.max(1, Math.floor(Number(opts.topN) || 15)));
-  const E = `ev e, p WHERE e.created_at >= p.s`;
+  // Lifetime spending includes undated calls. Time charts only use dated measurements.
+  const callFilter = period === 'all' ? '1' : 'e.created_at >= p.s';
+  const promptFilter = period === 'all' ? '1' : "replace(t.timestamp, ' ', 'T') >= p.s";
+  const E = `ev e, p WHERE ${callFilter}`;
+  const datedCalls = 'ev e, p WHERE e.created_at >= p.s';
   // Both sums must describe the same calls. Use full duration when first-token timing is absent.
   const generationMs = '(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0))';
   const timedOutput = `FILTER (WHERE e.output_tokens >= 0 AND COALESCE(e.time_to_first_token_ms, 0) >= 0 AND ${generationMs} > 0)`;
@@ -287,7 +291,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(json_extract(j.value, '$.tokenCount')) AS tokens,
         SUM(1.0 * json_extract(j.value, '$.tokenCount') * json_extract(j.value, '$.costPerBatch') / json_extract(j.value, '$.batchSize')) ${CR} AS credits
       FROM ev e JOIN p CROSS JOIN json_each(CASE WHEN json_valid(e.token_details_json) THEN e.token_details_json END) j
-      WHERE e.created_at >= p.s AND j.type = 'object'
+      WHERE ${callFilter} AND j.type = 'object'
         AND json_type(j.value, '$.tokenType') = 'text' AND json_extract(j.value, '$.tokenType') <> ''
       GROUP BY tokenType ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
@@ -313,14 +317,14 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     q(`WITH ${P} SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo,
         COUNT(DISTINCT e.session_id) AS sessions, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ev e JOIN p LEFT JOIN ses s ON s.id = e.session_id
-      WHERE e.created_at >= p.s GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
+      WHERE ${callFilter} GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
     q(`WITH ${P}, top AS (
         SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
                MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt, MAX(e.input_tokens) AS maxContext
         FROM ${E} GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, s.summary AS summary, s.cwd AS cwd, s.branch AS branch,
         (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> ''
-          AND replace(t.timestamp, ' ', 'T') >= p.s) AS prompts,
+          AND ${promptFilter}) AS prompts,
         (SELECT COUNT(*) FROM session_files f WHERE f.session_id = top.id
           AND replace(f.first_seen_at, ' ', 'T') >= p.s) AS files,
         (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id ORDER BY x.created_at DESC LIMIT 1) AS effort
@@ -334,16 +338,16 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       LEFT JOIN ses s ON s.id = top.sid ORDER BY top.credits DESC`),
     q(`WITH ${P} SELECT CAST(strftime('%H', e.created_at, 'localtime') AS INT) AS hour, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits
-      FROM ${E} GROUP BY hour ORDER BY hour`),
+      FROM ${datedCalls} GROUP BY hour ORDER BY hour`),
     q(`WITH ${P} SELECT CAST(strftime('%w', e.created_at, 'localtime') AS INT) AS weekday, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT date(e.created_at, 'localtime')) AS days
-      FROM ${E} GROUP BY weekday ORDER BY weekday`),
+      FROM ${datedCalls} GROUP BY weekday ORDER BY weekday`),
     q(`WITH ${P} SELECT date(e.created_at, 'localtime') AS day, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
         SUM(e.output_tokens) AS outputTokens, COUNT(DISTINCT e.session_id) AS sessions
-      FROM ${E} GROUP BY day ORDER BY day DESC LIMIT 3700`),
+      FROM ${datedCalls} GROUP BY day ORDER BY day DESC LIMIT 3700`),
     q(`WITH ${P}, dated AS (
-        SELECT date(e.created_at, 'localtime') AS day, e.total_nano_aiu AS cost FROM ${E}
+        SELECT date(e.created_at, 'localtime') AS day, e.total_nano_aiu AS cost FROM ${datedCalls}
       ), weeks AS (
         -- The Thursday determines the ISO week-year, even on SQLite versions without %G and %V.
         SELECT day, cost, date(day, '-3 days', 'weekday 4') AS thursday FROM dated
@@ -356,11 +360,11 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     q(`WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count
       FROM session_refs r, p WHERE replace(r.created_at, ' ', 'T') >= p.s GROUP BY refType ORDER BY count DESC`),
     q(`WITH ${P} SELECT COUNT(*) AS prompts
-      FROM trn t, p WHERE replace(t.timestamp, ' ', 'T') >= p.s AND t.user_message <> ''`),
+      FROM trn t, p WHERE ${promptFilter} AND t.user_message <> ''`),
     q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT e.session_id) AS sessions,
         COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
-      FROM ${E} GROUP BY month ORDER BY month DESC`),
+      FROM ${datedCalls} GROUP BY month ORDER BY month DESC`),
     q(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COALESCE(SUM(v.multiplier), 0) AS premiumRequests,

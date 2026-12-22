@@ -272,3 +272,31 @@ test('Monday-based weeks stay together across both ISO year boundaries', async (
     { week: '2025-W01', fromDay: '2024-12-30', calls: 2, credits: 1 },
   ]);
 });
+
+test('undated CLI usage contributes to lifetime spending without inflating the current budget', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'archived');
+  fs.mkdirSync(dir, { recursive: true });
+  const events = ['not a date', null, '2001-01-02T01:00:00+02:00'].flatMap((timestamp) => [
+    { type: 'user.message', timestamp, data: { content: 'Example' } },
+    { type: 'session.usage_record', timestamp, data: { usage: { copilotUsage: { totalNanoAiu: 1e9 } } } },
+  ]);
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.map((e) => JSON.stringify(e)).join('\n'));
+  await f.rebuild();
+  f.createStore();
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  assert.equal(summary.monthCredits, 0);
+  const today = await getDetails(f.dbPath, 'today', f.outPath);
+  assert.equal(today.totals.calls, 0);
+  assert.equal(today.totals.prompts, 0);
+  const all = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(all.totals.firstAt, '2001-01-01T23:00:00.000Z');
+  assert.equal(all.totals.credits, 3);
+  assert.equal(all.byRepo[0].calls, 3);
+  assert.equal(all.topSessions[0].prompts, 3);
+  assert.equal(all.totals.prompts, 3);
+  for (const rows of [all.hourly, all.weekday, all.daily, all.weekly, all.monthly]) {
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].calls, 1);
+  }
+});

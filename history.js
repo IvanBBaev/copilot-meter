@@ -111,7 +111,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
           turn += 1;
           const text = typeof d.content === 'string' ? d.content : '';
           if (!firstPrompt && text) firstPrompt = text;
-          out.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: ev.timestamp }));
+          out.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: eventTimestamp(ev.timestamp) }));
           break;
         }
         case 'session.usage_record': {
@@ -137,7 +137,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
             token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
             agent_id: d.agentId || null,
-            created_at: ev.timestamp,
+            created_at: eventTimestamp(ev.timestamp),
           }));
           sessionCalls += 1;
           break;
@@ -157,7 +157,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
       repository: null,
       branch: start.branch || null,
       summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
-      created_at: start.startTime || null,
+      created_at: eventTimestamp(start.startTime),
     }));
     sessions += 1;
     calls += sessionCalls;
@@ -201,7 +201,7 @@ async function loadChatSession(file) {
 }
 
 /** @param {unknown} value */
-function chatTimestamp(value) {
+function eventTimestamp(value) {
   if (typeof value !== 'number' && typeof value !== 'string') return null;
   const date = new Date(value);
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
@@ -272,7 +272,7 @@ async function importVscodeChat(vscodeUserDir, out) {
       out.push(insert('vscode_requests', {
         session_id: sessionId,
         request_id: r.requestId || null,
-        created_at: chatTimestamp(r.timestamp),
+        created_at: eventTimestamp(r.timestamp),
         model: m.resolvedModel || r.modelId || null,
         details,
         multiplier: mult ? Number(mult[1]) : null,
