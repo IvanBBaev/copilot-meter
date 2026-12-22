@@ -75,7 +75,7 @@ function localTime(iso) {
   return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
 }
 
-// Percent-of-budget levels for the optional in-editor warnings (the CLI hook shows its own popups).
+// Percent-of-budget levels for the in-editor warnings.
 const MONTH_LEVELS = [50, 75, 90, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
 const DAY_LEVELS = [100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000];
 

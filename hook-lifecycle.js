@@ -460,6 +460,7 @@ function hookConfigText(cfg, pausedUntil) {
     TOKEN_ALERT_WORKDAYS: cfg.workdays,
     TOKEN_ALERT_CYCLE_START_DAY: cfg.billingCycleStartDay,
     TOKEN_ALERT_THROTTLE_SEC: Math.round(cfg.hookThrottleSeconds),
+    TOKEN_ALERT_SYSTEM_ALERTS: flag(cfg.hookSystemAlerts),
     TOKEN_ALERT_POPUPS: flag(cfg.hookPopups),
     TOKEN_ALERT_MAX_EFFORT_NOTICE: flag(cfg.hookMaxEffortNotice),
     TOKEN_ALERT_SESSION_SUMMARY: flag(cfg.hookSessionSummary),

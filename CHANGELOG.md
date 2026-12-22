@@ -31,6 +31,10 @@ dates are those of the first commit.
 
 ### Changed
 
+- Alerts appear in VS Code only. The Copilot CLI hook no longer shows macOS notifications unless
+  `hookSystemAlerts` is on, `notifyThresholds` is on by default, and what the hook has to say (a session's cost, a
+  hard stop, a guard that cannot be enforced) is shown in VS Code. The question at a hard stop stays a system
+  dialog. Update the hook for this to take effect.
 - Extension: first-run setup (plan amount, own budget in dollars, hard stops in dollars, hook), shown once and reopened with **Open Setup**; clicking the amount opens a menu (details, pause / resume hard stops, install or update the hook, set budget, setup; export when available), plus commands for each. The budget and hard-stop limits are entered in dollars (`monthlyBudgetUsd`, `hardStop{Session,Daily,Monthly}Usd`, `includedCredits` for the plan), migrated once from `monthlyBudget` and `hardStop*Credits`; the hook still receives credits. `statusBarPriority` and `showLiveIndicator` are removed; internal tuning settings are no longer in the details-view form.
 - Extension: the hard-stop lamp shows limits lifted by "Allow" ("allowed until $X") and a session held by Stop; the hover follows `warnContextTokens`; `defaultDetailsPeriod`, `importHistory` (off deletes history.db) and `dbPath` changes apply at once; a failed refresh keeps the last amount and logs to the "Copilot Spend Guard" output channel; the details view updates in place, has a stricter CSP, empty and error states and screen-reader labels; status and view logic moved to testable modules.
 - The hook skips the usage query on `postToolUse` and `agentStop` when popups, the max-effort notice

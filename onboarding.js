@@ -196,7 +196,7 @@ async function runSetup(ui, ctx) {
   if (ctx.hookFix) {
     const verb = ctx.hookFix === 'install' ? 'Install' : 'Update';
     const hook = await ui.pick([
-      { id: 'yes', label: `${verb} the Copilot CLI hook`, description: 'Recommended', detail: 'Needed for budget popups and session summaries in Copilot CLI, and for hard stops. Takes effect in the next Copilot CLI session.' },
+      { id: 'yes', label: `${verb} the Copilot CLI hook`, description: 'Recommended', detail: 'Needed for hard stops and for the cost at the end of a session. Takes effect in the next Copilot CLI session.' },
       { id: 'no', label: 'Not now', description: 'The status bar works without it' },
     ], { title: title(4, 'Copilot CLI hook'), placeHolder: `${verb} the hook in ~/.copilot/hooks?` });
     if (!hook) return null;

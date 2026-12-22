@@ -22,9 +22,10 @@ sessions and prompts.
   session, optionally two amounts side by side. Turns yellow and red as you approach your budget.
 - **Warning lamps** for the budget, expensive settings in the live session, hard stops and the live
   session.
-- **Budget popups** from the Copilot CLI hook when you cross 50, 75, 90 and 100% of the monthly
-  budget (then 150, 200, 300, 500% and higher), or 100, 200, 300% and higher of today's share; a
-  notice when a session runs on max reasoning effort; the cost of each session when it ends.
+- **Alerts in VS Code** when you cross 50, 75, 90 and 100% of the monthly budget (then every further
+  50%), or 100, 200, 500 and 1000% of today's share; when a session runs on max reasoning effort; and,
+  with the Copilot CLI hook, what each session cost when it ends. System notifications are off unless
+  you turn on `hookSystemAlerts`; without them nothing alerts you while VS Code is closed.
 - **Optional hard stops**: a limit per session, per day or per billing month (and optionally a block
   on max reasoning effort). At the limit Copilot CLI pauses before its next tool call and asks you.
 - **Details view**: cost and usage per period with plain-language insights and breakdowns by
@@ -64,7 +65,7 @@ On first start the extension offers a short setup (**Copilot Meter: Open Setup**
 what your plan includes, your own monthly budget in dollars, optional hard stops in dollars, and
 the Copilot CLI hook. It is not offered to users who had already set a budget or hard stops.
 
-**2. Copilot CLI hook** (budget popups, session cost, hard stops).
+**2. Copilot CLI hook** (hard stops, session cost, optional system notifications).
 
 ```bash
 npx copilot-meter install-hook
@@ -91,7 +92,7 @@ version), the hook falls back to the bash version and the extension asks you to 
 The extension writes the hook's settings to `~/.copilot/hooks/token-alert/config.env` when it starts
 and whenever a setting changes, but only if the hook is installed. If you install the hook after the
 extension, reload the VS Code window (or change any setting) once. Without the extension the hook
-runs on its defaults: popups on, hard stops off.
+runs on its defaults: system popups on, hard stops off.
 
 **Upgrading from 0.5.0 or earlier:** run `install-hook` again. The hook now also registers the
 `subagentStart`, `subagentStop` and `userPromptSubmitted` events, which hard stops rely on.
@@ -247,12 +248,13 @@ path.
 | | `colorBy` | month | Budget that drives yellow and red: month, day, off |
 | | `warningAtPercent` / `errorAtPercent` | 75 / 100 | Yellow and red thresholds (yellow never above red) |
 | | `statusBarLamps` | true | Show the four lamps |
-| Alerts in VS Code | `notifyThresholds` | false | VS Code warnings at budget thresholds (the hook has its own popups) |
+| Alerts in VS Code | `notifyThresholds` | true | VS Code warnings at budget thresholds |
 | | `warnOnMaxEffort` | true | Warn once per live session on max reasoning effort |
 | | `warnContextTokens` | 400000 | Warn once per live session above this context size (0 = off) |
-| Copilot CLI hook | `hookPopups` | true | Budget threshold popups |
-| | `hookMaxEffortNotice` | true | Notice once per session on max effort |
-| | `hookSessionSummary` | true | Session cost notification when a session ends |
+| Copilot CLI hook | `hookSystemAlerts` | false | Also show the hook's own system notifications; off = alerts only in VS Code |
+| | `hookPopups` | true | With system notifications on: budget thresholds |
+| | `hookMaxEffortNotice` | true | With system notifications on: once per session on max effort |
+| | `hookSessionSummary` | true | Show the cost when a session ends |
 | Hard stops | `hardStopEnabled` | false | Turn hard stops on |
 | | `hardStopSessionUsd` | 0 | Session limit in dollars (0 = off) |
 | | `hardStopDailyUsd` | 0 | Daily limit in dollars, all sessions (0 = off) |

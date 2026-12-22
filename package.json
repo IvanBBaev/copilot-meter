@@ -271,8 +271,8 @@
         },
         "copilotMeter.notifyThresholds": {
           "type": "boolean",
-          "default": false,
-          "description": "Show a VS Code warning when a monthly or daily budget threshold is crossed. The Copilot CLI hook shows its own popups.",
+          "default": true,
+          "description": "Show a VS Code warning when a monthly or daily budget threshold is crossed.",
           "scope": "application"
         },
         "copilotMeter.warnOnMaxEffort": {
@@ -288,22 +288,28 @@
           "scope": "application",
           "minimum": 0
         },
+        "copilotMeter.hookSystemAlerts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Let the Copilot CLI hook show its own notifications and popups outside VS Code. When off, alerts appear only in VS Code, so none are shown while VS Code is closed. The question at a hard stop is always a system dialog.",
+          "scope": "application"
+        },
         "copilotMeter.hookPopups": {
           "type": "boolean",
           "default": true,
-          "description": "The token-alert hook shows a popup when a budget threshold is crossed.",
+          "description": "With system notifications on, the hook shows a popup when a budget threshold is crossed.",
           "scope": "application"
         },
         "copilotMeter.hookMaxEffortNotice": {
           "type": "boolean",
           "default": true,
-          "description": "The token-alert hook notifies once per session that reasoning effort is \"max\".",
+          "description": "With system notifications on, the hook notifies once per session that reasoning effort is \"max\".",
           "scope": "application"
         },
         "copilotMeter.hookSessionSummary": {
           "type": "boolean",
           "default": true,
-          "description": "The token-alert hook shows what the session cost when it ends.",
+          "description": "Show what a Copilot CLI session cost when it ends, in VS Code or, with system notifications on, as a system notification. Needs the hook.",
           "scope": "application"
         },
         "copilotMeter.hardStopEnabled": {
