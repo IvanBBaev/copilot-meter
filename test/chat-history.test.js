@@ -202,3 +202,35 @@ test('top session prompts and files respect the selected period across midnight'
     assert.equal(session.files, details.files[0].files);
   }
 });
+
+test('token breakdown skips unusable metadata without dropping calls or fractional batch costs', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, token_details_json) VALUES
+      (1, 'sample', '2026-01-02T03:04:05Z', 'invalid'),
+      (2, 'sample', '2026-01-02T03:04:06Z', '["unknown",null,{},{"tokenType":"input","tokenCount":3,"costPerBatch":5,"batchSize":2}]'),
+      (3, 'sample', '2026-01-02T03:04:07Z', '{"note":"not an array"}');
+  ` });
+  const details = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(details.totals.calls, 3);
+  assert.deepEqual(details.byTokenType, [{ tokenType: 'input', tokens: 3, credits: 7.5e-9 }]);
+});
+
+test('integer nano-credit totals preserve fractional credits in summaries and breakdowns', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    VALUES (1, 'sample', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 125000000);
+  ` });
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  assert.equal(summary.hourCredits, 0.125);
+  assert.equal(summary.lastSession?.credits, 0.125);
+  const details = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(details.totals.credits, 0.125);
+  assert.equal(details.byModel[0].credits, 0.125);
+  assert.equal(details.topSessions[0].credits, 0.125);
+});

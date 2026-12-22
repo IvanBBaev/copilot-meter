@@ -14,7 +14,8 @@ const { execFile } = require('child_process');
 // total_nano_aiu is in billionths of an AI credit; this matches the per-token prices
 // stored in token_details_json for each call.
 const NANO_PER_CREDIT = 1e9;
-const CR = `/ ${NANO_PER_CREDIT}`;
+// SQLite truncates division when both operands are integers.
+const CR = `/ ${NANO_PER_CREDIT}.0`;
 
 /** @typedef {'today'|'week'|'month'|'30d'|'all'} Period */
 
@@ -281,9 +282,10 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT (95 * COUNT(i) - 1) / 100 FROM f)) AS contextP95`),
     q(`WITH ${P} SELECT json_extract(j.value, '$.tokenType') AS tokenType,
         SUM(json_extract(j.value, '$.tokenCount')) AS tokens,
-        SUM(json_extract(j.value, '$.tokenCount') * json_extract(j.value, '$.costPerBatch') / json_extract(j.value, '$.batchSize')) ${CR} AS credits
-      FROM ev e JOIN p CROSS JOIN json_each(e.token_details_json) j
-      WHERE e.created_at >= p.s AND json_valid(e.token_details_json)
+        SUM(1.0 * json_extract(j.value, '$.tokenCount') * json_extract(j.value, '$.costPerBatch') / json_extract(j.value, '$.batchSize')) ${CR} AS credits
+      FROM ev e JOIN p CROSS JOIN json_each(CASE WHEN json_valid(e.token_details_json) THEN e.token_details_json END) j
+      WHERE e.created_at >= p.s AND j.type = 'object'
+        AND json_type(j.value, '$.tokenType') = 'text' AND json_extract(j.value, '$.tokenType') <> ''
       GROUP BY tokenType ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
