@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "target": "es2022",
+    "lib": ["es2022"],
+    "module": "commonjs",
+    "types": ["node", "vscode"],
+    "skipLibCheck": true
+  },
+  "include": ["extension.js", "usage.js", "history.js", "settings.js", "bin/cli.js", "scripts/*.js", "test/*.js"]
+}

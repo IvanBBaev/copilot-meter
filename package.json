@@ -49,13 +49,20 @@
   "extensionKind": [
     "ui"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
   "main": "./extension.js",
   "bin": {
     "copilot-meter": "bin/cli.js"
   },
   "files": [
     "bin/",
-    "hook/",
+    "hook/token-alert.sh",
+    "hook/token-alert.json",
     "usage.js",
     "history.js",
     "settings.js",
@@ -412,6 +419,12 @@
     "sync-settings": "node scripts/sync-settings.js",
     "install-hook": "bash scripts/install-hook.sh",
     "vsce:package": "vsce package --target darwin-arm64 && vsce package --target darwin-x64",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "18.19.130",
+    "@types/vscode": "1.90.0",
+    "typescript": "7.1.2"
   }
 }

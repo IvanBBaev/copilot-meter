@@ -1,6 +1,11 @@
 'use strict';
 
-const test = require('node:test');
+const nodeTest = require('node:test');
+
+// The hook targets macOS (BSD date, osascript, /usr/bin/sqlite3): skip its tests elsewhere instead of failing.
+const SKIP = process.platform === 'darwin' ? false : 'the token-alert hook runs on macOS only';
+/** @param {string} name @param {() => unknown} fn */
+const test = (name, fn) => nodeTest(name, { skip: SKIP }, fn);
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
@@ -100,7 +105,7 @@ test('SEC-8 / UX-2: Allow lifts only the reached limit, by the configured step',
   h.expireCache();
   h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
   assert.equal(h.dialogs(), 2);
-  assert.match(h.osascriptCalls().split('---').at(-2), /reasoning effort max/);
+  assert.match(h.osascriptCalls().split('---').at(-2) || '', /reasoning effort max/);
 });
 
 test('Allow expires once the step is spent', () => {
