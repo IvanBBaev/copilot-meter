@@ -336,5 +336,57 @@ test('extension wiring', { skip: SKIP }, async (t) => {
     await setSettings({ hookSystemAlerts: undefined });
   });
 
+  await t.test('VS Code Chat counts toward the budget and reaches the hook', async () => {
+    const paths = lifecycle.hookPaths(home);
+    nextSummary = summary({ chatMonthCredits: 50, chatDayCredits: 30 });
+    await commands['copilotMeter.refresh']();
+    assert.equal(item().text, '$10.00');
+    assert.match(item().tooltip.value, /VS Code Chat \| \$0\.50/);
+    const env = () => fs.readFileSync(paths.config, 'utf8');
+    assert.match(env(), /^TOKEN_ALERT_CHAT_MONTH=50$/m);
+    await setSettings({ workdays: 20 });
+    assert.match(env(), /^TOKEN_ALERT_WORKDAYS=20$/m);
+    assert.match(env(), /^TOKEN_ALERT_CHAT_DAY=30$/m, 'a settings change keeps the chat values');
+    nextSummary = summary({ chatMonthCredits: 40, chatDayCredits: 30 });
+    await setSettings({ workdays: undefined, billingCycleStartDay: 15 });
+    assert.match(env(), /^TOKEN_ALERT_CHAT_MONTH=40$/m, 'a new billing month may hold less');
+    nextSummary = summary();
+    await setSettings({ billingCycleStartDay: undefined });
+  });
+
+  await t.test('a hard-stop question is asked in VS Code and answered through the state folder', async () => {
+    const paths = lifecycle.hookPaths(home);
+    await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 20 });
+    const { showErrorMessage } = vscode.window;
+    /** @type {any[]} */
+    const asked = [];
+    let click = true;
+    vscode.window.showErrorMessage = async (/** @type {any[]} */ ...a) => { asked.push(a); return click ? a[2] : undefined; };
+    const at = Math.floor(Date.now() / 1000);
+    const put = (/** @type {string} */ q) => fs.writeFileSync(path.join(paths.state, `vscode-ask-${q}.json`), JSON.stringify({ id: q, at, expires: at + 60, text: 'Daily limit reached', allow: 'Allow $20 more' }));
+    const answerFile = (/** @type {string} */ q) => path.join(paths.state, `vscode-answer-${q}.json`);
+    const answered = async (/** @type {string} */ q) => {
+      for (const end = Date.now() + 10000; Date.now() < end && !fs.existsSync(answerFile(q));) await tick(50);
+      return JSON.parse(fs.readFileSync(answerFile(q), 'utf8'));
+    };
+    const id = 'question-from-the-hook';
+    put(id);
+    assert.deepEqual(await answered(id), { id, answer: 'allow' });
+    assert.deepEqual(asked, [['Copilot Spend Guard: Daily limit reached', 'Stop', 'Allow $20 more']]);
+    assert.ok(Date.now() / 1000 - Number(fs.readFileSync(path.join(paths.state, 'vscode-alive'), 'utf8')) < 30);
+    click = false;
+    put('question-that-is-closed');
+    assert.equal((await answered('question-that-is-closed')).answer, 'stop', 'closing it is Stop');
+    // With system notifications on the hook asks itself, so nothing here may tell it to wait.
+    await setSettings({ hookSystemAlerts: true });
+    fs.rmSync(path.join(paths.state, 'vscode-alive'));
+    put('question-for-the-system');
+    await tick(2500);
+    assert.equal(asked.length, 2);
+    assert.equal(fs.existsSync(path.join(paths.state, 'vscode-alive')), false);
+    vscode.window.showErrorMessage = showErrorMessage;
+    await setSettings({ hookSystemAlerts: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });
+  });
+
   for (const s of context.subscriptions) s.dispose();
 });

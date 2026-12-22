@@ -451,8 +451,9 @@ function plainNumber(v) {
  * ignores every other line.
  * @param {Record<string, any>} cfg Settings by key (see settings.js).
  * @param {number} pausedUntil Epoch seconds until which hard stops are paused (0 = not paused).
+ * @param {{ month: number, day: number, date: number }} [chat] VS Code Chat spend (chat-budget.js).
  */
-function hookConfigText(cfg, pausedUntil) {
+function hookConfigText(cfg, pausedUntil, chat = { month: 0, day: 0, date: 0 }) {
   const flag = (/** @type {boolean} */ v) => (v ? 1 : 0);
   const lines = {
     TOKEN_ALERT_MONTHLY_BUDGET: cfg.monthlyBudget,
@@ -473,6 +474,9 @@ function hookConfigText(cfg, pausedUntil) {
     TOKEN_ALERT_HARD_STOP_ASK: flag(cfg.hardStopAskToContinue),
     TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: cfg.usdPerCredit > 0 ? Math.round(cfg.hardStopRepeatUsd / cfg.usdPerCredit) : 0,
     TOKEN_ALERT_HARD_STOP_FAIL_CLOSED: flag(cfg.hardStopFailClosed),
+    TOKEN_ALERT_CHAT_MONTH: chat.month,
+    TOKEN_ALERT_CHAT_DAY: chat.day,
+    TOKEN_ALERT_CHAT_DATE: chat.date,
   };
   return `${Object.entries(lines).map(([k, v]) => `${k}=${plainNumber(v)}`).join('\n')}\n`;
 }

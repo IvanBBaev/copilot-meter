@@ -20,7 +20,7 @@ dates are those of the first commit.
 - Alerts: budget levels reduced to 50/75/90/100% of the month then every further 50%, and 100/200/500/1000% of the day; each alert shows once in one window (shared marker files), is skipped when the Copilot CLI hook already popped up for that level, is signed "Copilot Spend Guard" and offers Details, Pause hard stops and Snooze today. New command `copilotMeter.export`: per-call CSV, JSON or Markdown for a period, and a Markdown monthly report for the current or previous billing cycle; prompt text is left out unless asked for (never with `hidePrompts`).
 - **Copilot Meter: Analyse a Session** (`copilotMeter.showSession`): prompt timeline with cost per turn, context growth and compactions, cost per sub-agent run and type, cache rebuilds after idle gaps, and tools with estimated cost (`analytics.js`, `session-view.js`).
 - Details view: the cost VS Code recorded for Copilot Chat requests, in its own column, with "not recorded" where
-  there is none and the share of requests it covers. It is not added to the totals, budget or forecast.
+  there is none and the share of requests it covers.
 - Upgrading copies the credit limits of 0.5.x to the dollar settings and keeps the old keys, so a window or
   machine still on 0.5.x does not switch hard stops off. The hook's config is repaired when its limits are looser
   than the settings, and the price per credit must be above 0.
@@ -33,8 +33,11 @@ dates are those of the first commit.
 
 - Alerts appear in VS Code only. The Copilot CLI hook no longer shows macOS notifications unless
   `hookSystemAlerts` is on, `notifyThresholds` is on by default, and what the hook has to say (a session's cost, a
-  hard stop, a guard that cannot be enforced) is shown in VS Code. The question at a hard stop stays a system
-  dialog. Update the hook for this to take effect.
+  hard stop, a guard that cannot be enforced) is shown in VS Code. The question at a hard stop is
+  asked in VS Code too; while VS Code is closed a reached limit blocks without asking. Update the hook for this to
+  take effect.
+- The cost VS Code recorded for Copilot Chat counts toward the budget, the alerts and the daily and
+  monthly limits. A reached limit stops Copilot CLI, not Copilot Chat.
 - Extension: first-run setup (plan amount, own budget in dollars, hard stops in dollars, hook), shown once and reopened with **Open Setup**; clicking the amount opens a menu (details, pause / resume hard stops, install or update the hook, set budget, setup; export when available), plus commands for each. The budget and hard-stop limits are entered in dollars (`monthlyBudgetUsd`, `hardStop{Session,Daily,Monthly}Usd`, `includedCredits` for the plan), migrated once from `monthlyBudget` and `hardStop*Credits`; the hook still receives credits. `statusBarPriority` and `showLiveIndicator` are removed; internal tuning settings are no longer in the details-view form.
 - Extension: the hard-stop lamp shows limits lifted by "Allow" ("allowed until $X") and a session held by Stop; the hover follows `warnContextTokens`; `defaultDetailsPeriod`, `importHistory` (off deletes history.db) and `dbPath` changes apply at once; a failed refresh keeps the last amount and logs to the "Copilot Spend Guard" output channel; the details view updates in place, has a stricter CSP, empty and error states and screen-reader labels; status and view logic moved to testable modules.
 - The hook skips the usage query on `postToolUse` and `agentStop` when popups, the max-effort notice

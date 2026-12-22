@@ -19,7 +19,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { usd, tokens } = require('./format');
+const { usd, tokens, plainText } = require('./format');
 const { cycleKey, localDay, ID_RE } = require('./hook-state');
 const { billingCycle } = require('./usage');
 
@@ -418,9 +418,7 @@ function readHookNotice(stateDir, kind, now) {
   const age = now - v.at * 1000;
   // A minute of tolerance for a clock that was just adjusted.
   if (age < -60000 || age > NOTICE_KINDS[kind]) return null;
-  // VS Code turns "[label](target)" in a notification into a link; keep it text.
-  // eslint-disable-next-line no-control-regex
-  const text = v.text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\]\(/g, '] (').replace(/\s+/g, ' ').trim().slice(0, 300);
+  const text = plainText(v.text, 300);
   return text ? { at: v.at, text } : null;
 }
 

@@ -89,4 +89,16 @@ function highestLevel(pct, levels) {
   return hit;
 }
 
-module.exports = { num, int, dec1, usd, tokens, duration, escapeHtml, escapeMd, localTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };
+/**
+ * Text from another process for a notification: one line, no control characters, and no
+ * "[label](target)", which VS Code would turn into a link.
+ * @param {string} s
+ * @param {number} max
+ */
+function plainText(s, max) {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\]\(/g, '] (').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+module.exports = {
+  plainText, num, int, dec1, usd, tokens, duration, escapeHtml, escapeMd, localTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };

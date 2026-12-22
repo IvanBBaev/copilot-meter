@@ -145,6 +145,8 @@ function tooltipMarkdown(summary, status, cfg, live) {
   md += `| Today | ${usd(summary.dayCredits, cfg)} | ${int(summary.dayCredits)} | ${int(status.dayPct)}% of ${int(status.dayBudget)}/day |\n`;
   md += `| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${int(summary.weekCredits)} | |\n`;
   md += `| This month | ${usd(month, cfg)} | ${int(month)} | ${int(status.monthPct)}% of ${int(budget)} |\n`;
+  const chat = num(/** @type {any} */ (summary).chatMonthCredits);
+  if (chat > 0) md += `| of it VS Code Chat | ${usd(chat, cfg)} | ${int(chat)} | where VS Code recorded a cost |\n`;
   if (status.overBudgetCredits > 0) {
     md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int(status.overBudgetCredits)} | above your monthly budget |\n`;
   } else {

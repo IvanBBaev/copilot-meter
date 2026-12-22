@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const path = require('path');
 const { num, int, dec1, usd, tokens, duration, escapeHtml, localTime } = require('./format');
 const { insights, billingCycle, PERIOD_LABELS } = require('./usage');
+const { rowsWithChat } = require('./chat-budget');
 const { isLive } = require('./status');
 const { SETTINGS } = require('./settings');
 
@@ -425,6 +426,8 @@ function spendCharts(m) {
   const dayBudget = num(st.dayBudget);
   const budget = num(cfg.monthlyBudget);
   const parts = [];
+  const chatNote = d.vscode.daily.some((r) => num(r.credits) > 0)
+    ? `<p class="muted">${d.period === 'today' ? 'Without VS Code Chat, whose cost is known per day only.' : 'Cost includes VS Code Chat where VS Code recorded it; calls are Copilot CLI only.'}</p>` : '';
 
   if (d.period === 'today') {
     const byHour = new Map(d.hourly.map((r) => [num(r.hour), r]));
@@ -437,21 +440,21 @@ function spendCharts(m) {
     const peak = points.reduce((a, b) => (b.value > a.value ? b : a), points[0]);
     parts.push(`<figure><figcaption>Spend by hour today</figcaption>${barChart({ id: 'ch-hour', title: 'Spend by hour today', desc: `${money(points.reduce((a, p) => a + p.value, 0))} today; the most expensive hour was ${peak.label} with ${money(peak.value)}.`, points, price, fmt })}
       ${asTable('tbl-hour', ['Hour', '#Calls', '#Cost'], points.filter((p) => p.value > 0).map((p) => `<tr><td>${e(p.label)}</td><td class="n">${int(byHour.get(Number(p.label.slice(0, 2)))?.calls)}</td><td class="n">${e(money(p.value))}</td></tr>`))}</figure>`);
-    return parts.join('');
+    return parts.join('') + chatNote;
   }
 
   if (d.period === 'all') {
-    const rows = d.monthly.filter((r) => /^\d{4}-\d{2}$/.test(String(r.month))).slice(0, 60).reverse();
+    const rows = rowsWithChat(d.monthly, d.vscode.daily, 'month').filter((r) => /^\d{4}-\d{2}$/.test(String(r.month))).slice(0, 60).reverse();
     if (!rows.length) return '';
     const points = rows.map((r) => ({ label: monthLabel(String(r.month)), value: num(r.credits), tip: `${monthLabel(String(r.month))}: ${money(num(r.credits))} · ${budget > 0 ? `${int((num(r.credits) / budget) * 100)}% of the monthly budget · ` : ''}${int(r.calls)} calls` }));
     const over = points.filter((p) => budget > 0 && p.value > budget).length;
     parts.push(`<figure><figcaption>Spend per calendar month</figcaption>${barChart({ id: 'ch-month', title: 'Spend per calendar month', desc: `${points.length} months from ${points[0].label} to ${points[points.length - 1].label}; ${over} above the monthly budget of ${money(budget)}.`, points, ref: { value: budget, label: `Monthly budget ${money(budget)}` }, price, fmt })}
       ${asTable('tbl-month', ['Month', '#Calls', '#Cost', '#vs budget'], points.map((p, i) => `<tr><td>${e(p.label)}</td><td class="n">${int(rows[i].calls)}</td><td class="n">${e(money(p.value))}</td><td class="n">${budget > 0 ? `${int((p.value / budget) * 100)}%` : '—'}</td></tr>`).reverse())}</figure>`);
-    return parts.join('');
+    return parts.join('') + chatNote;
   }
 
   const { keys, todayIdx } = periodDays(d.period, now, num(cfg.billingCycleStartDay) || 1);
-  const byDay = new Map(d.daily.map((r) => [String(r.day), r]));
+  const byDay = new Map(rowsWithChat(d.daily, d.vscode.daily, 'day').map((r) => [String(r.day), r]));
   const lastIdx = todayIdx >= 0 ? todayIdx : keys.length - 1;
   /** @type {ChartPoint[]} */
   const points = keys.map((k, i) => {
@@ -495,7 +498,7 @@ function spendCharts(m) {
     return `<tr><td>${e(p.label)}</td><td class="n">${e(money(p.value))}</td><td class="n">${e(money(so))}</td><td class="n">${e(money(budget * ((i + 1) / n)))}</td></tr>`;
   }).reverse())}</figure>`);
   }
-  return parts.join('');
+  return parts.join('') + chatNote;
 }
 
 /**
@@ -551,11 +554,16 @@ function budgetHtml(m) {
       ${forecast > 0 ? `<line class="m-fc" x1="${f1(fpos)}%" x2="${f1(fpos)}%" y1="0" y2="16"/>` : ''}</svg>
     <div class="meter-l"><span><strong>${$(month)}</strong> of ${$(budget)} this billing month (${int(pct)}%)${over ? ' <span class="flag bad">over budget</span>' : ''}</span>
       <span class="muted">┊ forecast ${$(forecast)} by ${e(ends)}</span></div></div>`;
+  /** @param {string} key */
+  const chatPart = (key) => {
+    const c = num(/** @type {Record<string, any>} */ (summary)[key]);
+    return c > 0 ? `<br>${$(c)} of it VS Code Chat` : '';
+  };
   /** @type {'' | 'warn' | 'bad'} */
   const levelCls = status.level === 'error' ? 'bad' : status.level === 'warning' ? 'warn' : '';
   const tiles = [
-    tile('This month', $(month), `${int(month)} / ${int(budget)} credits · ${int(status.monthPct)}%`, levelCls),
-    tile('Today', $(summary.dayCredits), `${int(status.dayPct)}% of the ${$(dayBudget)} daily budget`, num(status.dayPct) >= 100 ? 'warn' : ''),
+    tile('This month', $(month), `${int(month)} / ${int(budget)} credits · ${int(status.monthPct)}%${chatPart('chatMonthCredits')}`, levelCls),
+    tile('Today', $(summary.dayCredits), `${int(status.dayPct)}% of the ${$(dayBudget)} daily budget${chatPart('chatDayCredits')}`, num(status.dayPct) >= 100 ? 'warn' : ''),
     over
       ? tile('Over budget', $(status.overBudgetCredits), 'above your monthly budget', 'bad')
       : tile('Remaining', $(budget - month), `${int(budget - month)} credits left · ${int(daysLeft)} days to go`),
@@ -632,8 +640,10 @@ function dataHtml(m) {
     periodHtml = `<section class="empty" role="status"><p>No Copilot CLI usage ${e(phrase)}.${lastAt ? ` Last activity: ${e(localTime(lastAt))}.` : ''}</p>
       ${d.period !== 'all' && lastAt ? '<p><button data-period="all">Show all time</button></p>' : ''}</section>`;
   } else {
+    const vscodeTotal = num(d.vscode.totals?.credits);
     const keyTiles = [
-      tile('Cost', $(total), `${int(total)} credits${c ? `<br>${deltaHtml(total, c.previous.credits, 'before')}` : ''}`),
+      ...(vscodeTotal > 0 ? [tile('Cost with VS Code Chat', $(total + vscodeTotal), `${$(total)} Copilot CLI + ${$(vscodeTotal)} chat`)] : []),
+      tile(vscodeTotal > 0 ? 'Copilot CLI cost' : 'Cost', $(total), `${int(total)} credits${c ? `<br>${deltaHtml(total, c.previous.credits, 'before')}` : ''}`),
       tile('Model calls', int(calls), `${int(sessions)} sessions${c ? `<br>${deltaHtml(calls, c.previous.calls, 'before')}` : ''}`),
       tile('Prompts', int(prompts), prompts ? `${dec1(calls / prompts)} calls per prompt` : ''),
       tile('Cost per prompt', prompts ? $(total / prompts) : '—', calls ? `${$(total / calls)} per call` : ''),
@@ -718,14 +728,14 @@ function dataHtml(m) {
   </details>`;
   }
 
-  // VS Code Chat records a cost for some requests only, and an overlap with the CLI figures cannot be
-  // ruled out, so its cost stays in this section and never enters totals, budget or forecast.
+  // VS Code records a cost for some chat requests only. It counts toward the budget (chat-budget.js);
+  // the breakdowns by model, repository and so on stay Copilot CLI only.
   const v = d.vscode;
   const vt = v.totals || {};
   const chatTotal = chatCost(vt, cfg);
   const chatCostSub = num(vt.requestsWithCost) === 0
     ? 'VS Code recorded no cost for these requests'
-    : `${chatTotal.coverage ? `recorded for ${chatTotal.coverage} requests` : 'recorded for every request'} · not part of the budget above`;
+    : `${chatTotal.coverage ? `recorded for ${chatTotal.coverage} requests` : 'recorded for every request'} · counted in the budget above`;
   /** @param {Record<string, any>} r */
   const chatCell = (r) => {
     const c = chatCost(r, cfg);
@@ -765,7 +775,7 @@ function dataHtml(m) {
   ${toolbar}
   ${compareLine}
   ${periodHtml}
-  ${cfg.showVscodeChat ? `<h2 class="big">VS Code Copilot Chat <span class="muted">(separate from the Copilot CLI figures and your budget)</span></h2>
+  ${cfg.showVscodeChat ? `<h2 class="big">VS Code Copilot Chat <span class="muted">(counted in your budget; the breakdowns above are Copilot CLI only)</span></h2>
   ${vscodeHtml}` : ''}
   <p class="muted">Sources: Copilot CLI session store (${e(cfg.dbPath)})${cfg.importHistory ? ', Copilot CLI session-state/*/events.jsonl and VS Code chatSessions' : ''}. ${historyNote}
     Dollar amounts assume ${e(usd(1, cfg))} per AI credit and 10⁹ nano-AIU per credit. ${cfg.importHistory ? '<button data-action="rebuild">Re-import history</button>' : ''}</p>`;

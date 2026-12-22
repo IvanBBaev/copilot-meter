@@ -9,6 +9,7 @@
 
 const fs = require('fs');
 const { getSummary, computeStatus, billingCycle, runQuery, NANO_PER_CREDIT } = require('./usage');
+const { withChat, chatFromConfig } = require('./chat-budget');
 const { num, int, usd } = require('./format');
 
 /** @typedef {import('./usage').Summary} Summary */
@@ -62,6 +63,7 @@ const KNOWN_CONFIG_KEYS = new Set([
   'TOKEN_ALERT_HARD_STOP', 'TOKEN_ALERT_HARD_STOP_SESSION', 'TOKEN_ALERT_HARD_STOP_DAY', 'TOKEN_ALERT_HARD_STOP_MONTH',
   'TOKEN_ALERT_HARD_STOP_MAX_EFFORT', 'TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL', 'TOKEN_ALERT_HARD_STOP_ASK',
   'TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT', 'TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS', 'TOKEN_ALERT_HARD_STOP_FAIL_CLOSED',
+  'TOKEN_ALERT_CHAT_MONTH', 'TOKEN_ALERT_CHAT_DAY', 'TOKEN_ALERT_CHAT_DATE',
 ]);
 
 /**
@@ -367,6 +369,7 @@ function formatPeriodReport(r, budget, verbose) {
  * @param {CliBudget} budget
  */
 function formatSummary(summary, budget) {
+  const chat = /** @type {any} */ (summary);
   const status = computeStatus(summary, budget);
   const u = (/** @type {number} */ c) => usd(c, budget).padStart(12);
   const lines = [
@@ -376,11 +379,27 @@ function formatSummary(summary, budget) {
     `This month  ${u(summary.monthCredits)}  ${int(summary.monthCredits)} / ${int(budget.monthlyBudget)} credits · ${int(status.monthPct)}%`,
     `Forecast    ${u(status.forecastCredits)}  at the current pace`,
   ];
+  if (chat.chatMonthCredits > 0 || chat.chatDayCredits > 0) {
+    lines.push(`Today and this month include VS Code Chat, as VS Code last reported it: ${usd(chat.chatDayCredits, budget)} today, ${usd(chat.chatMonthCredits, budget)} this month.`);
+  }
   const last = summary.lastSession;
   if (last) {
     lines.push(`Last session ${usd(last.credits, budget).padStart(11)}  ${int(last.calls)} calls · ${clip(String(last.model || '?'), 60)} · effort ${clip(String(last.effort || '-'), 20)} · ${new Date(last.lastAt).toLocaleString()}`);
   }
   return lines.join('\n');
+}
+
+/**
+ * The totals the budget is compared with: Copilot CLI from the store, plus the VS Code Chat spend
+ * of today and this month that the extension left in config.env.
+ * @param {string} db
+ * @param {Record<string, number>} values config.env values.
+ * @param {CliBudget} budget
+ */
+async function budgetSummary(db, values, budget) {
+  const chat = chatFromConfig(values, new Date(), budget.cycleStartDay);
+  const cli = await getSummary(db, '', { cycleStartDay: budget.cycleStartDay });
+  return withChat(/** @type {any} */ ({ ...cli, chatMonthCredits: chat.month, chatDayCredits: chat.day }));
 }
 
 const REPORT_OPTIONS = /** @type {const} */ ({ period: 'string', by: 'string', since: 'string', json: 'boolean', verbose: 'boolean' });
@@ -446,7 +465,8 @@ async function runReport(args, ctx) {
     return 1;
   }
   const { request, json, detailed } = parsed.value;
-  const budget = budgetFrom(readHookConfig(ctx.configFile).values);
+  const { values } = readHookConfig(ctx.configFile);
+  const budget = budgetFrom(values);
 
   if (detailed) {
     const r = await periodReport(ctx.db, request, budget);
@@ -459,7 +479,7 @@ async function runReport(args, ctx) {
     return 0;
   }
 
-  const summary = await getSummary(ctx.db, '', { cycleStartDay: budget.cycleStartDay });
+  const summary = await budgetSummary(ctx.db, values, budget);
   if (json) {
     const status = computeStatus(summary, budget);
     out(JSON.stringify({ budget, summary: request.verbose ? summary : redactSummary(summary), status }, null, 2));
@@ -470,6 +490,7 @@ async function runReport(args, ctx) {
 }
 
 module.exports = {
+  budgetSummary,
   PERIODS,
   GROUPS,
   parseOptions,
