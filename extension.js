@@ -11,7 +11,6 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { runQuery, getSummary, getDetails, computeStatus, toBudget, PERIOD_LABELS } = require('./usage');
-const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
 const { getComparison } = require('./compare');
 const { buildHistory } = require('./history');
 const { ALL_SETTINGS, LEGACY_SETTINGS, validateSetting, reconcileSettings } = require('./settings');
