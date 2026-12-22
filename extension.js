@@ -551,7 +551,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     tile('Tokens in / out', `${tokens(t.inputTokens)} / ${tokens(t.outputTokens)}`, `${tokens(t.reasoningTokens)} reasoning · ${tokens(t.cacheWriteTokens)} cache write`),
     tile('Latency', duration(t.avgDurationMs), `p50 ${duration(d.percentiles.durationP50)} · p95 ${duration(d.percentiles.durationP95)}`),
     tile('Time to first token', duration(t.avgTtftMs), `p95 ${duration(d.percentiles.ttftP95)}`),
-    tile('Output speed', `${int.format(t.outputTokensPerSec || 0)} tok/s`, 'output tokens per generating second'),
+    tile('Output speed', t.outputTokensPerSec == null ? '—' : `${int.format(t.outputTokensPerSec)} tok/s`, 'output tokens per generating second'),
     tile('Premium requests', int.format(t.premiumRequests || 0), 'legacy-billing equivalent (prompts × multiplier)'),
     tile('Compactions', int.format(t.compactions || 0), `${int.format(t.contentFilterHits || 0)} content-filter hits`),
     tile('Files', int.format(Object.values(filesBy).reduce((a, b) => a + Number(b), 0)), Object.entries(filesBy).map(([k, v]) => `${int.format(v)} ${escapeHtml(k)}`).join(' · ')),

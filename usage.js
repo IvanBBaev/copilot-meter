@@ -240,6 +240,9 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const P = `p AS (SELECT ${sinceExpr(period, opts.cycleStartDay)} AS s)`;
   const TOP = Math.min(200, Math.max(1, Math.floor(Number(opts.topN) || 15)));
   const E = `ev e, p WHERE e.created_at >= p.s`;
+  // Both sums must describe the same calls. Use full duration when first-token timing is absent.
+  const generationMs = '(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0))';
+  const timedOutput = `FILTER (WHERE e.output_tokens >= 0 AND COALESCE(e.time_to_first_token_ms, 0) >= 0 AND ${generationMs} > 0)`;
   // Undated chat requests belong to lifetime totals, never to a particular day.
   const chats = period === 'all' ? 'vsc v' : 'vsc v, p WHERE v.created_at >= p.s';
   const q = (/** @type {string} */ sql) => runQuery(dbPath, sql, historyPath);
@@ -263,7 +266,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         AVG(e.duration_ms) AS avgDurationMs,
         AVG(e.time_to_first_token_ms) AS avgTtftMs,
         SUM(e.duration_ms) AS totalDurationMs,
-        SUM(e.output_tokens) * 1000.0 / NULLIF(SUM(MAX(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0), 1)), 0) AS outputTokensPerSec,
+        SUM(e.output_tokens) ${timedOutput} * 1000.0 / SUM(${generationMs}) ${timedOutput} AS outputTokensPerSec,
         COALESCE(SUM(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END), 0) AS premiumRequests,
         COALESCE(SUM(CASE WHEN e.initiator = 'compaction' THEN 1 END), 0) AS compactions,
         COALESCE(SUM(e.content_filter_triggered), 0) AS contentFilterHits,

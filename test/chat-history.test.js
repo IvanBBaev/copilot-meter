@@ -234,3 +234,24 @@ test('integer nano-credit totals preserve fractional credits in summaries and br
   assert.equal(details.byModel[0].credits, 0.125);
   assert.equal(details.topSessions[0].credits, 0.125);
 });
+
+test('output speed uses matching token and elapsed-time measurements', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events
+      (id, session_id, created_at, output_tokens, duration_ms, time_to_first_token_ms) VALUES
+      (1, 'sample', '2026-01-02T03:04:05Z', 30, 1200, 200),
+      (2, 'sample', '2026-01-02T03:04:06Z', 30, 2000, NULL),
+      (3, 'sample', '2026-01-02T03:04:07Z', 500, NULL, NULL),
+      (4, 'sample', '2026-01-02T03:04:08Z', NULL, 4000, 100),
+      (5, 'sample', '2026-01-02T03:04:09Z', 100, 100, 200);
+  ` });
+  const { totals } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.calls, 5);
+  assert.equal(totals.outputTokens, 660);
+  assert.equal(totals.outputTokensPerSec, 20);
+  execFileSync('sqlite3', [f.dbPath, 'DELETE FROM assistant_usage_events WHERE id <= 2']);
+  assert.equal((await getDetails(f.dbPath, 'all', f.outPath)).totals.outputTokensPerSec, null);
+});
