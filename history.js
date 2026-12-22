@@ -121,7 +121,9 @@ async function importCliSessions(copilotDir, knownSessions, out) {
     const own = [];
     try {
       let turn = -1;
+      /** @type {string|null} */
       let effort = null;
+      /** @type {string|null} */
       let firstPrompt = null;
       /** @type {Record<string, any>|null} */
       let start = null;
@@ -175,7 +177,8 @@ async function importCliSessions(copilotDir, knownSessions, out) {
         }
       });
       if (sessionCalls === 0) continue;
-      const s = start || {};
+      // TypeScript does not see the assignment inside the readJsonl callback and narrows start to null.
+      const s = /** @type {Record<string, any>|null} */ (start) || {};
       own.push(insert('extra_sessions', {
         id,
         cwd: s.cwd || null,
