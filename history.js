@@ -194,6 +194,13 @@ async function loadChatSession(file) {
   return state;
 }
 
+/** @param {unknown} value */
+function chatTimestamp(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
 /**
  * Token usage of VS Code Copilot Chat requests.
  * @param {string} vscodeUserDir e.g. ~/Library/Application Support/Code/User
@@ -241,7 +248,7 @@ async function importVscodeChat(vscodeUserDir, out) {
       out.push(insert('vscode_requests', {
         session_id: state.sessionId || path.basename(file),
         request_id: r.requestId || null,
-        created_at: r.timestamp ? new Date(r.timestamp).toISOString() : null,
+        created_at: chatTimestamp(r.timestamp),
         model: m.resolvedModel || r.modelId || null,
         details,
         multiplier: mult ? Number(mult[1]) : null,

@@ -235,6 +235,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const P = `p AS (SELECT ${sinceExpr(period, opts.cycleStartDay)} AS s)`;
   const TOP = Math.min(200, Math.max(1, Math.floor(Number(opts.topN) || 15)));
   const E = `ev e, p WHERE e.created_at >= p.s`;
+  // Undated chat requests belong to lifetime totals, never to a particular day.
+  const chats = period === 'all' ? 'vsc v' : 'vsc v, p WHERE v.created_at >= p.s';
   const q = (/** @type {string} */ sql) => runQuery(dbPath, sql, historyPath);
 
   const [
@@ -343,16 +345,16 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, MIN(v.created_at) AS firstAt, MAX(v.created_at) AS lastAt
-      FROM vsc v, p WHERE v.created_at >= p.s`),
+      FROM ${chats}`),
     q(`WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests
-      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC`),
+      FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC`),
     q(`WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens
       FROM vsc v, p WHERE v.created_at >= p.s GROUP BY day ORDER BY day DESC LIMIT 3700`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(v.workspace, ''), '(unknown)') AS workspace, COUNT(*) AS requests,
         COUNT(DISTINCT v.session_id) AS sessions, SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens
-      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`),
+      FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`),
   ]);
 
   return {
