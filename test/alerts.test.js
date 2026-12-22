@@ -73,8 +73,11 @@ test('4.6: hook levels are read from the hook state and validated', () => {
   fs.mkdirSync(day);
   assert.deepEqual(alerts.readHookLevels(state, { now: NOW }), none);
   fs.rmSync(month);
-  fs.symlinkSync('/etc/hosts', month);
-  assert.equal(alerts.readHookLevels(state, { now: NOW }).month, 0);
+  // Creating a symlink needs extra rights on Windows.
+  if (process.platform !== 'win32') {
+    fs.symlinkSync('/etc/hosts', month);
+    assert.equal(alerts.readHookLevels(state, { now: NOW }).month, 0);
+  }
   fs.writeFileSync(path.join(state, 'max-sess-1'), '');
   assert.equal(alerts.hookNotifiedEffort(state, 'sess-1'), true);
   assert.equal(alerts.hookNotifiedEffort(state, '../sess-1'), false);

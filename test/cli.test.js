@@ -57,7 +57,7 @@ function home() {
       fs.writeFileSync(path.join(h.hookDir, 'config.env'), text);
     },
     env() {
-      return { PATH: process.env.PATH || '/usr/bin:/bin', HOME: dir, COPILOT_HOME: dir, LANG: 'en_US.UTF-8' };
+      return { PATH: process.env.PATH || '/usr/bin:/bin', HOME: dir, USERPROFILE: dir, COPILOT_HOME: dir, LANG: 'en_US.UTF-8', ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) };
     },
     /** @param {...string} args */
     run(...args) {
@@ -355,7 +355,8 @@ function watchFor(h, args, lines) {
 test('watch prints a live line per interval without clearing a non-terminal, and exits cleanly on Ctrl-C', async () => {
   const h = populated();
   const r = await watchFor(h, ['--interval', '1'], 2);
-  assert.equal(r.status, 0);
+  // Windows has no SIGINT for a child process: kill() ends it at once.
+  if (process.platform !== 'win32') assert.equal(r.status, 0);
   assert.ok(!r.stdout.includes('\x1b') && !r.stdout.includes('\r'), 'no terminal control codes');
   const lines = r.stdout.trim().split('\n');
   assert.ok(lines.length >= 2);

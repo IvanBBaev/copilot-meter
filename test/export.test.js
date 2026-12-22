@@ -166,7 +166,7 @@ test('6.5: the export command writes the chosen format to the chosen file', asyn
   const vs = fakeVscode(['All time', 'CSV'], out);
   await ex.exportCommand(vs, { cfg: { ...cfg, dbPath: db }, historyPath: '', logError: () => {}, now: NOW });
   assert.equal(fs.readFileSync(out, 'utf8').split('\r\n').length, 5);
-  assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(out).mode & 0o777, 0o600);
   assert.ok(vs.shown.some((s) => s.info && s.info.includes(out)));
 
   // The previous cycle's report, without prompts by default; hidePrompts skips the question.
