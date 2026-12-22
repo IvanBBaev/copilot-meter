@@ -39,17 +39,38 @@ opt-in hard stops. Settings live in ${path.join(HOOK_DIR, 'config.env')} and are
 by the Copilot Spend Guard VS Code extension; see the README for the TOKEN_ALERT_* keys.`);
 }
 
+/**
+ * Copies a file through a temp name and a rename: a hook that is running keeps reading the old
+ * script, and a new session never sees a half-copied one.
+ * @param {string} from
+ * @param {string} to
+ * @param {number} mode
+ */
+function copyAtomic(from, to, mode) {
+  const tmp = `${to}.${process.pid}.tmp`;
+  fs.copyFileSync(from, tmp);
+  fs.chmodSync(tmp, mode);
+  fs.renameSync(tmp, to);
+}
+
 function installHook() {
   if (process.platform !== 'darwin') {
     console.error('The token-alert hook uses macOS notifications (osascript) and runs on macOS only.');
     process.exitCode = 1;
     return;
   }
+  for (const bin of ['/usr/bin/sqlite3', '/usr/bin/osascript']) {
+    if (!fs.existsSync(bin)) {
+      console.error(`The token-alert hook needs ${bin}, which was not found.`);
+      process.exitCode = 1;
+      return;
+    }
+  }
   fs.mkdirSync(HOOK_DIR, { recursive: true });
-  fs.copyFileSync(path.join(ROOT, 'hook', 'token-alert.json'), HOOK_JSON);
-  const script = path.join(HOOK_DIR, 'token-alert.sh');
-  fs.copyFileSync(path.join(ROOT, 'hook', 'token-alert.sh'), script);
-  fs.chmodSync(script, 0o755);
+  // Script first, registration last: a session that starts in between must not find a hook
+  // whose command does not exist yet.
+  copyAtomic(path.join(ROOT, 'hook', 'token-alert.sh'), path.join(HOOK_DIR, 'token-alert.sh'), 0o755);
+  copyAtomic(path.join(ROOT, 'hook', 'token-alert.json'), HOOK_JSON, 0o644);
   console.log(`Installed the token-alert hook into ${HOOKS_DIR}.`);
   console.log('Start a new Copilot CLI session and run /env to confirm it is loaded.');
 }

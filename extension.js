@@ -19,22 +19,45 @@ const LIVE_WINDOW_MS = 2 * 60 * 1000;
  * @typedef {Record<string, any> & { dbPath: string }} Config
  */
 
-/** @returns {Config} */
+/**
+ * Reads only the user (global) value of every setting. Workspace values are ignored even where
+ * VS Code would apply them, so a repository cannot change budgets, hard stops or the data path.
+ * @returns {Config}
+ */
 function readConfig() {
   const c = vscode.workspace.getConfiguration('copilotMeter');
   /** @type {Record<string, any>} */
   const values = {};
   for (const def of SETTINGS) {
-    const checked = validateSetting(def.key, c.get(def.key, def.default));
+    const info = c.inspect(def.key);
+    const raw = info && info.globalValue !== undefined ? info.globalValue : def.default;
+    const checked = validateSetting(def.key, raw);
     values[def.key] = checked.ok ? checked.value : def.default;
   }
-  const rawDb = values.dbPath || path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
-  return { ...values, dbPathRaw: values.dbPath, dbPath: rawDb.startsWith('~') ? path.join(os.homedir(), rawDb.slice(1)) : rawDb };
+  const fallback = path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
+  let db = values.dbPath ? String(values.dbPath) : fallback;
+  if (db === '~' || db.startsWith('~/')) db = path.join(os.homedir(), db.slice(1));
+  // A relative path would resolve against whatever folder VS Code was started in.
+  if (!path.isAbsolute(db)) db = fallback;
+  return { ...values, dbPathRaw: values.dbPath, dbPath: path.normalize(db) };
+}
+
+/**
+ * A number as the hook's config reader accepts it: plain digits with an optional fraction, never
+ * exponent notation.
+ * @param {unknown} v
+ */
+function plainNumber(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  const clamped = Math.min(n, 1e15);
+  return Number.isInteger(clamped) ? String(clamped) : clamped.toFixed(9).replace(/\.?0+$/, '');
 }
 
 /**
  * Writes the settings the Copilot CLI hook shares with the extension to config.env next to the
- * hook script. Only numeric values are written; the hook ignores every other line.
+ * hook script. Only numeric values are written; the hook ignores every other line. The file is
+ * replaced atomically, so a hook never reads a half-written config.
  * @param {Config} cfg
  * @param {number} pausedUntil Epoch seconds until which hard stops are paused (0 = not paused).
  */
@@ -47,7 +70,7 @@ function writeHookConfig(cfg, pausedUntil) {
     TOKEN_ALERT_USD_PER_CREDIT: cfg.usdPerCredit,
     TOKEN_ALERT_WORKDAYS: cfg.workdays,
     TOKEN_ALERT_CYCLE_START_DAY: cfg.billingCycleStartDay,
-    TOKEN_ALERT_THROTTLE_SEC: cfg.hookThrottleSeconds,
+    TOKEN_ALERT_THROTTLE_SEC: Math.round(cfg.hookThrottleSeconds),
     TOKEN_ALERT_POPUPS: flag(cfg.hookPopups),
     TOKEN_ALERT_MAX_EFFORT_NOTICE: flag(cfg.hookMaxEffortNotice),
     TOKEN_ALERT_SESSION_SUMMARY: flag(cfg.hookSessionSummary),
@@ -59,12 +82,17 @@ function writeHookConfig(cfg, pausedUntil) {
     TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL: Math.floor(pausedUntil),
     TOKEN_ALERT_HARD_STOP_ASK: flag(cfg.hardStopAskToContinue),
     TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: cfg.usdPerCredit > 0 ? Math.round(cfg.hardStopRepeatUsd / cfg.usdPerCredit) : 0,
+    TOKEN_ALERT_HARD_STOP_FAIL_CLOSED: flag(cfg.hardStopFailClosed),
   };
-  const text = Object.entries(lines).map(([k, v]) => `${k}=${Number(v) || 0}`).join('\n');
+  const text = Object.entries(lines).map(([k, v]) => `${k}=${plainNumber(v)}`).join('\n');
+  const target = path.join(dir, 'config.env');
+  const tmp = `${target}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(path.join(dir, 'config.env'), `${text}\n`);
+    fs.writeFileSync(tmp, `${text}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, target);
   } catch (err) {
-    console.error('Copilot Spend Guard: could not write the hook config', err);
+    fs.rmSync(tmp, { force: true });
+    console.error('Copilot Spend Guard: could not write the hook config', err instanceof Error ? err.message : err);
   }
 }
 
@@ -169,7 +197,8 @@ function activate(context) {
       await refresh();
       if (panel) await renderSafe(panel);
     } catch (err) {
-      console.error('Copilot Spend Guard: history rebuild failed', err);
+      // Only the first line: sqlite3 errors can quote the statement that failed.
+      console.error('Copilot Spend Guard: history rebuild failed:', String(err instanceof Error ? err.message : err).split('\n')[0].slice(0, 200));
     } finally {
       rebuilding = false;
     }

@@ -16,7 +16,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 const { spawn } = require('child_process');
-const { runQuery } = require('./usage');
+const { runQuery, SQLITE3 } = require('./usage');
 
 const SCHEMA = `
 CREATE TABLE extra_usage (
@@ -39,12 +39,22 @@ CREATE INDEX vscode_requests_created ON vscode_requests(created_at);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 `;
 
-/** @param {unknown} v */
+// C0 control characters other than tab, line feed and carriage return. NUL in particular once let
+// imported text break out of a string literal in the sqlite3 shell (SEC-1).
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
+/**
+ * Renders a value as an SQL literal. Strings become hex blobs cast to text, so no quote, newline,
+ * NUL or leading dot in imported text can change how the sqlite3 shell reads the script.
+ * @param {unknown} v
+ */
 function sql(v) {
   if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) return 'NULL';
   if (typeof v === 'number') return String(v);
   if (typeof v === 'boolean') return v ? '1' : '0';
-  return `'${String(v).replace(/'/g, "''")}'`;
+  const text = String(v).replace(CONTROL_CHARS, '');
+  return text ? `CAST(X'${Buffer.from(text, 'utf8').toString('hex')}' AS TEXT)` : "''";
 }
 
 /**
@@ -159,6 +169,16 @@ async function importCliSessions(copilotDir, knownSessions, out) {
 }
 
 /**
+ * A path segment of a chat-session operation: a property name or an array index. Names that reach
+ * the prototype chain are refused (SEC-12).
+ * @param {unknown} k
+ */
+function isSafeKey(k) {
+  if (typeof k === 'number') return Number.isInteger(k) && k >= 0 && k < 1e6;
+  return typeof k === 'string' && k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+}
+
+/**
  * Replays a VS Code chat session file: a .json snapshot, or a .jsonl log of
  * {kind 0: snapshot, kind 1: set at path k, kind 2: splice into the array at path k from index i}.
  * @param {string} file
@@ -172,11 +192,13 @@ async function loadChatSession(file) {
       state = op.v;
       return;
     }
-    if (!state || !Array.isArray(op.k)) return;
+    if (!state || typeof state !== 'object' || !Array.isArray(op.k) || op.k.length === 0 || op.k.length > 32) return;
+    if (!op.k.every(isSafeKey)) return;
     let target = state;
     for (let i = 0; i < op.k.length - 1; i++) {
       if (target[op.k[i]] === undefined) target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
       target = target[op.k[i]];
+      if (target === null || typeof target !== 'object') return;
     }
     const last = op.k[op.k.length - 1];
     if (op.kind === 1) {
@@ -268,13 +290,38 @@ async function importVscodeChat(vscodeUserDir, out) {
  */
 function execScript(dbFile, script) {
   return new Promise((resolve, reject) => {
-    const p = spawn('sqlite3', [dbFile], { stdio: ['pipe', 'ignore', 'pipe'] });
+    // -safe refuses .shell, .system, .load and file functions; -bail stops at the first error.
+    const p = spawn(SQLITE3, ['-safe', '-bail', dbFile], { stdio: ['pipe', 'ignore', 'pipe'] });
     let err = '';
     p.stderr.on('data', (c) => { err += c; });
     p.on('error', reject);
     p.on('close', (code) => (code === 0 && !err ? resolve(undefined) : reject(new Error(err || `sqlite3 exited ${code}`))));
     p.stdin.end(script);
   });
+}
+
+/**
+ * Removes temp files that an earlier, interrupted build (any process) left next to the output.
+ * @param {string} outPath
+ */
+function removeStaleTemps(outPath) {
+  const dir = path.dirname(outPath);
+  const prefix = `${path.basename(outPath)}.`;
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+    const file = path.join(dir, name);
+    try {
+      if (Date.now() - fs.statSync(file).mtimeMs > 10 * 60 * 1000) fs.rmSync(file, { force: true });
+    } catch {
+      // Gone already.
+    }
+  }
 }
 
 /**
@@ -309,11 +356,17 @@ async function buildHistory(opts) {
   stmts.push(insert('meta', { key: 'stats', value: JSON.stringify(stats) }));
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
+  removeStaleTemps(opts.outPath);
   const tmp = `${opts.outPath}.${process.pid}.tmp`;
   fs.rmSync(tmp, { force: true });
-  await execScript(tmp, `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n${stmts.join('\n')}\nCOMMIT;\n`);
-  fs.renameSync(tmp, opts.outPath);
+  try {
+    await execScript(tmp, `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n${stmts.join('\n')}\nCOMMIT;\n`);
+    fs.renameSync(tmp, opts.outPath);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
   return stats;
 }
 
-module.exports = { buildHistory, loadChatSession };
+module.exports = { buildHistory, loadChatSession, sql };

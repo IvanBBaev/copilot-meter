@@ -45,7 +45,7 @@ const SETTINGS = [
   { key: 'errorAtPercent', group: 'Status bar', type: 'number', default: 100, min: 1, step: 5, label: 'Red at (% of budget)', description: 'Percent of the chosen budget at which the item turns red.' },
   { key: 'statusBarLamps', group: 'Status bar', type: 'boolean', default: true, label: 'Show warning lamps', description: 'Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. Replaces the pulse icon.' },
   { key: 'showLiveIndicator', group: 'Status bar', type: 'boolean', default: true, label: 'Pulse icon while a session is running', description: 'Show a pulse icon while a Copilot CLI session is making model calls.' },
-  { key: 'refreshSeconds', group: 'Status bar', type: 'number', default: 30, min: 5, step: 5, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
+  { key: 'refreshSeconds', group: 'Status bar', type: 'number', default: 30, min: 5, max: 3600, step: 5, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
   { key: 'statusBarPriority', group: 'Status bar', type: 'number', default: 100.11, step: 0.01, label: 'Position (priority)', description: '100.11 places the item just left of the Language Mode / Copilot icon group; a higher value moves it left.' },
 
   // Alerts in VS Code
@@ -57,15 +57,16 @@ const SETTINGS = [
   { key: 'hookPopups', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Budget popups', description: 'The token-alert hook shows a popup when a budget threshold is crossed.' },
   { key: 'hookMaxEffortNotice', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Max-effort notification', description: 'The token-alert hook notifies once per session that reasoning effort is "max".' },
   { key: 'hookSessionSummary', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Cost notification when a session ends', description: 'The token-alert hook shows what the session cost when it ends.' },
-  { key: 'hookThrottleSeconds', group: 'Copilot CLI hook', type: 'number', default: 60, min: 5, step: 5, label: 'Check at most every (seconds)', description: 'Minimum time between two budget checks made after tool calls.' },
+  { key: 'hookThrottleSeconds', group: 'Copilot CLI hook', type: 'number', default: 60, min: 5, max: 3600, step: 5, label: 'Check at most every (seconds)', description: 'Minimum time between two budget checks made after tool calls.' },
 
   // Hard stops: the hook denies tool calls, which ends the agent's run. Off unless enabled.
-  { key: 'hardStopEnabled', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Enable hard stops', description: 'Let the token-alert hook block Copilot CLI tool calls once a limit below is reached. A blocked session cannot continue working until the limit is raised, hard stops are paused, or the period resets.' },
+  { key: 'hardStopEnabled', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Enable hard stops', description: 'Let the token-alert hook block Copilot CLI tool calls once a limit below is reached. After Stop, the session stays blocked until you send it a new prompt, raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.' },
   { key: 'hardStopSessionCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 50, label: 'Stop a session at (AI credits, 0 = off)', description: 'Block further tool calls in a session once it has used this many AI credits.' },
   { key: 'hardStopDailyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 50, label: 'Stop for the day at (AI credits, 0 = off)', description: 'Block tool calls in every session once today\'s usage reaches this many AI credits.' },
   { key: 'hardStopMonthlyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 100, label: 'Stop for the month at (AI credits, 0 = off)', description: 'Block tool calls in every session once this billing month\'s usage reaches this many AI credits.' },
-  { key: 'hardStopAskToContinue', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: true, label: 'Ask whether to continue', description: 'When a limit is reached, hold the tool call and show a dialog with Stop / Continue this session / Continue all sessions. No answer within 60 seconds stops. When off, the call is blocked without asking.' },
-  { key: 'hardStopRepeatUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 1000, min: 0, step: 100, label: 'After Continue, ask again every (USD, 0 = never)', description: 'After you choose Continue, the dialog comes back each time this much more has been spent.' },
+  { key: 'hardStopAskToContinue', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: true, label: 'Ask whether to continue', description: 'When a limit is reached, hold the tool call and show a dialog with Stop and Allow more. Allowing lifts only the limit that was reached: the session limit for that session, the daily limit for today, the monthly limit for this billing month. No answer within 60 seconds stops. When off, the call is blocked without asking.' },
+  { key: 'hardStopRepeatUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 20, min: 0, max: 100000, step: 5, label: 'Allow more by (USD, 0 = rest of the period)', description: 'How much more the Allow button lets the reached limit spend before the dialog asks again. 0 lifts the limit until the session ends or the day or billing month resets.' },
+  { key: 'hardStopFailClosed', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Block when usage cannot be read', description: 'When hard stops are on and the hook cannot read the Copilot usage database (missing, locked, changed format), block tool calls instead of allowing them. Either way the failure is logged and notified.' },
   { key: 'hardStopMaxEffort', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Block sessions running on max effort', description: 'Block tool calls in a session whose latest model call used reasoning effort "max".' },
 
   // Details view
@@ -76,8 +77,8 @@ const SETTINGS = [
 
   // Data
   { key: 'importHistory', group: 'Data', type: 'boolean', default: true, label: 'Import older sessions and VS Code Chat', description: 'Import Copilot CLI sessions that exist only as events.jsonl, and VS Code Chat requests, into the extension\'s own history database.' },
-  { key: 'historyRebuildMinutes', group: 'Data', type: 'number', default: 15, min: 1, step: 5, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
-  { key: 'dbPath', group: 'Data', type: 'string', default: '', label: 'Path to session-store.db', description: 'Path to the Copilot CLI session-store.db. Empty uses $COPILOT_HOME or ~/.copilot.' },
+  { key: 'historyRebuildMinutes', group: 'Data', type: 'number', default: 15, min: 1, max: 1440, step: 5, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
+  { key: 'dbPath', group: 'Data', type: 'string', default: '', label: 'Path to session-store.db', description: 'Absolute path to the Copilot CLI session-store.db (~ is allowed). Empty uses $COPILOT_HOME or ~/.copilot. Only the user setting is read.' },
 ];
 
 /**
@@ -115,7 +116,9 @@ function contributedProperties() {
   const props = {};
   for (const s of SETTINGS) {
     /** @type {Record<string, any>} */
-    const p = { type: s.type === 'enum' ? 'string' : s.type, default: s.default, description: s.description };
+    // Application scope: a workspace's .vscode/settings.json must not change budgets, hard stops or
+    // the data path, which are machine-wide and also drive the Copilot CLI hook (SEC-2).
+    const p = { type: s.type === 'enum' ? 'string' : s.type, default: s.default, description: s.description, scope: 'application' };
     if (s.type === 'enum' && s.options) {
       p.enum = s.options.map((o) => o.value);
       p.enumItemLabels = s.options.map((o) => o.label);

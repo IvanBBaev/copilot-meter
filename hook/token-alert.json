@@ -12,6 +12,15 @@
     ],
     "sessionEnd": [
       { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" sessionEnd", "timeoutSec": 10 }
+    ],
+    "subagentStart": [
+      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" subagentStart", "timeoutSec": 10 }
+    ],
+    "subagentStop": [
+      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" subagentStop", "timeoutSec": 10 }
+    ],
+    "userPromptSubmitted": [
+      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" userPromptSubmitted", "timeoutSec": 10 }
     ]
   }
 }

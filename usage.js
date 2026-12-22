@@ -10,6 +10,9 @@
 const fs = require('fs');
 const { execFile } = require('child_process');
 
+// The system sqlite3 that ships with macOS, so a PATH entry from a repository cannot answer for it.
+const SQLITE3 = fs.existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3';
+
 // total_nano_aiu is in billionths of an AI credit; this matches the per-token prices
 // stored in token_details_json for each call.
 const NANO_PER_CREDIT = 1e9;
@@ -95,7 +98,7 @@ function viewArgs(historyPath) {
 function runQuery(dbPath, sql, historyPath) {
   const args = ['-json', '-readonly', ...(historyPath !== undefined ? viewArgs(historyPath) : []), dbPath, sql];
   return new Promise((resolve, reject) => {
-    execFile('sqlite3', args, { maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout, stderr) => {
+    execFile(SQLITE3, args, { maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error((stderr || err.message).trim()));
         return;
@@ -450,4 +453,4 @@ function insights(d) {
   return out;
 }
 
-module.exports = { runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+module.exports = { SQLITE3, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
