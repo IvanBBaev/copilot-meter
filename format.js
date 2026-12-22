@@ -1,0 +1,92 @@
+// @ts-check
+'use strict';
+
+/**
+ * Formatting and escaping helpers shared by the status bar, the tooltip and the details view.
+ * No dependency on the `vscode` module, so they can be tested with node:test.
+ */
+
+const usdFull = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usdWhole = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+const intFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const dec1Fmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+
+/**
+ * A finite number from a value read from SQLite (dynamically typed) or a setting; 0 otherwise.
+ * @param {unknown} v
+ */
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** @param {unknown} n */
+function int(n) {
+  return intFmt.format(num(n));
+}
+
+/** @param {unknown} n */
+function dec1(n) {
+  return dec1Fmt.format(num(n));
+}
+
+/**
+ * @param {unknown} credits
+ * @param {{ usdPerCredit?: number } & Record<string, any>} cfg
+ * @param {boolean} [compact] Drop cents once the amount reaches $100.
+ */
+function usd(credits, cfg, compact = false) {
+  const value = num(credits) * num(cfg.usdPerCredit);
+  return compact && value >= 100 ? usdWhole.format(value) : usdFull.format(value);
+}
+
+/** @param {unknown} n */
+function tokens(n) {
+  const v = num(n);
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(0)}K`;
+  return intFmt.format(v);
+}
+
+/** @param {unknown} ms */
+function duration(ms) {
+  const v = num(ms);
+  if (v < 1000) return `${intFmt.format(v)} ms`;
+  if (v < 60000) return `${dec1Fmt.format(v / 1000)} s`;
+  if (v < 3600000) return `${dec1Fmt.format(v / 60000)} min`;
+  return `${dec1Fmt.format(v / 3600000)} h`;
+}
+
+/** @param {unknown} s */
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+}
+
+/** @param {unknown} s */
+function escapeMd(s) {
+  return String(s ?? '').replace(/[\\`*_{}\[\]()#+\-.!|<>$~]/g, '\\$&');
+}
+
+/** @param {unknown} iso */
+function localTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(String(iso));
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
+}
+
+// Percent-of-budget levels for the optional in-editor warnings (the CLI hook shows its own popups).
+const MONTH_LEVELS = [50, 75, 90, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
+const DAY_LEVELS = [100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000];
+
+/**
+ * @param {number} pct
+ * @param {number[]} levels
+ */
+function highestLevel(pct, levels) {
+  let hit = 0;
+  for (const l of levels) if (pct >= l) hit = l;
+  return hit;
+}
+
+module.exports = { num, int, dec1, usd, tokens, duration, escapeHtml, escapeMd, localTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };
