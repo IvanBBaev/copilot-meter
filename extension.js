@@ -10,15 +10,16 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
+const { runQuery, getSummary, getDetails, computeStatus, toBudget, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, reconcileSettings } = require('./settings');
 const lifecycle = require('./hook-lifecycle');
 const { acquireLock, releaseLock } = require('./owner-lock');
-const { usd, tokens, highestLevel, MONTH_LEVELS, DAY_LEVELS } = require('./format');
 const status = require('./status');
 const { readOverrides } = require('./hook-state');
 const view = require('./view');
+const alerts = require('./alerts');
+const exporter = require('./export');
 
 /** @typedef {import('./usage').Period} Period */
 
@@ -89,10 +90,10 @@ function activate(context) {
   let rebuilding = false;
   /** @type {NodeJS.Timeout | undefined} */
   let historyTimer;
-  /** Sessions already warned about, so each warning shows once per session. */
-  const warnedMaxEffort = new Set();
-  const warnedContext = new Set();
   const storageDir = context.globalStorageUri.fsPath;
+  /** Markers shared by every window, so each alert shows once, in one window (alerts.js). */
+  const alertDir = path.join(storageDir, 'alerts');
+  const alertGrace = new alerts.Grace();
   // The pause is shared by every window through a file; globalState holds the value of 0.5.x.
   const PAUSE_KEY = 'hardStopPausedUntil';
   const pauseFile = path.join(storageDir, 'hard-stop-pause');
@@ -427,9 +428,7 @@ function activate(context) {
       lastLoggedError = '';
       updateLamps(summary, st, live);
 
-      if (cfg.notifyThresholds) notifyThresholds(summary, st);
-      const last = summary.lastSession;
-      if (live && last) warnAboutSession(last);
+      showAlerts(summary, st, live);
     } catch (err) {
       const message = status.explainError(err);
       if (errText(err) !== lastLoggedError) {
@@ -441,39 +440,44 @@ function activate(context) {
     }
   }
 
-  /** @param {import('./usage').LastSession} last */
-  function warnAboutSession(last) {
-    if (cfg.warnOnMaxEffort && last.effort === 'max' && !warnedMaxEffort.has(last.id)) {
-      warnedMaxEffort.add(last.id);
-      vscode.window.showWarningMessage('Copilot: the running session uses reasoning effort "max", the most expensive setting. Consider High or Auto.');
+  /**
+   * Budget and session alerts. Only the focused window asks; alerts.collect claims each alert for
+   * one window and skips what the Copilot CLI hook has already shown.
+   * @param {import('./usage').Summary} summary
+   * @param {import('./usage').Status} st
+   * @param {boolean} live
+   */
+  function showAlerts(summary, st, live) {
+    if (vscode.window.state && !vscode.window.state.focused) return;
+    let notices;
+    try {
+      const stateDir = hook && hook.working && hook.home === copilotHome() ? lifecycle.hookPaths(copilotHome()).state : '';
+      notices = alerts.collect({ dir: alertDir, stateDir, summary, status: st, cfg, live, pausedUntil: pausedUntil(), grace: alertGrace });
+    } catch (err) {
+      logError('Could not check the alerts', err);
+      return;
     }
-    if (cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens && !warnedContext.has(last.id)) {
-      warnedContext.add(last.id);
-      vscode.window.showWarningMessage(`Copilot: the running session sends ${tokens(last.contextTokens)} tokens of context per call. A new session or /compact makes every later call cheaper.`);
+    for (const n of notices) {
+      vscode.window.showWarningMessage(n.text, ...n.actions).then(async (/** @type {string|undefined} */ a) => {
+        if (a === alerts.ACTION_DETAILS) await showDetails();
+        else if (a === alerts.ACTION_SNOOZE) alerts.snoozeToday(alertDir, new Date());
+        else if (a === alerts.ACTION_PAUSE) {
+          await setPause(Math.floor(Date.now() / 1000) + 3600);
+          syncHookConfig();
+          refresh();
+        }
+      }).then(undefined, (/** @type {unknown} */ err) => logError('Alert action failed', err));
     }
   }
 
-  /**
-   * @param {import('./usage').Summary} summary
-   * @param {import('./usage').Status} st
-   */
-  function notifyThresholds(summary, st) {
-    const now = new Date();
-    const cycleStart = billingCycle(cfg.billingCycleStartDay, now).start;
-    const monthKey = `month-${cycleStart.getFullYear()}-${cycleStart.getMonth() + 1}-${cycleStart.getDate()}`;
-    const dayKey = `day-${now.toDateString()}`;
-    const m = highestLevel(st.monthPct, MONTH_LEVELS);
-    const d = highestLevel(st.dayPct, DAY_LEVELS);
-    const mPrev = context.globalState.get(monthKey, 0);
-    const dPrev = context.globalState.get(dayKey, 0);
-    const openDetails = (/** @type {string|undefined} */ a) => a && vscode.commands.executeCommand('copilotMeter.showDetails');
-    if (m > mPrev) {
-      context.globalState.update(monthKey, m);
-      context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${m}% of the monthly AI credits used — ${usd(summary.monthCredits, cfg)} this month, ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
-    } else if (d > dPrev) {
-      context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${d}% of today's budget used — ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
+  /** Threshold levels of 0.5.x lived in globalState, one key per day and never removed. */
+  function migrateAlertState() {
+    const keys = typeof context.globalState.keys === 'function' ? context.globalState.keys() : [];
+    try {
+      const legacy = alerts.migrateLegacy(alertDir, keys.map((k) => [k, Number(context.globalState.get(k, 0))]), new Date(), cfg.billingCycleStartDay);
+      for (const k of legacy) context.globalState.update(k, undefined);
+    } catch (err) {
+      logError('Could not migrate the alert state', err);
     }
   }
 
@@ -625,6 +629,7 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.removeHook', removeHookCommand),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
     vscode.commands.registerCommand('copilotMeter.showLog', () => log.show(true)),
+    vscode.commands.registerCommand('copilotMeter.export', () => exporter.exportCommand(vscode, { cfg, historyPath: history(), logError })),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
       const prev = cfg;
@@ -645,8 +650,6 @@ function activate(context) {
         log.info(`Session store is now ${cfg.dbPath}`);
         historyStats = null;
         historyError = '';
-        warnedMaxEffort.clear();
-        warnedContext.clear();
       }
       syncHookConfig();
       offeredFor = '';
@@ -673,6 +676,7 @@ function activate(context) {
     } }
   );
 
+  migrateAlertState();
   schedule();
   refresh();
   // Parsing older sessions takes a second or two; keep it off the startup path.
