@@ -26,9 +26,8 @@ const { billingCycle } = require('./usage');
 /** The name every message is signed with. */
 const PRODUCT = 'Copilot Spend Guard';
 
-/** Percent of the monthly budget: these levels, then one alert per further 50 %. */
-const MONTH_STEPS = [50, 75, 90, 100];
-const MONTH_STEP_AFTER = 50;
+/** Percent of the monthly budget. Few on purpose: an alert that comes often is not read. */
+const MONTH_STEPS = [75, 100];
 /** Percent of the daily budget: these levels only; beyond 1000 % another alert says nothing new. */
 const DAY_STEPS = [100, 200, 500, 1000];
 
@@ -49,8 +48,6 @@ const DAY_MS = 86400000;
 function monthLevel(pct) {
   const p = Number(pct);
   if (!Number.isFinite(p) || p < MONTH_STEPS[0]) return 0;
-  const last = MONTH_STEPS[MONTH_STEPS.length - 1];
-  if (p >= last) return last + Math.floor((p - last) / MONTH_STEP_AFTER) * MONTH_STEP_AFTER;
   let hit = 0;
   for (const l of MONTH_STEPS) if (p >= l) hit = l;
   return hit;
@@ -436,6 +433,8 @@ function hookNotices(input, now) {
   for (const kind of /** @type {Array<keyof typeof NOTICE_KINDS>} */ (Object.keys(NOTICE_KINDS))) {
     if (kind === 'session-end' && cfg.hookSessionSummary === false) continue;
     const n = readHookNotice(noticeDir, kind, now);
+    // The hook has read the usage again since: what it said then is no longer true.
+    if (n && kind === 'not-enforced' && Number(firstLine(path.join(noticeDir, 'last-ok'))) > n.at) continue;
     if (!n || !claim(dir, `notice-${kind}-${n.at}`)) continue;
     out.push({ kind, text: n.text.startsWith(PRODUCT) ? n.text : `${PRODUCT}: ${n.text}`, actions: [ACTION_DETAILS] });
   }
@@ -480,7 +479,7 @@ function collect(input) {
     const since = budgetSince(dir, cfg.monthlyBudget, ms);
     const alert = decideBudgetAlert({
       monthPct: st.monthPct,
-      dayPct: st.dayPct,
+      dayPct: cfg.notifyDaily ? st.dayPct : 0,
       shown: shownLevels(dir, prefixes),
       hook: hookBudget ? readHookLevels(stateDir, { now, cycleStartDay, since }) : null,
       snoozed: isSnoozed(dir, now),
@@ -505,7 +504,7 @@ function collect(input) {
       }
     }
     const limit = Number(cfg.warnContextTokens) || 0;
-    if (limit > 0 && Number(last.contextTokens) >= limit && claim(dir, `context-${sid}`)) {
+    if (cfg.notifyContext && limit > 0 && Number(last.contextTokens) >= limit && claim(dir, `context-${sid}`)) {
       out.push({ kind: 'context', text: `${PRODUCT}: this Copilot CLI session sends ${tokens(last.contextTokens)} tokens of context per call. A new session or /compact makes every later call cheaper.`, actions: [ACTION_DETAILS] });
     }
   }

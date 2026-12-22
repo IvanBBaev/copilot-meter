@@ -24,8 +24,9 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
 
 - Alerts now appear in VS Code, once each and in one window. System notifications are off unless you turn
   on `hookSystemAlerts`; without them there are no budget alerts while VS Code is closed.
-- Budget alerts are on by default and come at fewer levels: 50, 75, 90 and 100% of the month, then every
-  further 50%; and 100, 200, 500 and 1000% of today's share.
+- Fewer alerts by default: 75 and 100% of the monthly budget, and problems with the hard stops. Alerts for
+  today's share (`notifyDaily`), max effort (`warnOnMaxEffort`), a large context (`notifyContext`) and the
+  cost at the end of a session (`hookSessionSummary`) are off until you turn them on.
 - Alerts have buttons for details, a pause of the hard stops for 1 hour, and **Snooze today**.
 
 ### Hard stops

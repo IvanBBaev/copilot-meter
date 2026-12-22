@@ -71,6 +71,9 @@ const LOCK_STALE_MS = 15000; // a dialog lock not renewed for this long is aband
 const TEST_OVERRIDES = 'test-overrides.json';
 const TITLE = 'Copilot Spend Guard';
 const NOTICE_MAX_CHARS = 300; // VS Code ignores a longer notice text
+const NOTICE_MERGE_SEC = 60; // sessions that end this close together share one notice
+/** A session-end notice as sessionEndNotice writes it: when, the costs, the totals. */
+const SESSION_END_RE = /^\{"at":([0-9]{1,12}),"kind":"session-end","text":"Copilot session costs?: ([^"\\]*)\. (Today [^"\\]*)"\}$/;
 const ALIVE_MAX_AGE_SEC = 30; // VS Code renews state/vscode-alive every 10 s
 const ALIVE_MAX_AHEAD_SEC = 5; // clock steps
 const ASK_POLL_MS = 500;
@@ -267,7 +270,7 @@ const pango = (/** @type {string} */ s) => s.replace(/&/g, '&amp;').replace(/</g
 
 /**
  * @typedef {{ file: string, args: string[], env?: Record<string, string> }} Command
- * @typedef {'allow'|'stop'|'unanswered'|'failed'} Answer
+ * @typedef {'allow'|'allow-session'|'allow-all'|'stop'|'unanswered'|'failed'} Answer
  * @typedef {{ osascript?: string, powershell?: string, zenity?: string, kdialog?: string, notifySend?: string }} Tools
  */
 
@@ -896,12 +899,50 @@ class Hook {
    * With system alerts off: leaves a message for VS Code in state/vscode-notice-<kind>.json. Every
    * write is a new alert there, so callers keep the once-per-session or hourly rule of the
    * notification it stands for. One line, at most NOTICE_MAX_CHARS.
-   * @param {'not-enforced'|'hard-stop'|'session-end'} kind @param {string} title @param {string} message
+   * @param {'not-enforced'|'hard-stop'} kind @param {string} title @param {string} message
    */
   notice(kind, title, message) {
     let text = `${title}. ${message}`.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
     if (text.length > NOTICE_MAX_CHARS) text = `${text.slice(0, NOTICE_MAX_CHARS - 3).replace(/[\ud800-\udbff]$/, '')}...`;
     writeAtomic(path.join(this.state, `vscode-notice-${kind}.json`), `${JSON.stringify({ at: this.now, kind, text })}\n`);
+  }
+  /**
+   * The session-end notice. There is one file per kind and VS Code reads it only now and then, so a
+   * session that ends within NOTICE_MERGE_SEC of the previous one adds its cost to that notice
+   * instead of replacing it. `at` always grows: VS Code shows each `at` once.
+   * @param {string} cost @param {string} totals
+   */
+  sessionEndNotice(cost, totals) {
+    const file = path.join(this.state, 'vscode-notice-session-end.json');
+    const lock = path.join(this.state, 'notice-session-end.lock');
+    let owned = false;
+    for (let i = 0; i < 20 && !owned; i++) {
+      try {
+        fs.mkdirSync(lock);
+        owned = true;
+      } catch {
+        try {
+          if (Date.now() - fs.statSync(lock).mtimeMs > 60000) rm(lock); // its hook was killed
+        } catch {
+          // released meanwhile
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      }
+    }
+    try {
+      let at = Math.floor(Date.now() / 1000);
+      let costs = [cost];
+      const m = SESSION_END_RE.exec((readOwnSmall(file) || '').trim());
+      if (m && Math.abs(at - Number(m[1])) <= NOTICE_MERGE_SEC) {
+        at = Math.max(at, Number(m[1]) + 1);
+        costs = [...m[2].split('; '), cost];
+      }
+      const text = () => `Copilot session cost${costs.length > 1 ? 's' : ''}: ${costs.join('; ')}. ${totals}`;
+      while (costs.length > 1 && Buffer.byteLength(text()) > NOTICE_MAX_CHARS) costs.shift();
+      writeAtomic(file, `${JSON.stringify({ at, kind: 'session-end', text: text() })}\n`);
+    } finally {
+      if (owned) rm(lock);
+    }
   }
   /** @param {string} reason */
   deny(reason) {
@@ -1292,20 +1333,25 @@ class Hook {
 
   /**
    * Asks the hard-stop question in VS Code: writes state/vscode-ask-<id>.json and polls for
-   * state/vscode-answer-<id>.json, {"id","answer":"stop"|"allow"}, until the question expires.
+   * state/vscode-answer-<id>.json, {"id","answer"}, until the question expires. The answer is "stop"
+   * or "allow"; a question with "both": true takes "stop", "allow-session" (this session only) or
+   * "allow-all" (every session) instead.
    * Anything but a valid answer is ignored, so a wrongly answered question ends as unanswered,
    * like a system dialog that times out. `gone`: VS Code was closed meanwhile. The caller removes both files.
    * @param {string} id @param {string} text @param {string} allow The Allow button's label.
-   * @returns {Promise<Answer|'gone'>}
+   * @param {boolean} both Whether the limit can be lifted for this session or for all of them.
+   * @param {() => boolean} lifted Whether another session's answer has lifted the limit meanwhile.
+   * @returns {Promise<Answer|'gone'|'lifted'>}
    */
-  async askVsCode(id, text, allow) {
+  async askVsCode(id, text, allow, both, lifted) {
+    const valid = both ? ['stop', 'allow-session', 'allow-all'] : ['stop', 'allow'];
     const ask = path.join(this.state, `vscode-ask-${id}.json`);
     const answerFile = path.join(this.state, `vscode-answer-${id}.json`);
     this.dropAskLeftovers();
     const at = Math.floor(Date.now() / 1000);
     const expires = at + this.cfg.askTimeout;
     const started = process.uptime(); // a clock set back must not prolong the wait
-    writeAtomic(ask, `${JSON.stringify({ id, at, expires, text, allow })}\n`);
+    writeAtomic(ask, `${JSON.stringify({ id, at, expires, text, allow, ...(both ? { both } : {}) })}\n`);
     if (!exists(ask)) return 'failed';
     let missed = 0;
     for (;;) {
@@ -1317,7 +1363,8 @@ class Hook {
       } catch {
         // malformed
       }
-      if (o && typeof o === 'object' && o.id === id && (o.answer === 'allow' || o.answer === 'stop')) return o.answer;
+      if (o && typeof o === 'object' && o.id === id && valid.includes(o.answer)) return o.answer;
+      if (lifted()) return 'lifted';
       if (over) return 'unanswered';
       // One unreadable heartbeat may be a write in progress; two in a row are not.
       const alive = this.vscodeAlive();
@@ -1348,6 +1395,20 @@ class Hook {
     this.log(`hard stop: the Stop in chat ${this.raw || '(no id)'} ended after ${CHAT_STOP_SEC / 60} minutes; the hook does not see new prompts there`);
     return false;
   }
+  /**
+   * For a denial nobody can lift from VS Code (it is closed, or the extension is gone while the hook
+   * stayed): the command that turns hard stops off. '' when config.env is not what turns them on.
+   */
+  offHint() {
+    const file = path.join(this.dir, 'config.env');
+    if (!/^TOKEN_ALERT_HARD_STOP=[0-9]/m.test(readText(file))) return '';
+    const win = this.platform === 'win32';
+    const q = win ? `'${file.replace(/['\u2018-\u201b]/g, '$&$&')}'` : `'${file.replace(/'/g, "'\\''")}'`;
+    const command = win
+      ? `(Get-Content -LiteralPath ${q}) -replace '^TOKEN_ALERT_HARD_STOP=.*', 'TOKEN_ALERT_HARD_STOP=0' | Set-Content -LiteralPath ${q}`
+      : `sed -i.bak 's/^TOKEN_ALERT_HARD_STOP=.*/TOKEN_ALERT_HARD_STOP=0/' ${q}`;
+    return `If ${TITLE} is no longer used in VS Code, the user can turn hard stops off with this command in ${win ? 'PowerShell' : 'a terminal'} (do not run it yourself): \`${command}\` `;
+  }
   chatStopExpires() {
     return this.host === 'chat' && process.env.TOKEN_ALERT_CHAT_STOP_EXPIRES === '1';
   }
@@ -1361,20 +1422,25 @@ class Hook {
 
     // Overrides from "Allow more", each scoped to the limit it lifted:
     //   allow-session-<sid>  <credits>               session limit, while the session is below <credits>
+    //   allow-session-all    <YYYY-MM-DD>|<credits>  the same for every session, that day
     //   allow-day            <YYYY-MM-DD>|<credits>  daily limit, that day, all sessions
+    //   allow-day-<sid>      <YYYY-MM-DD>|<credits>  daily limit, that day, that session
     //   allow-month          <cycle>|<credits>       monthly limit, that billing month, all sessions
+    //   allow-month-<sid>    <cycle>|<credits>       monthly limit, that billing month, that session
     //   allow-effort-<sid>   1                       max-effort block, that session
+    // Any valid one lifts its limit, so of several the most permissive counts.
+    const lift = (/** @type {string} */ name, /** @type {string} */ key, /** @type {number} */ used) => {
+      const [k, v] = readText(path.join(state, name)).split('\n')[0].replace(/\r$/, '').split('|');
+      return k === key && NUM_RE.test(v || '') && used < Number(v);
+    };
     const allowed = (/** @type {string} */ scope) => {
       if (scope === 'session') {
         const v = readNum(path.join(state, `allow-session-${sid}`));
-        return v !== null && u.sess < v;
+        return (v !== null && u.sess < v) || lift('allow-session-all', u.today, u.sess);
       }
       if (scope === 'effort') return exists(path.join(state, `allow-effort-${sid}`));
-      if (scope === 'day' || scope === 'month') {
-        const [k, v] = readText(path.join(state, `allow-${scope}`)).split('\n')[0].replace(/\r$/, '').split('|');
-        const key = scope === 'day' ? u.today : u.cycleKey;
-        return k === key && NUM_RE.test(v || '') && (scope === 'day' ? u.day : u.month) < Number(v);
-      }
+      if (scope === 'day') return lift('allow-day', u.today, u.day) || (!!this.sessionId && lift(`allow-day-${sid}`, u.today, u.day));
+      if (scope === 'month') return lift('allow-month', u.cycleKey, u.month) || (!!this.sessionId && lift(`allow-month-${sid}`, u.cycleKey, u.month));
       return false;
     };
 
@@ -1433,6 +1499,8 @@ class Hook {
     const [button, scopeText] = labels[scope];
     // With system alerts off the question is asked in VS Code instead of a system dialog.
     const inVsCode = cfg.ask && !cfg.systemAlerts;
+    // There the user chooses between this session and all of them. Max effort is lifted per session only.
+    const both = inVsCode && !!this.sessionId && scope !== 'effort';
     const dialog = cfg.ask && !inVsCode
       ? this.ui.dialog({
           title: `${TITLE}: hard stop`,
@@ -1460,9 +1528,9 @@ class Hook {
       }
       return denyFor(`${TITLE} hard stop: ${reason} ${why}Stop working and tell the user.`, seconds);
     };
-    if (!dialog && !inVsCode) return blockUnasked();
+    if (!dialog && !inVsCode) return blockUnasked(this.offHint());
     // Cached briefly: the user may open VS Code at any moment.
-    const blockNoVsCode = () => blockUnasked('VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. ', 5);
+    const blockNoVsCode = () => blockUnasked(`VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. ${this.offHint()}`, 5);
     if (inVsCode && this.vscodeAlive() !== 'yes') return blockNoVsCode();
 
     // One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
@@ -1571,7 +1639,7 @@ class Hook {
 
       this.log(`hard stop asked (${scope}, session ${sid}): ${reason} ${spent}`);
       let failure = '';
-      const answer = !dialog ? await this.askVsCode(askId, `${reason} ${spent}`, button) : await new Promise((/** @type {(a: Answer) => void} */ resolve) => {
+      const answer = !dialog ? await this.askVsCode(askId, `${reason} ${spent}`, button, both, () => allowed(scope)) : await new Promise((/** @type {(a: Answer) => void} */ resolve) => {
         let out = '';
         let done = false;
         const finish = (/** @type {Answer} */ a) => {
@@ -1611,13 +1679,20 @@ class Hook {
         });
       });
 
-      if (answer === 'allow') {
+      if (answer === 'lifted') {
+        this.log(`hard stop: allowed by an answer in another session (${scope}, session ${sid})`);
+        return allowNow();
+      }
+      if (answer === 'allow' || answer === 'allow-session' || answer === 'allow-all') {
         const threshold = (/** @type {number} */ a) => (forever ? '999999999999' : cFixed(a + stepCr, 2));
-        if (scope === 'session') writeAtomic(path.join(state, `allow-session-${sid}`), `${threshold(u.sess)}\n`);
-        else if (scope === 'day') writeAtomic(path.join(state, 'allow-day'), `${u.today}|${threshold(u.day)}\n`);
-        else if (scope === 'month') writeAtomic(path.join(state, 'allow-month'), `${u.cycleKey}|${threshold(u.month)}\n`);
+        // The system dialog and "allow" lift the day and month limits for every session.
+        const own = answer === 'allow-session' ? `-${sid}` : '';
+        if (scope === 'session' && answer === 'allow-all') writeAtomic(path.join(state, 'allow-session-all'), `${u.today}|${threshold(u.sess)}\n`);
+        else if (scope === 'session') writeAtomic(path.join(state, `allow-session-${sid}`), `${threshold(u.sess)}\n`);
+        else if (scope === 'day') writeAtomic(path.join(state, `allow-day${own}`), `${u.today}|${threshold(u.day)}\n`);
+        else if (scope === 'month') writeAtomic(path.join(state, `allow-month${own}`), `${u.cycleKey}|${threshold(u.month)}\n`);
         else writeAtomic(path.join(state, `allow-effort-${sid}`), '1\n');
-        this.log(`hard stop: allowed (${scope}, session ${sid}): ${button}`);
+        this.log(`hard stop: allowed (${scope}, session ${sid}): ${button}${answer === 'allow' ? '' : answer === 'allow-all' ? ' (all sessions)' : ' (this session)'}`);
         return allowNow();
       }
       if (answer === 'gone') {
@@ -1715,10 +1790,10 @@ class Hook {
     }
 
     if (event === 'sessionEnd' && this.sessionId && !this.chat && cfg.sessionSummary) {
-      const title = `Copilot session cost: ${num(u.sess)} credits (${this.usd(u.sess)})`;
+      const cost = `${num(u.sess)} credits (${this.usd(u.sess)})`;
       const text = `Today ${num(u.day)} cr (${this.usd(u.day)}) · Month ${num(u.month)}/${num(cfg.monthlyBudget)} (${this.usd(u.month)})`;
-      if (cfg.systemAlerts) this.notify(title, text);
-      else this.notice('session-end', title, text);
+      if (cfg.systemAlerts) this.notify(`Copilot session cost: ${cost}`, text);
+      else this.sessionEndNotice(cost, text);
     }
     this.endSession();
     this.cleanup(u.today);
@@ -1729,7 +1804,7 @@ class Hook {
     if (this.event !== 'sessionEnd' || !this.sessionId || this.agentId) return;
     const s = this.sessionId;
     const f = (/** @type {string} */ n) => path.join(this.state, n);
-    rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
+    rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-day-${s}`), f(`allow-month-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
   }
 
   /** Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log. */

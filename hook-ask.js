@@ -14,6 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 const { plainText } = require('./format');
+const { hookRemoved } = require('./hook-lifecycle');
 const { acquireLock, releaseLock } = require('./owner-lock');
 
 const POLL_MS = 2000;
@@ -28,7 +29,12 @@ const STOP = 'Stop';
 
 const ASK_RE = /^vscode-ask-([A-Za-z0-9-]{16,64})\.json$/;
 
-/** @typedef {{ id: string, at: number, expires: number, text: string, allow: string }} Ask */
+/**
+ * both: the hook can also lift a limit for one session or for all of them, so both buttons are
+ * shown and the answer is "allow-session" or "allow-all". Without it the hook lifts what `allow` says.
+ * @typedef {{ id: string, at: number, expires: number, text: string, allow: string, both: boolean }} Ask
+ */
+/** @typedef {'stop' | 'allow' | 'allow-session' | 'allow-all'} Answer */
 
 /**
  * Writes a complete file under its final name in one step, so the hook never reads half of it.
@@ -53,7 +59,9 @@ function writeWhole(file, text, exclusive) {
  * @param {number} now Epoch ms.
  */
 function heartbeat(stateDir, now) {
-  if (!fs.existsSync(path.dirname(stateDir))) return;
+  const hookDir = path.dirname(stateDir);
+  // After a removal the folder stays for a while; it must not fill up again.
+  if (!fs.existsSync(hookDir) || hookRemoved(path.dirname(path.dirname(hookDir)))) return;
   fs.mkdirSync(stateDir, { recursive: true });
   writeWhole(path.join(stateDir, 'vscode-alive'), `${Math.floor(now / 1000)}\n`, false);
 }
@@ -84,7 +92,7 @@ function readAsk(stateDir, id, now) {
   const text = plainText(v.text, 500);
   const allow = plainText(v.allow, 60);
   if (!text || !allow || allow === STOP || fs.existsSync(path.join(stateDir, `vscode-answer-${id}.json`))) return null;
-  return { id, at: v.at, expires: v.expires, text, allow };
+  return { id, at: v.at, expires: v.expires, text, allow, both: v.both === true };
 }
 
 /**
@@ -108,7 +116,7 @@ function openAsks(stateDir, now) {
  * Leaves the answer for the hook, unless the question is gone, expired or answered.
  * @param {string} stateDir
  * @param {string} id
- * @param {'stop' | 'allow'} answer
+ * @param {Answer} answer
  * @param {number} now Epoch ms.
  * @returns {boolean} True when this call answered.
  */
@@ -121,6 +129,32 @@ function answerAsk(stateDir, id, answer, now) {
     if (/** @type {NodeJS.ErrnoException} */ (err).code === 'EEXIST') return false;
     throw err;
   }
+}
+
+/**
+ * The dialog for a question: what was reached, the amounts, and what continuing means, each in its
+ * own paragraph. Stop comes first: it is the default button and what Escape means.
+ * @param {Ask} a
+ * @returns {{ title: string, detail: string, buttons: Array<{ title: string, answer: Answer }> }}
+ */
+function dialogOf(a) {
+  const parts = /^(.*?)\s+((?:Session|Today) \S+ · .*)$/.exec(a.text);
+  const more = /^Allow (\S+) more (in this session|today|this month)$/.exec(a.allow);
+  const rest = /^Allow for the rest of (this session|today|this month)$/.exec(a.allow);
+  const effort = a.allow === 'Allow max effort in this session';
+  const until = `No answer by ${new Date(a.expires * 1000).toLocaleTimeString()} stops Copilot.`;
+  const then = more ? `If you continue, this dialog comes back after another ${more[1]} of usage${more[2] === 'in this session' ? '' : ` ${more[2]}`}.`
+    : rest ? `If you continue, this limit is off for the rest of ${rest[1]}.`
+      : effort ? 'If you continue, max effort is allowed in this session.' : '';
+  /** @type {Array<{ title: string, answer: Answer }>} */
+  const go = a.both && !effort ? [{ title: 'Continue this session', answer: 'allow-session' }, { title: 'Continue all sessions', answer: 'allow-all' }]
+    : more || rest || effort ? [{ title: effort || /in this session|of this session/.test(a.allow) ? 'Continue this session' : 'Continue all sessions', answer: 'allow' }]
+      : [{ title: a.allow, answer: 'allow' }];
+  return {
+    title: 'Copilot Spend Guard: hard stop',
+    detail: [...(parts ? [parts[1], parts[2]] : [a.text]), `${then} ${until}`.trim()].join('\n\n'),
+    buttons: [{ title: STOP, answer: 'stop' }, ...go],
+  };
 }
 
 /**
@@ -167,4 +201,4 @@ class AskWatcher {
   }
 }
 
-module.exports = { POLL_MS, STOP, heartbeat, readAsk, openAsks, answerAsk, AskWatcher };
+module.exports = { POLL_MS, STOP, heartbeat, readAsk, openAsks, answerAsk, dialogOf, AskWatcher };

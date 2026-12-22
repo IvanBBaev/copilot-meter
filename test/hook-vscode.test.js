@@ -11,8 +11,9 @@ const { tempDir } = require('./helpers');
 const { hookHome, decision, waitFor, BASH_OK } = require('./hook-helpers');
 const lifecycle = require('../hook-lifecycle');
 const alerts = require('../alerts');
-const { AskWatcher, answerAsk } = require('../hook-ask');
+const { AskWatcher, answerAsk, dialogOf } = require('../hook-ask');
 const { chatSpend } = require('../chat-budget');
+const { readOverrides } = require('../hook-state');
 const { defaultValues } = require('../settings-migration');
 
 const CHAT = '3f2b8c1e-0000-4000-8000-00000000c4a7';
@@ -41,7 +42,7 @@ for (const impl of /** @type {const} */ (['node', 'bash'])) {
   const t = (/** @type {string} */ name, /** @type {() => Promise<void>} */ fn) => test(`${impl}: ${name}`, { skip: impl === 'bash' && !BASH_OK && 'needs /bin/bash and /usr/bin/sqlite3' }, fn);
 
   t('chat cost alone reaches the daily limit; VS Code asks, and the answer decides', async () => {
-    for (const [answer, chat, cli] of /** @type {const} */ ([['stop', 'deny', 'deny'], ['allow', undefined, undefined]])) {
+    for (const [answer, chat, cli] of /** @type {const} */ ([['stop', 'deny', 'deny'], ['allow-session', undefined, undefined], ['allow-all', undefined, undefined]])) {
       for (const [payload, want] of /** @type {const} */ ([[chatCall, chat], [cliCall, cli]])) {
         const s = setup(impl, 150);
         s.h.addUsage('cli-1', 1);
@@ -53,13 +54,47 @@ for (const impl of /** @type {const} */ (['node', 'bash'])) {
         await waitFor(() => (asks = poll()).length > 0, 'the question');
         assert.equal(asks.length, 1);
         assert.match(asks[0].allow, /^Allow \$/);
-        assert.equal(answerAsk(s.h.state, asks[0].id, answer, Date.now()), true);
+        assert.equal(answerAsk(s.h.state, asks[0].id, /** @type {any} */ (answer), Date.now()), true);
         const r = await run.done;
         assert.equal(r.status, 0);
         assert.equal(payload === chatCall ? chatDecision(r.stdout) : decision(r.stdout)?.permissionDecision, want, `${answer}: ${r.stdout}`);
         assert.equal(s.h.dialogs(), 0, 'no system dialog');
         assert.deepEqual(fs.readdirSync(s.h.state).filter((f) => /^vscode-(ask|answer)-/.test(f)), [], 'both files are gone');
       }
+    }
+  });
+
+  t('the daily limit: "this session" lifts it for the asking session only, "all sessions" for every session', async () => {
+    for (const [title, otherAsked] of /** @type {const} */ ([['Continue this session', true], ['Continue all sessions', false]])) {
+      const s = setup(impl, 150);
+      s.h.addUsage('cli-1', 1);
+      s.h.addUsage('cli-2', 1);
+      const poll = () => s.watcher.poll({ stateDir: s.h.state, alertDir: s.alertDir, focused: true, now: Date.now() });
+      /** Runs a call; answers its question, if there is one, with the button. @param {string} sid @param {string} button */
+      const call = async (sid, button) => {
+        const run = s.h.start('preToolUse', { ...cliCall, sessionId: sid });
+        let finished = false;
+        run.done.then(() => { finished = true; });
+        let asked = false;
+        await waitFor(() => {
+          for (const a of poll()) {
+            asked = true;
+            const d = dialogOf(a);
+            assert.deepEqual(d.buttons.map((b) => b.title), ['Stop', 'Continue this session', 'Continue all sessions']);
+            const b = d.buttons.find((x) => x.title === button);
+            assert.equal(answerAsk(s.h.state, a.id, b ? b.answer : 'stop', Date.now()), true);
+          }
+          return finished;
+        }, 'the hook');
+        return { asked, denied: decision((await run.done).stdout)?.permissionDecision === 'deny' };
+      };
+      assert.deepEqual(await call('cli-1', title), { asked: true, denied: false });
+      s.h.expireCache();
+      assert.deepEqual(await call('cli-1', 'Stop'), { asked: false, denied: false }, 'not asked again');
+      assert.deepEqual(await call('cli-2', 'Stop'), { asked: otherAsked, denied: otherAsked }, title);
+      const o = readOverrides(s.h.state, 'cli-1', {});
+      assert.ok(Number(o.day) > 150, 'the lamp sees the lift');
+      assert.equal(Number(readOverrides(s.h.state, 'cli-2', {}).day) > 150, !otherAsked);
     }
   });
 
@@ -84,7 +119,7 @@ for (const impl of /** @type {const} */ (['node', 'bash'])) {
   });
 
   t('the end of a session leaves its cost for VS Code and shows nothing itself', async () => {
-    const s = setup(impl, 0);
+    const s = setup(impl, 0, { hookSessionSummary: true });
     s.h.addUsage('cli-1', 250);
     s.h.run('sessionEnd', { sessionId: 'cli-1', timestamp: Date.now(), cwd: '/tmp', reason: 'complete' });
     const n = alerts.readHookNotice(s.h.state, 'session-end', Date.now());

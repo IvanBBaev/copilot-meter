@@ -209,7 +209,13 @@ function createViews(conn, historyPath) {
   conn.exec(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${h
     ? ` UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns x
         WHERE NOT EXISTS (SELECT 1 FROM main.turns m WHERE m.session_id = x.session_id)` : ''}`);
-  const credits = h && missingSchema(conn, { vscode_requests: [VSC_CREDITS] }, 'h').length === 0 ? VSC_CREDITS : `NULL AS ${VSC_CREDITS}`;
+  // A chat session that is also a CLI session, in the store or imported from its events.jsonl, costs
+  // 0 here: its cost is in ev, and the views that add chat to the CLI figures would count it twice.
+  const credits = h && missingSchema(conn, { vscode_requests: [VSC_CREDITS] }, 'h').length === 0
+    ? `CASE WHEN ${VSC_CREDITS} IS NOT NULL AND session_id IN (SELECT id FROM main.sessions
+        UNION SELECT session_id FROM main.assistant_usage_events UNION SELECT session_id FROM h.extra_usage)
+        THEN 0 ELSE ${VSC_CREDITS} END AS ${VSC_CREDITS}`
+    : `NULL AS ${VSC_CREDITS}`;
   conn.exec(h
     ? `CREATE TEMP VIEW vsc AS SELECT ${VSC_COLUMN_LIST.join(', ')}, ${credits} FROM h.vscode_requests`
     : 'CREATE TEMP TABLE vsc (session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL, prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER, agent TEXT, workspace TEXT, title TEXT, credits REAL)');
@@ -307,8 +313,8 @@ const NO_CHAT_CREDITS = { chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredit
 
 /**
  * Recorded VS Code Chat credits per time window of the summary. A chat session whose id is also a
- * CLI session, in the store or imported from its events.jsonl, is left out: its cost is in the CLI
- * figures. A history database that fails here costs only these figures.
+ * CLI session adds nothing: the view vsc gives it a cost of 0. A history database that fails here
+ * costs only these figures.
  * @param {any} conn A connection with the history database attached.
  * @param {string} bounds The common table expression b (m, w, d, h) with the window starts.
  */
@@ -321,10 +327,7 @@ function chatCredits(conn, bounds) {
         COALESCE(SUM(CASE WHEN v.created_at >= b.d THEN v.credits END), 0) AS chatDayCredits,
         COALESCE(SUM(CASE WHEN v.created_at >= b.h THEN v.credits END), 0) AS chatHourCredits
       FROM b CROSS JOIN vsc v
-      WHERE v.created_at >= min(b.m, b.w) AND v.credits IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM main.sessions s WHERE s.id = v.session_id)
-        AND NOT EXISTS (SELECT 1 FROM main.assistant_usage_events e WHERE e.session_id = v.session_id)
-        AND NOT EXISTS (SELECT 1 FROM h.extra_usage x WHERE x.session_id = v.session_id)`).get();
+      WHERE v.created_at >= min(b.m, b.w) AND v.credits IS NOT NULL`).get();
     return { ...NO_CHAT_CREDITS, ...c };
   } catch {
     return NO_CHAT_CREDITS;
@@ -433,7 +436,8 @@ function getSummary(dbPath, historyPath = '', opts = {}) {
  * @property {{ totals: Record<string, any>, byModel: Array<Record<string, any>>, daily: Array<Record<string, any>>, byWorkspace: Array<Record<string, any>> }} vscode
  *   VS Code Chat. Its cost is separate from the CLI figures above and never added to them. totals and
  *   every row of byModel, daily and byWorkspace have credits (number, or null when no request in the
- *   group has a recorded cost), requestsWithCost and requestsWithoutCost.
+ *   group has a recorded cost), requestsWithCost and requestsWithoutCost. The cost of a chat session
+ *   that is also a CLI session is left out of credits: it is in the CLI figures.
  * @property {string[]} errors Breakdowns that could not be computed, with the reason; the others are still returned.
  */
 

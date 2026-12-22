@@ -19,6 +19,10 @@
  *   hooks/token-alert/config.env      settings, written by the extension (kept on install)
  *   hooks/token-alert/state/          hook state, health files and alerts.log (kept on install)
  *
+ * A Copilot session keeps the registration it started with, and Copilot CLI denies every tool call
+ * whose hook command cannot start. So removal leaves scripts of the same names that do nothing
+ * (STUBS), for the sessions that are still open; nothing else of the hook stays.
+ *
  * The two implementations behave the same and share config.env and state/, so either can take
  * over from the other at any time. The Node.js hook needs a runtime with node:sqlite: Node >= 22.13,
  * or VS Code's Electron started with ELECTRON_RUN_AS_NODE=1. The extension installs it with its own
@@ -193,6 +197,34 @@ function markedAt(file) {
 /** The launcher as installed: always with CRLF, which cmd.exe needs to find its labels. @param {string} file */
 function launcherText(file) {
   return Buffer.from(fs.readFileSync(file, 'latin1').replace(/\r?\n/g, '\r\n'), 'latin1');
+}
+
+/** In every script that removal leaves behind; no hook script contains it. */
+const STUB_MARK = 'copilot-spend-guard: hook removed';
+const STUB_WHY = 'This does nothing. Copilot sessions that were open when the hook was removed still call it. Delete this folder once they are closed.';
+
+/** What removal leaves under each script name: reads the payload, allows, exits 0. ASCII only. */
+const STUBS = {
+  'token-alert.sh': `#!/bin/bash\n# ${STUB_MARK}\n# ${STUB_WHY}\n[ -t 0 ] || /bin/cat >/dev/null 2>&1\nexit 0\n`,
+  'token-alert.js': `// ${STUB_MARK}\n// ${STUB_WHY}\nprocess.stdin.on('error', () => {}).resume();\n`,
+  'token-alert.cmd': `@echo off\r\nrem ${STUB_MARK}\r\nrem ${STUB_WHY}\r\n"%SystemRoot%\\System32\\findstr.exe" "^" >nul 2>nul\r\nexit /b 0\r\n`,
+};
+
+/** A hook script, or null when it is missing or only what removal leaves. @param {string} file */
+function readScript(file) {
+  const text = readOrNull(file);
+  return text && !text.includes(STUB_MARK) ? text : null;
+}
+
+/**
+ * Whether the hook was removed from this home and only the scripts for open sessions are left. The
+ * folder exists then, but nothing in it reads config.env or state/.
+ * @param {string} copilotHome
+ */
+function hookRemoved(copilotHome) {
+  const p = hookPaths(copilotHome);
+  const scripts = [p.script, p.nodeScript, p.launcher];
+  return !fs.existsSync(p.json) && scripts.some((f) => readOrNull(f)) && !scripts.some((f) => readScript(f));
 }
 
 /**
@@ -584,7 +616,7 @@ function hookStatus(opts) {
   });
 
   const scriptPath = impl === 'node' ? p.nodeScript : p.script;
-  const script = readOrNull(scriptPath);
+  const script = readScript(scriptPath);
   const registrationText = readOrNull(p.json);
   /** @type {any} */
   let registered = null;
@@ -593,7 +625,7 @@ function hookStatus(opts) {
   } catch {
     // Unreadable: treated as missing.
   }
-  const anyScript = script || readOrNull(p.script) || readOrNull(p.nodeScript);
+  const anyScript = script || readScript(p.script) || readScript(p.nodeScript);
   /** The health files, for a hook with nothing else wrong. @param {string} okReason */
   const health = (okReason) => {
     const { lastOk = 0, lastError = 0 } = extra;
@@ -620,7 +652,7 @@ function hookStatus(opts) {
     return health(`The Copilot CLI hook (version ${installedVersion}) is installed inside WSL in ${p.hooksDir}. Run \`copilot-meter hook-status\` there to check that it starts.`);
   }
 
-  if (!anyScript && !registered) return result('missing', `The Copilot CLI hook is not installed in ${p.hooksDir}.`);
+  if (!anyScript && !registered) return result('missing', `The Copilot CLI hook is not installed in ${p.hooksDir}.${hookRemoved(opts.copilotHome) ? ` ${leftoverText(p.dir)}` : ''}`);
   if (!registered) return result('missing', `The hook script is in ${p.dir}, but ${p.json} that registers it with Copilot CLI is missing or unreadable.`);
   // Before anything else: Copilot CLI denies a preToolUse call whose command cannot start.
   const gone = unstartable(registered, platform);
@@ -1011,18 +1043,31 @@ function installHook(opts) {
   return { ...done, ok: true, message };
 }
 
+/** Why the folder of a removed hook is still there, and when it can go. @param {string} dir */
+const leftoverText = (dir) => `${dir} keeps a script that does nothing, for Copilot sessions that were open when the hook was removed; delete that folder once they are closed.`;
+
 /**
- * Removes the hook, its state/ and config.env. Registration first, so no session finds a
- * registered hook without its script.
- * @param {{ copilotHome: string }} opts
- * @returns {{ existed: boolean, hooksDir: string }}
+ * Removes the hook, its state/ and config.env. Registration first, so no new session finds the hook.
+ * The scripts are replaced, never missing: a session that is still open runs them before every tool
+ * call, and one that cannot start denies the call (see STUBS).
+ * @param {{ copilotHome: string, platform?: string }} opts
+ * @returns {{ existed: boolean, hooksDir: string, leftover: string }}
+ *   existed: a hook was there. leftover: one sentence about the folder that stays, '' when none does.
  */
 function uninstallHook(opts) {
   const p = hookPaths(opts.copilotHome);
-  const existed = fs.existsSync(p.json) || fs.existsSync(p.dir);
+  const platform = opts.platform || process.platform;
+  const existed = !hookRemoved(opts.copilotHome);
+  if (!fs.existsSync(p.json) && !fs.existsSync(p.dir)) return { existed: false, hooksDir: p.hooksDir, leftover: '' };
   fs.rmSync(p.json, REMOVE);
-  fs.rmSync(p.dir, REMOVE);
-  return { existed, hooksDir: p.hooksDir };
+  const keep = platform === 'win32' && !isWslHome(opts.copilotHome, platform) ? ['token-alert.cmd', 'token-alert.js'] : ['token-alert.sh'];
+  fs.mkdirSync(p.dir, { recursive: true });
+  for (const [name, text] of Object.entries(STUBS)) {
+    const file = path.join(p.dir, name);
+    if (keep.includes(name) || fs.existsSync(file)) writeAtomic(file, text, 0o755);
+  }
+  for (const name of fs.readdirSync(p.dir)) if (!(name in STUBS)) fs.rmSync(path.join(p.dir, name), REMOVE);
+  return { existed, hooksDir: p.hooksDir, leftover: leftoverText(p.dir) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1077,14 +1122,15 @@ function hookConfigText(cfg, pausedUntil, chat = { month: 0, day: 0, date: 0 }) 
 
 /**
  * Writes config.env next to an installed hook when its content differs, through a temp file and a
- * rename so a hook never reads a half-written file. Does nothing when the hook is not installed.
+ * rename so a hook never reads a half-written file. Does nothing when the hook is not installed or
+ * was removed (hookRemoved).
  * @param {string} copilotHome
  * @param {string} text
  * @returns {'written' | 'unchanged' | 'no-hook'}
  */
 function writeHookConfigFile(copilotHome, text) {
   const p = hookPaths(copilotHome);
-  if (!fs.existsSync(p.dir)) return 'no-hook';
+  if (!fs.existsSync(p.dir) || hookRemoved(copilotHome)) return 'no-hook';
   try {
     if (fs.readFileSync(p.config, 'utf8') === text) return 'unchanged';
   } catch {
@@ -1144,6 +1190,7 @@ module.exports = {
   otherInstalls,
   installHook,
   uninstallHook,
+  hookRemoved,
   plainNumber,
   hookConfigText,
   writeHookConfigFile,

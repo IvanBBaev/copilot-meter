@@ -127,6 +127,7 @@ function hookStatus(asJson) {
 function uninstallHook() {
   const r = lifecycle.uninstallHook({ copilotHome: COPILOT_DIR });
   console.log(r.existed ? `Removed the token-alert hook from ${r.hooksDir}.` : 'The token-alert hook was not installed.');
+  if (r.leftover) console.log(r.leftover);
 }
 
 async function main() {

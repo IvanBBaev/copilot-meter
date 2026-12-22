@@ -10,7 +10,7 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { runQuery, getSummary, getDetails, computeStatus, toBudget, PERIOD_LABELS } = require('./usage');
+const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
 const { getComparison } = require('./compare');
 const { buildHistory } = require('./history');
 const db = require('./db');
@@ -127,6 +127,11 @@ const STATUS_BAR_PRIORITY = 100.11;
 /** @param {unknown} err */
 const errText = (err) => String(err instanceof Error ? err.message : err).split('\n')[0].slice(0, 300);
 
+/** Copilot CLI usage when it has no session store: Local chats can still have a cost. */
+const NO_CLI_USAGE = Object.freeze({ monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, lastSession: null });
+/** Reads in a row with an unreadable chat file before it is reported; one can be a write in progress. */
+const UNREAD_READS = 3;
+
 /** @param {vscode.ExtensionContext} context */
 function activate(context) {
   // Everything below reads SQLite through node:sqlite, which older VS Code runtimes lack.
@@ -208,6 +213,11 @@ function activate(context) {
   /** @type {import('./chat-live').ChatNow | null} */
   let chatNow = null;
   let lastChatError = '';
+  /** Chat reads in a row that left out a file or folder. */
+  let unreadReads = 0;
+  /** What the lamps showed after the last successful refresh. */
+  /** @type {{ summary: import('./usage').Summary, st: import('./usage').Status, live: boolean } | null} */
+  let lastUsage = null;
   /** @type {Promise<void> | null} */
   let firstChatRead = null;
   /** Requests with a cost, kept so that deleting a chat does not lower the budget figures. */
@@ -256,7 +266,9 @@ function activate(context) {
       const current = periodic ? readConfig(copied()) : cfg;
       if (periodic && !hookConfigNeedsRepair(lifecycle.hookPaths(home).config, current)) return;
       // Before the first refresh the chat values are not known: keep the ones in the file.
-      const text = lifecycle.hookConfigText(current, pausedUntil(), chat.date ? chat : chatInFile(lifecycle.hookPaths(home).config));
+      // With the import off they do not count, whatever an earlier start of VS Code left there.
+      const known = !current.importHistory ? { month: 0, day: 0, date: dateNumber(new Date()) } : chat.date ? chat : chatInFile(lifecycle.hookPaths(home).config);
+      const text = lifecycle.hookConfigText(current, pausedUntil(), known);
       lifecycle.writeHookConfigFile(home, text);
     } catch (err) {
       logError('Could not write the hook config', err);
@@ -306,6 +318,7 @@ function activate(context) {
       if (!cfg.importHistory || cfg.dbPath !== dbPath || cfg.billingCycleStartDay !== billingCycleStartDay) return;
       chatNow = read;
       lastChatError = '';
+      unreadReads = read.unread ? unreadReads + 1 : 0;
       syncChatSpend(read);
     } catch (err) {
       if (errText(err) !== lastChatError) logError('Could not read the cost of VS Code Chat', err);
@@ -321,8 +334,29 @@ function activate(context) {
   function withChatNow(cliSummary) {
     if (!cfg.importHistory) return withChat({ ...cliSummary, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0 });
     if (!chatNow) return withChat(cliSummary);
-    const { chatMonthCredits, chatWeekCredits, chatDayCredits, chatHourCredits } = chatNow;
-    return withChat({ ...cliSummary, chatMonthCredits, chatWeekCredits, chatDayCredits, chatHourCredits });
+    const { at, chatMonthCredits, chatWeekCredits, chatDayCredits, chatHourCredits } = chatNow;
+    // Reads can fail for hours: figures of an earlier day or billing month are not today's.
+    const now = new Date();
+    const today = dateNumber(new Date(at)) === dateNumber(now);
+    const thisMonth = at >= billingCycle(cfg.billingCycleStartDay, now).start.getTime();
+    return withChat({ ...cliSummary, chatMonthCredits: thisMonth ? chatMonthCredits : 0, chatWeekCredits, chatDayCredits: today ? chatDayCredits : 0, chatHourCredits: today ? chatHourCredits : 0 });
+  }
+
+  /**
+   * Why the hard stops may not hold, for the lamp: a problem of the hook, usage that cannot be
+   * read, or Local chats that are not counted.
+   * @param {string} [unreadable] Why the usage could not be read just now.
+   * @returns {import('./status').HookProblem | null}
+   */
+  function limitProblem(unreadable = '') {
+    const problem = hookProblem();
+    if (problem && problem.level === 'error') return problem;
+    const warn = (/** @type {string} */ text) => ({ level: /** @type {const} */ ('warning'), text, fix: /** @type {const} */ ('') });
+    if (unreadable) return warn(`The usage cannot be read, so Copilot may not be stopped at a limit. ${unreadable}`);
+    if (problem || !cfg.importHistory) return problem;
+    if (!chatNow && lastChatError) return warn(`The cost of Local chats could not be read, so it does not count: ${lastChatError}`);
+    if (unreadReads >= UNREAD_READS) return warn('Some Local chat files cannot be read, so new requests in them do not count.');
+    return null;
   }
 
   /**
@@ -343,14 +377,13 @@ function activate(context) {
       return;
     }
     for (const a of asks) {
-      const text = a.text.startsWith(alerts.PRODUCT) ? a.text : `${alerts.PRODUCT}: ${a.text}`;
       // A dialog in the middle of the window: a notification is easily missed while the hook waits.
-      const detail = `Copilot is waiting for your answer. Without one by ${new Date(a.expires * 1000).toLocaleTimeString()} it is stopped.`;
-      const stop = { title: hookAsk.STOP, isCloseAffordance: true };
-      const allow = { title: a.allow };
-      vscode.window.showWarningMessage(text, { modal: true, detail }, stop, allow).then((/** @type {vscode.MessageItem|undefined} */ choice) => {
-        const allowed = !!choice && choice.title === a.allow;
-        const sent = hookAsk.answerAsk(stateDir, a.id, allowed ? 'allow' : 'stop', Date.now());
+      const d = hookAsk.dialogOf(a);
+      const buttons = d.buttons.map((b) => ({ title: b.title, isCloseAffordance: b.answer === 'stop' }));
+      vscode.window.showWarningMessage(d.title, { modal: true, detail: d.detail }, ...buttons).then((/** @type {vscode.MessageItem|undefined} */ choice) => {
+        const answer = d.buttons.find((b) => b.title === choice?.title)?.answer || 'stop';
+        const allowed = answer !== 'stop';
+        const sent = hookAsk.answerAsk(stateDir, a.id, answer, Date.now());
         if (!sent && allowed) {
           vscode.window.showWarningMessage(`${alerts.PRODUCT}: the question had expired or was already answered, so this choice was not used. If Copilot was stopped, send a new prompt to be asked again, or pause hard stops from the status bar menu.`);
         }
@@ -420,7 +453,7 @@ function activate(context) {
   async function removeHookCommand() {
     const home = copilotHome();
     const paths = lifecycle.hookPaths(home);
-    if (!fs.existsSync(paths.json) && !fs.existsSync(paths.dir)) {
+    if (lifecycle.hookRemoved(home) || (!fs.existsSync(paths.json) && !fs.existsSync(paths.dir))) {
       vscode.window.showInformationMessage(`Copilot Spend Guard: the Copilot CLI hook is not installed in ${paths.hooksDir}.`);
       return;
     }
@@ -429,8 +462,9 @@ function activate(context) {
       `Remove the Copilot CLI hook from ${paths.hooksDir}? Its state and config.env are removed too.${consequence}`,
       { modal: true }, 'Remove hook');
     if (ok !== 'Remove hook') return;
+    let leftover = '';
     try {
-      lifecycle.uninstallHook({ copilotHome: home });
+      leftover = lifecycle.uninstallHook({ copilotHome: home }).leftover;
     } catch (err) {
       logError('Could not remove the hook', err);
       vscode.window.showErrorMessage(`Copilot Spend Guard: could not remove the hook: ${errText(err)}`);
@@ -439,7 +473,7 @@ function activate(context) {
     checkHook();
     await refresh();
     await renderSafe();
-    vscode.window.showInformationMessage(`Copilot Spend Guard: removed the hook from ${paths.hooksDir}.`);
+    vscode.window.showInformationMessage(`Copilot Spend Guard: removed the hook from ${paths.hooksDir}.${leftover ? ` ${leftover}` : ''}`);
   }
 
   // Setup, budget, pause and the status bar menu (roadmap 4.1, 4.5). The flows live in
@@ -730,14 +764,15 @@ function activate(context) {
    * @param {import('./usage').Summary} summary
    * @param {import('./usage').Status} st
    * @param {boolean} live
+   * @param {string} [unreadable] Why the usage could not be read; summary is then the last known one.
    */
-  function updateLamps(summary, st, live) {
+  function updateLamps(summary, st, live, unreadable = '') {
     if (!cfg.statusBarLamps) return hideLamps();
     const sid = summary.lastSession ? summary.lastSession.id : '';
     const overrides = cfg.hardStopEnabled
       ? readOverrides(lifecycle.hookPaths(copilotHome()).state, sid, { cycleStartDay: cfg.billingCycleStartDay })
       : undefined;
-    const m = status.lampStates({ summary, status: st, cfg, live, pausedUntil: pausedUntil(), hook, problem: hookProblem(), overrides, chatAt: cfg.importHistory && chatNow ? chatNow.at : 0 });
+    const m = status.lampStates({ summary, status: st, cfg, live, pausedUntil: pausedUntil(), hook, problem: limitProblem(unreadable), overrides, chatAt: cfg.importHistory && chatNow ? chatNow.at : 0 });
     setLamp(lamps.budget, m.budget);
     setLamp(lamps.effort, m.effort);
     setLamp(lamps.stop, m.stop);
@@ -770,17 +805,20 @@ function activate(context) {
       firstChatRead = readChat().finally(() => { firstChatRead = null; });
       firstChatRead.then(() => { if (chatNow) refresh(); });
     }
-    if (!fs.existsSync(cfg.dbPath)) {
+    const hasStore = fs.existsSync(cfg.dbPath);
+    if (!hasStore && !(cfg.importHistory && chatNow && chatNow.chatMonthCredits > 0)) {
       lastGood = null;
+      lastUsage = null;
       const m = status.noStoreItem(cfg.dbPath);
       if (process.platform === 'win32') m.tooltip += '\n\nCopilot CLI used inside WSL keeps its data in the Linux home, which this extension does not support.';
       setItem(m);
       hideLamps();
+      showHookMessages();
       return;
     }
     try {
       const asOf = new Date();
-      const cliSummary = await getSummary(cfg.dbPath, history(), queryOpts());
+      const cliSummary = hasStore ? await getSummary(cfg.dbPath, history(), queryOpts()) : { ...NO_CLI_USAGE };
       noteImported(cliSummary, asOf);
       const summary = withChatNow(cliSummary);
       const st = computeStatus(summary, toBudget(cfg));
@@ -796,6 +834,7 @@ function activate(context) {
       lastGood = { ...m, at: Date.now() };
       if (lastLoggedError) log.info('Reading the usage data works again.');
       lastLoggedError = '';
+      lastUsage = { summary, st, live };
       updateLamps(summary, st, live);
 
       showAlerts(summary, st, live);
@@ -805,9 +844,25 @@ function activate(context) {
         lastLoggedError = errText(err);
         logError(`Could not read the usage data from ${cfg.dbPath}`, err);
       }
-      // The last good amount and lamps stay; the item is marked and the tooltip says why.
+      // The last good amount stays, marked, and the tooltip says why. The stop lamp must not go on
+      // saying "armed": the hook reads the same store and may let everything through.
       setItem(status.failedItem(lastGood, message));
+      const u = lastUsage || noUsage();
+      updateLamps(u.summary, u.st, u.live, message);
+      if (!lastUsage) for (const it of [lamps.budget, lamps.effort, lamps.live]) it.hide();
+      showHookMessages();
     }
+  }
+
+  function noUsage() {
+    const summary = { ...NO_CLI_USAGE };
+    return { summary, st: computeStatus(summary, toBudget(cfg)), live: false };
+  }
+
+  /** What the hook left to say, when there are no usage figures to go with it. */
+  function showHookMessages() {
+    const u = noUsage();
+    showAlerts(u.summary, u.st, u.live, { ...cfg, notifyThresholds: false });
   }
 
   /**
@@ -816,15 +871,18 @@ function activate(context) {
    * @param {import('./usage').Summary} summary
    * @param {import('./usage').Status} st
    * @param {boolean} live
+   * @param {Config} [use]
    */
-  function showAlerts(summary, st, live) {
+  function showAlerts(summary, st, live, use = cfg) {
+    // A budget alert is shown once: not before the Local chats have been read for the first time.
+    const c = use.importHistory && !chatNow && !lastChatError ? { ...use, notifyThresholds: false } : use;
     let notices;
     try {
       const stateDir = hook && hook.working && hook.home === copilotHome() ? lifecycle.hookPaths(copilotHome()).state : '';
       // Before the focus check: the hook's marker is gone once the session has ended.
       alerts.noteHookEffort(alertDir, stateDir, summary, cfg, live);
       if (vscode.window.state && !vscode.window.state.focused) return;
-      notices = alerts.collect({ dir: alertDir, stateDir, noticeDir: lifecycle.hookPaths(copilotHome()).state, summary, status: st, cfg, live, pausedUntil: pausedUntil(), grace: alertGrace });
+      notices = alerts.collect({ dir: alertDir, stateDir, noticeDir: lifecycle.hookPaths(copilotHome()).state, summary, status: st, cfg: c, live, pausedUntil: pausedUntil(), grace: alertGrace });
     } catch (err) {
       logError('Could not check the alerts', err);
       return;
@@ -1021,6 +1079,7 @@ function activate(context) {
       const storeChanged = cfg.dbPath !== prev.dbPath;
       // Values from another store, or from before the budget changed, must not come back on a failure.
       lastGood = null;
+      lastUsage = null;
       if (storeChanged) {
         log.info(`Session store is now ${cfg.dbPath}`);
         historyStats = null;

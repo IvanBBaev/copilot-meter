@@ -355,31 +355,50 @@ function chatCredits(r) {
 }
 
 /**
- * Every VS Code Chat session file with the folder of its workspace.
- * @param {string} vscodeUserDir e.g. %APPDATA%\Code\User or ~/.config/Code/User
+ * Whether a request was copied into its chat by "Fork Conversation". VS Code gives the copies new
+ * ids and the time of the fork, both as start and as completion; a real request takes time.
+ * Its cost was already counted in the original chat.
+ * @param {any} r
  */
-function listChatFiles(vscodeUserDir) {
+function isForkedCopy(r) {
+  return typeof r?.timestamp === 'number' && r.modelState?.completedAt === r.timestamp;
+}
+
+/**
+ * Every VS Code Chat session file with the folder of its workspace. A folder that cannot be read
+ * does not cost the others their files.
+ * @param {string} vscodeUserDir e.g. %APPDATA%\Code\User or ~/.config/Code/User
+ * @param {(err: unknown) => void} [onUnreadable] Called once per unreadable folder.
+ */
+function listChatFiles(vscodeUserDir, onUnreadable = () => {}) {
   /** @type {Array<{file: string, workspace: string}>} */
   const files = [];
-  const wsRoot = path.join(vscodeUserDir, 'workspaceStorage');
-  if (fs.existsSync(wsRoot)) {
-    for (const hash of fs.readdirSync(wsRoot)) {
-      const dir = path.join(wsRoot, hash, 'chatSessions');
-      if (!fs.existsSync(dir)) continue;
-      let workspace = '';
-      try {
-        const meta = JSON.parse(fs.readFileSync(path.join(wsRoot, hash, 'workspace.json'), 'utf8'));
-        workspace = paths.uriToPath(meta.folder || meta.workspace || '');
-      } catch {
-        // No workspace.json: leave the folder blank.
-      }
-      for (const f of fs.readdirSync(dir)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(dir, f), workspace });
+  /** @param {string} dir @returns {string[]} */
+  const list = (dir) => {
+    try {
+      return fs.readdirSync(dir);
+    } catch (err) {
+      const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') onUnreadable(err);
+      return [];
     }
+  };
+  const wsRoot = path.join(vscodeUserDir, 'workspaceStorage');
+  for (const hash of list(wsRoot)) {
+    const dir = path.join(wsRoot, hash, 'chatSessions');
+    const names = list(dir).filter((f) => /\.jsonl?$/.test(f));
+    if (!names.length) continue;
+    let workspace = '';
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(wsRoot, hash, 'workspace.json'), 'utf8'));
+      workspace = paths.uriToPath(meta.folder || meta.workspace || '');
+    } catch {
+      // No workspace.json: leave the folder blank.
+    }
+    for (const f of names) files.push({ file: path.join(dir, f), workspace });
   }
   const empty = path.join(vscodeUserDir, 'globalStorage', 'emptyWindowChatSessions');
-  if (fs.existsSync(empty)) {
-    for (const f of fs.readdirSync(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
-  }
+  for (const f of list(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
   return files;
 }
 
@@ -392,7 +411,10 @@ async function importVscodeChat(vscodeUserDir, out) {
   let requests = 0;
   let sessions = 0;
   let skipped = 0;
-  for (const { file, workspace } of listChatFiles(vscodeUserDir)) {
+  // A chat moved from an empty window to a folder exists in both places.
+  /** @type {Set<string>} */
+  const seen = new Set();
+  for (const { file, workspace } of listChatFiles(vscodeUserDir, () => { skipped += 1; })) {
     let state;
     try {
       if (!isFile(file)) continue;
@@ -408,6 +430,10 @@ async function importVscodeChat(vscodeUserDir, out) {
       const credits = chatCredits(r);
       // Some requests, failed ones among them, have a cost but no token counts.
       if (m.promptTokens === undefined && m.outputTokens === undefined && credits === null) continue;
+      if (isForkedCopy(r)) continue;
+      const key = JSON.stringify([state.sessionId || path.basename(file), r.requestId || r.timestamp]);
+      if (seen.has(key)) continue;
+      seen.add(key);
       try {
         const details = r?.result?.details || null;
         const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
@@ -608,4 +634,4 @@ function buildHistory(opts) {
   return db.runTask('history', { ...opts });
 }
 
-module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatCredits };
+module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatCredits, isForkedCopy };

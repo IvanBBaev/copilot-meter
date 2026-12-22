@@ -17,7 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const db = require('./db');
-const { listChatFiles, loadChatSession, chatCredits } = require('./history');
+const { listChatFiles, loadChatSession, chatCredits, isForkedCopy } = require('./history');
 const { billingCycle } = require('./usage');
 
 /** Longer than any billing month, so that a change of its start day finds the older requests. */
@@ -33,7 +33,7 @@ const LEDGER_DAYS = 62;
  * @property {number} chatWeekCredits
  * @property {number} chatDayCredits
  * @property {number} chatHourCredits
- * @property {number} unread Chat files that could not be read; their earlier figures are used.
+ * @property {number} unread Chat files and folders that could not be read; their earlier figures are used.
  */
 
 /** @type {Map<string, { stamp: string, entries: Entries }>} */
@@ -53,7 +53,7 @@ function costs(state, file) {
   for (const r of Array.isArray(state?.requests) ? state.requests : []) {
     const credits = chatCredits(r);
     const at = r?.timestamp === null || r?.timestamp === undefined ? NaN : new Date(r.timestamp).getTime();
-    if (!credits || !Number.isFinite(at)) continue;
+    if (!credits || !Number.isFinite(at) || isForkedCopy(r)) continue;
     out.set(JSON.stringify([session, r.requestId || at]), { session, at, credits });
   }
   return out;
@@ -148,7 +148,7 @@ async function readChatNowInline(o) {
   const found = new Map();
   /** @type {Set<string>} */
   const present = new Set();
-  for (const { file } of listChatFiles(o.vscodeUserDir)) {
+  for (const { file } of listChatFiles(o.vscodeUserDir, () => { unread += 1; })) {
     present.add(file);
     let known = files.get(file);
     try {
@@ -164,7 +164,8 @@ async function readChatNowInline(o) {
     } catch {
       unread += 1; // Half-written or deleted meanwhile: tried again at the next call.
     }
-    if (known) for (const [k, e] of known.entries) found.set(k, e);
+    // The first file wins, as in history.js: a moved chat exists in two places.
+    if (known) for (const [k, e] of known.entries) if (!found.has(k)) found.set(k, e);
   }
   for (const f of files.keys()) if (!present.has(f)) files.delete(f);
 

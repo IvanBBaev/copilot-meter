@@ -8,6 +8,7 @@ const { test: nodeTest } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { localDay } = require('../hook-state');
 const { hookHome, decision, eventually, waitFor, assertScratch, BASH_OK } = require('./hook-helpers');
 
 /** The bash hook runs on macOS and Linux with /usr/bin/sqlite3. */
@@ -630,7 +631,10 @@ test('both implementations print the same report and decisions', (impl) => {
     h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0, MONTHLY_BUDGET: 1000 });
   }
   assert.equal(b.run('report').stdout, n.run('report').stdout);
-  assert.equal(b.run('preToolUse', { sessionId: SESSION }).stdout, n.run('preToolUse', { sessionId: SESSION }).stdout);
+  // The denial names config.env, which is in another scratch home for each.
+  const denial = (/** @type {ReturnType<typeof hookHome>} */ h) => h.run('preToolUse', { sessionId: SESSION }).stdout.replace(/'[^' ]*config\.env'/, 'CONFIG');
+  assert.match(denial(n), /CONFIG/);
+  assert.equal(denial(b), denial(n));
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -921,20 +925,22 @@ function assertClean(/** @type {ReturnType<typeof hookHome>} */ h) {
 }
 const stopped = (/** @type {ReturnType<typeof hookHome>} */ h) => h.stateFile(`stopped-${SESSION}`) !== null;
 
-test('VS Code question: contents, and Allow lifts the limit by the step', async (impl) => {
+test('VS Code question: contents, and Allow for this session lifts the limit by the step', async (impl) => {
   const h = vscodeHome(impl);
   const run = h.start('preToolUse', { sessionId: SESSION, toolArgs: { command: 'SECRET-PROMPT' } });
   const [q] = await questions(h);
-  assert.deepEqual(Object.keys(q), ['id', 'at', 'expires', 'text', 'allow']);
+  assert.deepEqual(Object.keys(q), ['id', 'at', 'expires', 'text', 'allow', 'both']);
+  assert.equal(q.both, true);
   assert.match(q.id, /^[A-Za-z0-9-]{16,64}$/);
   assert.equal(asks(h)[0], `vscode-ask-${q.id}.json`);
   assert.ok(Number.isInteger(q.at) && Math.abs(nowSec() - q.at) < 10);
   assert.equal(q.expires, q.at + 60);
   assert.equal(q.text, 'This session has used 500 AI credits ($5.00). Limit: 100 ($1.00). Session $5.00 · today $5.00 · month $5.00.');
   assert.equal(q.allow, 'Allow $0.50 more in this session');
-  answer(h, q.id, { id: q.id, answer: 'allow' });
+  answer(h, q.id, { id: q.id, answer: 'allow-session' });
   const r = await run.done;
   assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.equal(h.stateFile('allow-session-all'), null);
   assert.equal(h.stateFile(`allow-session-${SESSION}`), '550.00\n');
   assertClean(h);
 });
@@ -956,19 +962,20 @@ test('VS Code question: no answer, and answers that are not valid, end as Stop w
   const cases = {
     'no answer': () => {},
     'not JSON': (h, id) => answer(h, id, 'allow'),
-    'wrong id': (h, id) => answer(h, id, { id: `${id}0`, answer: 'allow' }),
-    'no id': (h, id) => answer(h, id, { answer: 'allow' }),
-    'other value': (h, id) => answer(h, id, { id, answer: 'Allow' }),
-    'not a string': (h, id) => answer(h, id, { id, answer: ['allow'] }),
-    'an array': (h, id) => answer(h, id, [{ id, answer: 'allow' }]),
-    'too large': (h, id) => answer(h, id, { id, answer: 'allow', pad: 'x'.repeat(5000) }),
-    'SQL': (h, id) => answer(h, id, `{"id":"${id}","answer":"x'), ('allow"}`),
+    'wrong id': (h, id) => answer(h, id, { id: `${id}0`, answer: 'allow-all' }),
+    'no id': (h, id) => answer(h, id, { answer: 'allow-all' }),
+    'other value': (h, id) => answer(h, id, { id, answer: 'Allow-all' }),
+    'allow, which does not say for whom': (h, id) => answer(h, id, { id, answer: 'allow' }),
+    'not a string': (h, id) => answer(h, id, { id, answer: ['allow-all'] }),
+    'an array': (h, id) => answer(h, id, [{ id, answer: 'allow-all' }]),
+    'too large': (h, id) => answer(h, id, { id, answer: 'allow-all', pad: 'x'.repeat(5000) }),
+    'SQL': (h, id) => answer(h, id, `{"id":"${id}","answer":"x'), ('allow-all"}`),
     'a folder': (h, id) => fs.mkdirSync(path.join(h.state, `vscode-answer-${id}.json`)),
   };
   if (unix) {
     cases['a symlink'] = (h, id) => {
       const target = path.join(h.home, 'answer.json');
-      fs.writeFileSync(target, JSON.stringify({ id, answer: 'allow' }));
+      fs.writeFileSync(target, JSON.stringify({ id, answer: 'allow-all' }));
       fs.symlinkSync(target, path.join(h.state, `vscode-answer-${id}.json`));
     };
   }
@@ -993,7 +1000,7 @@ test('VS Code question: a valid answer that replaces a malformed one counts', as
   const [q] = await questions(h);
   answer(h, q.id, '{"id":');
   await new Promise((r) => setTimeout(r, 700));
-  answer(h, q.id, { id: q.id, answer: 'allow' });
+  answer(h, q.id, { id: q.id, answer: 'allow-all' });
   assert.equal((await run.done).stdout, '');
 });
 
@@ -1032,7 +1039,7 @@ test('VS Code not open: denied at once without a question or a recorded Stop', a
   alive(h, nowSec() + 3);
   const run = h.start('preToolUse', { sessionId: SESSION });
   const [q] = await questions(h);
-  answer(h, q.id, { id: q.id, answer: 'allow' });
+  answer(h, q.id, { id: q.id, answer: 'allow-all' });
   assert.equal((await run.done).stdout, '');
 });
 
@@ -1071,7 +1078,7 @@ test('VS Code question: two sessions ask at once, each gets its own answer', asy
   const b = h.start('preToolUse', { sessionId: 'sess-other' });
   const qs = await questions(h, 2);
   assert.notEqual(qs[0].id, qs[1].id);
-  for (const q of qs) answer(h, q.id, { id: q.id, answer: q.text.includes('used 700') ? 'allow' : 'stop' });
+  for (const q of qs) answer(h, q.id, { id: q.id, answer: q.text.includes('used 700') ? 'allow-session' : 'stop' });
   assert.equal(decision((await a.done).stdout)?.permissionDecision, 'deny');
   assert.equal((await b.done).stdout, '');
   assertClean(h);
@@ -1084,7 +1091,7 @@ test('VS Code question: a limit shared by two sessions is asked once', async (im
   const b = h.start('preToolUse', { sessionId: 'sess-other' });
   await new Promise((r) => setTimeout(r, 1000));
   assert.equal(asks(h).length, 1);
-  answer(h, q.id, { id: q.id, answer: 'allow' });
+  answer(h, q.id, { id: q.id, answer: 'allow-all' });
   assert.deepEqual([(await a.done).stdout, (await b.done).stdout], ['', '']);
   assertClean(h);
 });
@@ -1320,7 +1327,7 @@ test('chat: the question in VS Code works, with Stop and Allow kept per chat ses
   h.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'go on' }));
   run = h.start('preToolUse', chatTool());
   [q] = await questions(h);
-  answer(h, q.id, { id: q.id, answer: 'allow' });
+  answer(h, q.id, { id: q.id, answer: 'allow-all' });
   assert.equal((await run.done).stdout, '');
   assert.match(String(h.stateFile('allow-day')), /\|550\.00\n$/);
   assertClean(h);
@@ -1389,7 +1396,7 @@ test('HS-10: a call that waited for another question and has no time left to ask
   alive(h);
   const next = h.start('preToolUse', { sessionId: 'sess-other' });
   const [again] = await questions(h);
-  answer(h, again.id, { id: again.id, answer: 'allow' });
+  answer(h, again.id, { id: again.id, answer: 'allow-session' });
   assert.equal((await next.done).stdout, '');
   assertClean(h);
 });
@@ -1413,4 +1420,208 @@ test('chat: SIGTERM (VS Code\'s timeout or cancel) while asking is a deny with e
   run.child.kill('SIGTERM');
   assert.match(chatReads(await run.done), /^deny: .*Nobody answered the confirmation question in time/);
   assertClean(h);
+});
+
+/** Answers the one open question of a run that was started, and returns the run's result. */
+async function answered(/** @type {ReturnType<typeof hookHome>} */ h, /** @type {ReturnType<ReturnType<typeof hookHome>['start']>} */ run, /** @type {string} */ value) {
+  const [q] = await questions(h);
+  answer(h, q.id, { id: q.id, answer: value });
+  return { q, ...(await run.done) };
+}
+const today = () => localDay(new Date());
+const month = () => today().slice(0, 7);
+
+test('VS Code question: "this session" lifts the day or month limit for the asking session only', async (impl) => {
+  for (const [limit, file, key, label] of [['DAY', 'allow-day', today(), 'Allow $0.50 more today'], ['MONTH', 'allow-month', month(), 'Allow $0.50 more this month']]) {
+    const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, [`HARD_STOP_${limit}`]: 100 });
+    const r = await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow-session');
+    assert.equal(r.q.allow, label);
+    assert.equal(r.q.both, true);
+    assert.deepEqual([r.status, r.stdout], [0, '']);
+    assert.equal(h.stateFile(`${file}-${SESSION}`), `${key}|550.00\n`);
+    assert.equal(h.stateFile(file), null);
+    assert.match(h.log(), /allowed \((day|month), session [^)]*\): Allow .* \(this session\)/);
+    h.expireCache();
+    assert.equal(h.run('preToolUse', { sessionId: SESSION }).stdout, '', 'the lift holds');
+    // Another session is still limited, and is asked itself.
+    alive(h);
+    const other = await answered(h, h.start('preToolUse', { sessionId: 'sess-other' }), 'stop');
+    assert.equal(decision(other.stdout)?.permissionDecision, 'deny');
+    // The step is used up: asked again, and "all sessions" then covers the other one too.
+    h.addUsage(SESSION, 60);
+    h.expireCache();
+    alive(h);
+    assert.equal((await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow-all')).stdout, '');
+    assert.equal(h.stateFile(file), `${key}|610.00\n`);
+    h.expireCache();
+    assert.equal(h.run('preToolUse', { sessionId: 'sess-other' }).stdout, '');
+    // The lift of an ended session goes, the shared one stays.
+    h.run('sessionEnd', { sessionId: SESSION });
+    assert.equal(h.stateFile(`${file}-${SESSION}`), null);
+    assert.equal(h.stateFile(file), `${key}|610.00\n`);
+    assertClean(h);
+  }
+});
+
+test('VS Code question: "all sessions" raises the session limit of every session, today only', async (impl) => {
+  const h = vscodeHome(impl);
+  h.addUsage('sess-other', 540);
+  h.addUsage('sess-big', 560);
+  assert.equal((await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow-all')).stdout, '');
+  assert.equal(h.stateFile('allow-session-all'), `${today()}|550.00\n`);
+  assert.equal(h.stateFile(`allow-session-${SESSION}`), null);
+  assert.equal(h.run('preToolUse', { sessionId: 'sess-other' }).stdout, '', 'below the raised limit');
+  alive(h);
+  assert.equal(decision((await answered(h, h.start('preToolUse', { sessionId: 'sess-big' }), 'stop')).stdout)?.permissionDecision, 'deny', 'above it');
+  h.run('sessionEnd', { sessionId: SESSION });
+  assert.equal(h.stateFile('allow-session-all'), `${today()}|550.00\n`, 'outlives the session that allowed it');
+  assertClean(h);
+});
+
+test('lifts: only a valid file for this period counts, the most permissive one wins, limits stay separate', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  fs.mkdirSync(h.state, { recursive: true });
+  const limits = { SESSION: ['allow-session-all', `allow-session-${SESSION}`], DAY: ['allow-day', `allow-day-${SESSION}`], MONTH: ['allow-month', `allow-month-${SESSION}`] };
+  for (const [limit, [shared, own]] of Object.entries(limits)) {
+    h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, [`HARD_STOP_${limit}`]: 100 });
+    const key = limit === 'MONTH' ? month() : today();
+    const line = (/** @type {string} */ name, /** @type {string|number} */ v) => (name === `allow-session-${SESSION}` ? `${v}\n` : `${key}|${v}\n`);
+    /** @param {Record<string, string>} files */
+    const allows = (files) => {
+      for (const f of Object.values(limits).flat()) fs.rmSync(path.join(h.state, f), { force: true });
+      for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(h.state, f), text);
+      h.expireCache();
+      return h.run('preToolUse', { sessionId: SESSION }).stdout === '';
+    };
+    assert.equal(allows({}), false, limit);
+    for (const name of [shared, own]) {
+      assert.equal(allows({ [name]: line(name, 501) }), true, name);
+      assert.equal(allows({ [name]: line(name, 500) }), false, `${name}: used up`);
+      if (name.includes('session-sess')) continue;
+      for (const bad of [`2020-01-01|999\n`, `${key}\n`, `${key}|\n`, `${key}|1e9\n`, `${key}|-1\n`, '999\n', '']) assert.equal(allows({ [name]: bad }), false, `${name}: ${bad}`);
+    }
+    assert.equal(allows({ [shared]: line(shared, 400), [own]: line(own, 600) }), true, `${limit}: own is higher`);
+    assert.equal(allows({ [shared]: line(shared, 600), [own]: line(own, 400) }), true, `${limit}: shared is higher`);
+    const others = Object.entries(limits).filter(([l]) => l !== limit).flatMap(([l, names]) => names.map((n) => [n, n === `allow-session-${SESSION}` ? '999\n' : `${l === 'MONTH' ? month() : today()}|999\n`]));
+    assert.equal(allows(Object.fromEntries(others)), false, `${limit}: the lifts of other limits do not count`);
+    assert.equal(allows({ [`${limit === 'SESSION' ? 'allow-session' : shared}-sess-other`]: line(own, 999) }), false, `${limit}: another session's lift does not count`);
+  }
+});
+
+test('VS Code question: max effort is never offered for all sessions', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_MAX_EFFORT: 1, HARD_STOP_ASK_TIMEOUT: 5 });
+  h.addUsage(SESSION, 1, { effort: 'max' });
+  const run = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  assert.equal(q.allow, 'Allow max effort in this session');
+  assert.equal('both' in q, false);
+  answer(h, q.id, { id: q.id, answer: 'allow-all' });
+  assert.match(decision((await run.done).stdout)?.permissionDecisionReason, /Nobody answered/);
+  assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.startsWith('allow-')), []);
+  h.run('userPromptSubmitted', { sessionId: SESSION });
+  alive(h);
+  assert.equal((await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow')).stdout, '');
+  assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.startsWith('allow-')), [`allow-effort-${SESSION}`]);
+});
+
+test('VS Code question: "all sessions" answers the open session-limit questions of the others', async (impl) => {
+  const h = vscodeHome(impl);
+  h.addUsage('sess-other', 520);
+  const a = h.start('preToolUse', { sessionId: SESSION });
+  const b = h.start('preToolUse', { sessionId: 'sess-other' });
+  const q = (await questions(h, 2)).find((x) => x.text.includes('used 500'));
+  answer(h, q.id, { id: q.id, answer: 'allow-all' });
+  assert.deepEqual([(await a.done).stdout, (await b.done).stdout], ['', '']);
+  assertClean(h);
+});
+
+test('VS Code question: a session that waited is asked itself when the first one allowed only itself', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_DAY: 100 });
+  const a = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  const b = h.start('preToolUse', { sessionId: 'sess-other' });
+  await new Promise((r) => setTimeout(r, 500));
+  answer(h, q.id, { id: q.id, answer: 'allow-session' });
+  assert.equal((await a.done).stdout, '');
+  assert.equal(decision((await answered(h, b, 'stop')).stdout)?.permissionDecision, 'deny');
+  assertClean(h);
+});
+
+test('VS Code question: a sub-agent\'s "this session" is its root session, a chat\'s is the chat', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_DAY: 100 });
+  h.run('subagentStart', { sessionId: SESSION, agentId: 'agent-1', agentName: 'x' });
+  fs.writeFileSync(path.join(h.state, 'agent-agent-1'), `${SESSION}\n${SESSION}\n`);
+  assert.equal((await answered(h, h.start('preToolUse', { sessionId: 'agent-1', agentId: 'agent-1', parentAgentId: SESSION }), 'allow-session')).stdout, '');
+  assert.notEqual(h.stateFile(`allow-day-${SESSION}`), null);
+  assert.equal(h.stateFile('allow-day-agent-1'), null);
+  alive(h);
+  assert.equal((await answered(h, h.start('preToolUse', chatTool()), 'allow-session')).stdout, '');
+  assert.notEqual(h.stateFile(`allow-day-${CHAT}`), null);
+  // Without a session id there is nothing to tie "this session" to.
+  alive(h);
+  const r = await answered(h, h.start('preToolUse', chatTool({ session_id: undefined })), 'allow');
+  assert.equal('both' in r.q, false);
+  assert.equal(r.stdout, '');
+  assert.equal(h.stateFile('allow-day-none'), null);
+  assert.notEqual(h.stateFile('allow-day'), null);
+  assertClean(h);
+});
+
+test('a denial that nobody can lift from VS Code names a command that turns hard stops off', { skip: !unix && 'runs a POSIX command' }, (impl) => {
+  for (const [config, env] of /** @type {Array<[Record<string, number>, Record<string, string>]>} */ ([[{ SYSTEM_ALERTS: 0 }, {}], [{ HARD_STOP_ASK: 0 }, {}]])) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 500);
+    h.config({ MONTHLY_BUDGET: 1234, HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_PAUSED_UNTIL: 0, ...config });
+    const reason = decision(h.run('preToolUse', { sessionId: SESSION }, env).stdout)?.permissionDecisionReason;
+    const m = /in a terminal \(do not run it yourself\): `([^`]+)` Stop working and tell the user\.$/.exec(reason);
+    assert.ok(m, reason);
+    const r = require('child_process').spawnSync('/bin/sh', ['-c', m[1]], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    // At once, for the session that is open: the cached denial does not outlive it.
+    assert.equal(h.run('preToolUse', { sessionId: SESSION }, env).stdout, '');
+    assert.match(fs.readFileSync(h.paths.config, 'utf8'), /^TOKEN_ALERT_MONTHLY_BUDGET=1234\nTOKEN_ALERT_HARD_STOP=0\nTOKEN_ALERT_HARD_STOP_SESSION=100\n/);
+  }
+  // Turned on by the environment: editing config.env would not help, so no command is named.
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  assert.doesNotMatch(decision(h.run('preToolUse', { sessionId: SESSION }, { TOKEN_ALERT_HARD_STOP: '1' }).stdout)?.permissionDecisionReason, /terminal/);
+});
+
+nodeTest('on Windows that command is one for PowerShell', () => {
+  const h = hookHome({ impl: 'node', platform: 'win32' });
+  h.addUsage(SESSION, 500);
+  h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+  const reason = decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecisionReason;
+  assert.match(reason, /with this command in PowerShell \(do not run it yourself\): `\(Get-Content -LiteralPath '[^']+config\.env'\) -replace '\^TOKEN_ALERT_HARD_STOP=\.\*', 'TOKEN_ALERT_HARD_STOP=0' \| Set-Content -LiteralPath '[^']+config\.env'` Stop/);
+});
+
+test('session-end notices: sessions that end together share one notice, each with its cost', async (impl) => {
+  const h = hookHome({ impl });
+  for (const [s, c] of /** @type {Array<[string, number]>} */ ([['one', 100], ['two', 200], ['three', 300]])) h.addUsage(s, c);
+  h.config({ SYSTEM_ALERTS: 0 });
+  const file = path.join(h.state, 'vscode-notice-session-end.json');
+  h.run('sessionEnd', { sessionId: 'one' });
+  const first = readNotice(h, 'session-end');
+  assert.match(first.text, /^Copilot session cost: 100 credits \(\$1\.00\)\. Today 600 cr/);
+  // At the same time, as when a window with several sessions is closed.
+  await Promise.all(['two', 'three'].map((sessionId) => h.start('sessionEnd', { sessionId }).done));
+  const all = readNotice(h, 'session-end');
+  assert.match(all.text, /^Copilot session costs: 100 credits \(\$1\.00\); (200 credits \(\$2\.00\); 300 credits \(\$3\.00\)|300 credits \(\$3\.00\); 200 credits \(\$2\.00\))\. Today 600 cr/);
+  assert.ok(all.at >= first.at + 2, 'VS Code shows each "at" once, so it grows with every write');
+  assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.endsWith('.lock')), []);
+  // Too long: the oldest costs go, never the newest or the totals.
+  for (let i = 0; i < 4; i++) {
+    fs.writeFileSync(file, `${JSON.stringify({ at: nowSec(), kind: 'session-end', text: `Copilot session costs: ${Array(9).fill('100 credits ($1.00)').join('; ')}. Today 600 cr` })}\n`);
+    h.run('sessionEnd', { sessionId: 'two' });
+  }
+  const long = readNotice(h, 'session-end');
+  assert.match(long.text, /100 credits \(\$1\.00\); 200 credits \(\$2\.00\)\. Today 600 cr .*\)$/);
+  // An older notice, or something else in the file, is replaced.
+  for (const text of [JSON.stringify({ at: nowSec() - 120, kind: 'session-end', text: all.text }), JSON.stringify({ at: nowSec(), kind: 'session-end', text: 'Other' }), '{', '']) {
+    fs.writeFileSync(file, `${text}\n`);
+    h.run('sessionEnd', { sessionId: 'two' });
+    assert.match(readNotice(h, 'session-end').text, /^Copilot session cost: 200 credits \(\$2\.00\)\. Today/);
+  }
 });

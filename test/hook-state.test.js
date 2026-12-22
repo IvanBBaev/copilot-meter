@@ -35,13 +35,33 @@ test('readOverrides reads valid files and scopes them to the session, day and cy
   fs.writeFileSync(path.join(dir, `stopped-${SESSION}`), '');
   fs.writeFileSync(path.join(dir, 'allow-day'), '2026-12-22|120.50\n');
   fs.writeFileSync(path.join(dir, 'allow-month'), '2026-12|999999999999\n');
-  assert.deepEqual(readOverrides(dir, SESSION, { now, cycleStartDay: 1 }), { session: 550, day: 120.5, month: 999999999999, effort: true, stopped: true });
+  assert.deepEqual(readOverrides(dir, SESSION, { now, cycleStartDay: 1 }), { ...noOverrides(), session: 550, day: 120.5, month: 999999999999, effort: true, stopped: true });
   // Another session sees only the shared overrides.
-  assert.deepEqual(readOverrides(dir, 'sess-other', { now, cycleStartDay: 1 }), { session: null, day: 120.5, month: 999999999999, effort: false, stopped: false });
+  assert.deepEqual(readOverrides(dir, 'sess-other', { now, cycleStartDay: 1 }), { ...noOverrides(), day: 120.5, month: 999999999999 });
   // Yesterday's day override and another cycle's month override do not apply.
   const next = readOverrides(dir, SESSION, { now: new Date(2027, 0, 2, 10), cycleStartDay: 1 });
   assert.equal(next.day, null);
   assert.equal(next.month, null);
+});
+
+test('readOverrides: of a lift for the session and one for all, the higher counts', () => {
+  const dir = tempDir();
+  const now = new Date(2026, 11, 22, 10);
+  const put = (/** @type {string} */ name, /** @type {string} */ text) => fs.writeFileSync(path.join(dir, name), `${text}\n`);
+  put(`allow-session-${SESSION}`, '550.00');
+  put('allow-session-all', '2026-12-22|700.00');
+  put(`allow-day-${SESSION}`, '2026-12-22|300.00');
+  put('allow-day', '2026-12-22|200.00');
+  put(`allow-month-${SESSION}`, '2026-12|900.00');
+  assert.deepEqual(readOverrides(dir, SESSION, { now }), { ...noOverrides(), session: 700, sessionAll: true, day: 300, dayOnlyHere: true, month: 900, monthOnlyHere: true });
+  assert.deepEqual(readOverrides(dir, 'sess-other', { now }), { ...noOverrides(), session: 700, sessionAll: true, day: 200 });
+  assert.deepEqual(readOverrides(dir, '', { now }), { ...noOverrides(), day: 200 });
+  // The lift for all sessions ends with the day, the one for this session does not.
+  assert.deepEqual(readOverrides(dir, SESSION, { now: new Date(2026, 11, 23) }), { ...noOverrides(), session: 550, month: 900, monthOnlyHere: true });
+  put('allow-day', '2026-12-22|300.00');
+  put('allow-session-all', '2026-12-22|1e9');
+  put(`allow-month-${SESSION}`, '2026-11|900.00');
+  assert.deepEqual(readOverrides(dir, SESSION, { now }), { ...noOverrides(), session: 550, day: 300 });
 });
 
 test('readOverrides ignores malformed content, unsafe ids, directories and symlinks', () => {

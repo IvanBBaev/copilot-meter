@@ -115,10 +115,11 @@ historyModule.buildHistory = async (/** @type {any} */ opts) => { historyCalls.p
 /** @type {Error | null} */
 let chatFails = null;
 let chatAt = 0;
+let chatUnread = 0;
 require('../chat-live').readChatNow = async () => {
   if (chatFails) throw chatFails;
   const s = nextSummary || {};
-  return { at: chatAt || Date.now(), chatMonthCredits: s.chatMonthCredits || 0, chatWeekCredits: s.chatWeekCredits || 0, chatDayCredits: s.chatDayCredits || 0, chatHourCredits: s.chatHourCredits || 0, unread: 0 };
+  return { at: chatAt || Date.now(), chatMonthCredits: s.chatMonthCredits || 0, chatWeekCredits: s.chatWeekCredits || 0, chatDayCredits: s.chatDayCredits || 0, chatHourCredits: s.chatHourCredits || 0, unread: chatUnread };
 };
 
 const ext = require('../extension');
@@ -355,7 +356,7 @@ test('extension wiring', async (t) => {
 
   await t.test('system notifications are off by default; the hook\'s messages show in VS Code', async () => {
     const paths = lifecycle.hookPaths(home);
-    await setSettings({});
+    await setSettings({ hookSessionSummary: true });
     assert.match(fs.readFileSync(paths.config, 'utf8'), /^TOKEN_ALERT_SYSTEM_ALERTS=0$/m);
     /** @type {string[]} */
     const shown = [];
@@ -370,7 +371,7 @@ test('extension wiring', async (t) => {
     Object.assign(vscode.window, { showInformationMessage, showWarningMessage });
     await setSettings({ hookSystemAlerts: true });
     assert.match(fs.readFileSync(paths.config, 'utf8'), /^TOKEN_ALERT_SYSTEM_ALERTS=1$/m);
-    await setSettings({ hookSystemAlerts: undefined });
+    await setSettings({ hookSystemAlerts: undefined, hookSessionSummary: undefined });
   });
 
   await t.test('VS Code Chat counts toward the budget and reaches the hook', async () => {
@@ -416,6 +417,65 @@ test('extension wiring', async (t) => {
     assert.equal(chatDay(), '6000');
   });
 
+  await t.test('review 1: when the usage cannot be read, the stop lamp no longer says armed and the hook is heard', async () => {
+    const paths = lifecycle.hookPaths(home);
+    nextSummary = summary();
+    await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 100 });
+    assert.match(lamp('stop').tooltip, /^Hard stops are armed/);
+    const at = Math.floor(Date.now() / 1000);
+    fs.rmSync(path.join(paths.state, 'last-ok'), { force: true });
+    fs.writeFileSync(path.join(paths.state, 'vscode-notice-not-enforced.json'), JSON.stringify({ at, kind: 'not-enforced', text: 'Hard stops are not enforced.' }));
+    warnings.length = 0;
+    failWith = new Error('no such column: model');
+    await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /Warning: The usage cannot be read, so Copilot may not be stopped at a limit/);
+    assert.equal(lamp('stop').color.id, 'charts.yellow');
+    assert.equal(warnings.filter((w) => /Hard stops are not enforced/.test(w.m)).length, 1);
+    failWith = null;
+    await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /^Hard stops are armed/);
+    await setSettings({ hardStopEnabled: false, hardStopDailyUsd: undefined });
+  });
+
+  await t.test('review 3: without a Copilot CLI store the cost of Local chats has an amount, lamps and alerts', async () => {
+    fs.renameSync(db, `${db}.away`);
+    nextSummary = summary({ chatMonthCredits: 5000, chatDayCredits: 5000 });
+    await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 1 });
+    assert.equal(item().text, '$50.00');
+    assert.match(lamp('stop').tooltip, /^Hard stop reached \(daily\)/);
+    nextSummary = summary();
+    await commands['copilotMeter.refresh']();
+    assert.match(item().text, /Set up/, 'no usage at all');
+    assert.equal(lamp('stop').visible, false);
+    fs.renameSync(`${db}.away`, db);
+    await setSettings({ hardStopEnabled: false, hardStopDailyUsd: undefined });
+  });
+
+  await t.test('review 6: chat files that stay unreadable are reported by the lamp', async () => {
+    await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 100 });
+    chatUnread = 1;
+    await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /^Hard stops are armed[^]*as of/, 'one read can hit a write in progress');
+    for (let n = 0; n < 2; n++) await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /Warning: Some Local chat files cannot be read/);
+    chatUnread = 0;
+    await setSettings({ hardStopEnabled: false, hardStopDailyUsd: undefined });
+    assert.doesNotMatch(lamp('stop').tooltip, /cannot be read/);
+  });
+
+  await t.test('review 11: chat figures of an earlier day are not counted as today\'s', async () => {
+    nextSummary = summary({ chatMonthCredits: 700, chatDayCredits: 700 });
+    chatAt = Date.now() - 24 * 3600 * 1000;
+    await setSettings({ statusBarPeriod: 'day' });
+    chatAt = 0;
+    chatFails = new Error('still failing');
+    await commands['copilotMeter.refresh']();
+    chatFails = null;
+    assert.equal(item().text, '$1.20');
+    nextSummary = summary();
+    await setSettings({ statusBarPeriod: undefined });
+  });
+
   await t.test('HS-9: turning importHistory off takes chat out of the limits at once', async () => {
     const file = lifecycle.hookPaths(home).config;
     fs.writeFileSync(path.join(storage, 'chat-spend.json'), '{}');
@@ -423,8 +483,12 @@ test('extension wiring', async (t) => {
     assert.match(fs.readFileSync(file, 'utf8'), /^TOKEN_ALERT_CHAT_MONTH=0\nTOKEN_ALERT_CHAT_DAY=0$/m);
     assert.equal(fs.existsSync(path.join(storage, 'chat-spend.json')), false);
     assert.equal(item().text, '$9.50');
+    // Review 8: amounts left by an earlier start of VS Code do not come back either.
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^TOKEN_ALERT_CHAT_MONTH=.*$/m, 'TOKEN_ALERT_CHAT_MONTH=5000'));
+    await setSettings({ workdays: 20 });
+    assert.match(fs.readFileSync(file, 'utf8'), /^TOKEN_ALERT_CHAT_MONTH=0$/m);
     nextSummary = summary();
-    await setSettings({ importHistory: undefined });
+    await setSettings({ importHistory: undefined, workdays: undefined });
   });
 
   await t.test('an "Allow" is compared with totals that include VS Code Chat, and the lamp tells the age of the chat cost', async () => {
@@ -521,10 +585,11 @@ test('extension wiring', async (t) => {
     const id = 'question-from-the-hook';
     put(id);
     assert.deepEqual(await answered(id), { id, answer: 'allow' });
-    const [text, options, stop, allow] = asked[0];
     assert.equal(asked.length, 1);
-    assert.deepEqual([text, options.modal, stop, allow], ['Copilot Spend Guard: Daily limit reached', true, { title: 'Stop', isCloseAffordance: true }, { title: 'Allow $20 more' }]);
-    assert.match(options.detail, /Without one by .+ it is stopped/);
+    const [title, options, ...buttons] = asked[0];
+    assert.deepEqual([title, options.modal], ['Copilot Spend Guard: hard stop', true]);
+    assert.match(options.detail, /^Daily limit reached\n\nNo answer by .+ stops Copilot\.$/);
+    assert.deepEqual(buttons, [{ title: 'Stop', isCloseAffordance: true }, { title: 'Allow $20 more', isCloseAffordance: false }]);
     assert.ok(Date.now() / 1000 - Number(fs.readFileSync(path.join(paths.state, 'vscode-alive'), 'utf8')) < 30);
     click = false;
     put('question-that-is-closed');

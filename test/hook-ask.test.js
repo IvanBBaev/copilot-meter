@@ -95,3 +95,18 @@ test('heartbeat: every ten seconds, and only next to an installed hook', () => {
   assert.deepEqual(new ask.AskWatcher().poll({ ...o, stateDir: none, now: NOW }), []);
   assert.equal(fs.existsSync(path.dirname(none)), false);
 });
+
+test('the dialog has the reason, the amounts and what continuing means in paragraphs of their own', () => {
+  const base = { id: ID, at: SEC, expires: SEC + 60, both: false };
+  const day = ask.dialogOf({ ...base, text: "Today's usage is 550 AI credits ($5.50). Limit: 200 ($2.00). Session $1.00 · today $5.50 · month $5.50.", allow: 'Allow $20.00 more today' });
+  const p = day.detail.split('\n\n');
+  assert.deepEqual(p.slice(0, 2), ["Today's usage is 550 AI credits ($5.50). Limit: 200 ($2.00).", 'Session $1.00 · today $5.50 · month $5.50.']);
+  assert.match(p[2], /^If you continue, this dialog comes back after another \$20\.00 of usage today\. No answer by .+ stops Copilot\.$/);
+  assert.deepEqual(day.buttons.map((b) => [b.title, b.answer]), [['Stop', 'stop'], ['Continue all sessions', 'allow']]);
+  const label = (/** @type {string} */ allow) => { const d = ask.dialogOf({ ...base, text: 'x', allow }); return [d.buttons[1].title, d.detail.split('\n\n')[1].split(' No answer')[0]]; };
+  assert.deepEqual(label('Allow $5.00 more in this session'), ['Continue this session', 'If you continue, this dialog comes back after another $5.00 of usage.']);
+  assert.deepEqual(label('Allow for the rest of this month'), ['Continue all sessions', 'If you continue, this limit is off for the rest of this month.']);
+  assert.deepEqual(label('Allow max effort in this session'), ['Continue this session', 'If you continue, max effort is allowed in this session.']);
+  assert.deepEqual(ask.dialogOf({ ...base, text: 'x', allow: 'Allow $5.00 more today', both: true }).buttons.map((b) => b.answer), ['stop', 'allow-session', 'allow-all']);
+  assert.deepEqual(ask.dialogOf({ ...base, text: 'x', allow: 'Allow max effort in this session', both: true }).buttons.map((b) => b.answer), ['stop', 'allow'], 'never for all sessions');
+});

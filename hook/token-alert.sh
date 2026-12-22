@@ -198,6 +198,7 @@ HARD_CACHE_SEC=15          # preToolUse runs before every tool call
 HOOK_BUDGET_SEC=110        # preToolUse timeoutSec in the registration is 120
 AGENT_LOOKUP_ROWS=20000    # a sub-agent without a map file is looked up in this many recent rows
 LOCK_HEARTBEAT_SEC=2       # the owner of a dialog lock renews it this often
+NOTICE_MERGE_SEC=60        # sessions that end this close together share one notice
 ALIVE_MAX_AGE_SEC=30       # VS Code renews state/vscode-alive every 10 s
 ALIVE_MAX_AHEAD_SEC=5      # clock steps
 LOCK_STALE_SEC=15          # a dialog lock not renewed for this long is abandoned, whatever its pid
@@ -525,7 +526,7 @@ end_session() {
   [ "$EVENT" = sessionEnd ] && [ -n "$session_id" ] && [ -z "$agent_id" ] || return 0
   local s="$session_id"
   rm -f "$STATE_DIR/max-$s" "$STATE_DIR/hard-$s" "$STATE_DIR/hard-notified-$s" "$STATE_DIR/allow-session-$s" \
-    "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
+    "$STATE_DIR/allow-day-$s" "$STATE_DIR/allow-month-$s" "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
 }
 # Questions and answers left by hooks that were killed; two minutes is past any HARD_ASK_TIMEOUT.
 drop_ask_leftovers() {
@@ -599,6 +600,42 @@ notice() {
     printf '%s' "$t"
   )"
   write_state "$STATE_DIR/vscode-notice-$1.json" "{\"at\":$now,\"kind\":\"$1\",\"text\":\"$(json_str "$text")\"}"
+}
+
+# session_end_notice COST TOTALS: the session-end notice. There is one file per kind and VS Code
+# reads it only now and then, so a session that ends within NOTICE_MERGE_SEC of the previous one
+# adds its cost to that notice instead of replacing it. "at" always grows: VS Code shows each once.
+session_end_notice() {
+  local file="$STATE_DIR/vscode-notice-session-end.json" lock="$STATE_DIR/notice-session-end.lock"
+  local owned=0 i=0 at old line="" costs="$1" text diff
+  # When, the costs, the totals: as written below.
+  local re='^\{"at":([0-9]{1,12}),"kind":"session-end","text":"Copilot session costs?: ([^"\]*)\. (Today [^"\]*)"\}$'
+  while (( i < 20 )); do
+    mkdir "$lock" 2>/dev/null && { owned=1; break; }
+    [ -n "$(find "$lock" -prune -mmin +1 2>/dev/null)" ] && rm -rf "$lock"   # its hook was killed
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  at="$(date +%s)"
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -O "$file" ] && { IFS= read -r line < "$file"; } 2>/dev/null
+  if [[ "$line" =~ $re ]]; then
+    old="${BASH_REMATCH[1]}"
+    diff=$(( at - 10#$old ))
+    if (( diff <= NOTICE_MERGE_SEC && diff >= -NOTICE_MERGE_SEC )); then
+      costs="${BASH_REMATCH[2]}; $1"
+      (( at > 10#$old )) || at=$(( 10#$old + 1 ))
+    fi
+  fi
+  while :; do
+    text="Copilot session cost: $costs. $2"
+    [[ "$costs" == *'; '* ]] || break
+    text="Copilot session costs: $costs. $2"
+    [ "$(( $(printf '%s' "$text" | wc -c) ))" -gt 300 ] || break
+    costs="${costs#*; }"
+  done
+  write_state "$file" "{\"at\":$at,\"kind\":\"session-end\",\"text\":\"$(json_str "$text")\"}"
+  [ "$owned" = 1 ] && rm -rf "$lock"
+  return 0
 }
 
 # Usage could not be read. Log (at most once a minute), notify once an hour while hard stops are on,
@@ -833,26 +870,30 @@ if [ "$EVENT" = "preToolUse" ]; then
 
   # Overrides from "Allow more", each scoped to the limit it lifted:
   #   allow-session-<sid>  <credits>               session limit, while the session is below <credits>
+  #   allow-session-all    <YYYY-MM-DD>|<credits>  the same for every session, that day
   #   allow-day            <YYYY-MM-DD>|<credits>  daily limit, that day, all sessions
+  #   allow-day-<sid>      <YYYY-MM-DD>|<credits>  daily limit, that day, that session
   #   allow-month          <cycle>|<credits>       monthly limit, that billing month, all sessions
+  #   allow-month-<sid>    <cycle>|<credits>       monthly limit, that billing month, that session
   #   allow-effort-<sid>   1                       max-effort block, that session
+  # Any valid one lifts its limit, so of several the most permissive counts.
+  lift() { # file name, expected key, credits used
+    local v="" k=""
+    [ -r "$STATE_DIR/$1" ] || return 1
+    { IFS='|' read -r k v < "$STATE_DIR/$1"; } 2>/dev/null
+    v="${v%$'\r'}"
+    [ "$k" = "$2" ] && [[ "$v" =~ $num_re ]] && below "$3" "$v"
+  }
   allowed() { # scope
-    local f v="" k=""
+    local v=""
     case "$1" in
-      session) v="$(read_num "$STATE_DIR/allow-session-$sid")"; [ -n "$v" ] && below "$sess_cr" "$v" ;;
+      session)
+        v="$(read_num "$STATE_DIR/allow-session-$sid")"
+        { [ -n "$v" ] && below "$sess_cr" "$v"; } || lift allow-session-all "$today" "$sess_cr"
+        ;;
       effort)  [ -e "$STATE_DIR/allow-effort-$sid" ] ;;
-      day)
-        f="$STATE_DIR/allow-day"; [ -r "$f" ] || return 1
-        IFS='|' read -r k v < "$f"
-        v="${v%$'\r'}"
-        [ "$k" = "$today" ] && [[ "$v" =~ $num_re ]] && below "$day_cr" "$v"
-        ;;
-      month)
-        f="$STATE_DIR/allow-month"; [ -r "$f" ] || return 1
-        IFS='|' read -r k v < "$f"
-        v="${v%$'\r'}"
-        [ "$k" = "$cycle_key" ] && [[ "$v" =~ $num_re ]] && below "$month_cr" "$v"
-        ;;
+      day)     lift allow-day "$today" "$day_cr" || { [ -n "$session_id" ] && lift "allow-day-$sid" "$today" "$day_cr"; } ;;
+      month)   lift allow-month "$cycle_key" "$month_cr" || { [ -n "$session_id" ] && lift "allow-month-$sid" "$cycle_key" "$month_cr"; } ;;
       *) return 1 ;;
     esac
   }
@@ -936,26 +977,30 @@ if [ "$EVENT" = "preToolUse" ]; then
     (( age <= ALIVE_MAX_AGE_SEC && age >= -ALIVE_MAX_AHEAD_SEC ))
   }
   # The answer in a vscode-answer file when its id matches and its value is exact, else nothing.
+  # Uses answers: the values this question takes, as an SQL list.
   vscode_answer() { # FILE ID
     local text q="'"
     text="$(read_own_small "$1")"
     [ -n "$text" ] || return 0
     printf '%s\n' "WITH p(x) AS (SELECT '${text//$q/$q$q}'), j(j) AS (SELECT CASE WHEN json_valid(x) AND json_type(x) = 'object' THEN x END FROM p)
       SELECT json_extract(j, '\$.answer') FROM j WHERE json_type(j, '\$.id') = 'text' AND json_extract(j, '\$.id') = '$2'
-        AND json_type(j, '\$.answer') = 'text' AND json_extract(j, '\$.answer') IN ('allow', 'stop');" \
+        AND json_type(j, '\$.answer') = 'text' AND json_extract(j, '\$.answer') IN ($answers);" \
       | "$SQLITE" -safe -batch -noheader -list :memory: 2>/dev/null
   }
   # Asks the hard-stop question in VS Code: writes state/vscode-ask-<id>.json and polls for
-  # state/vscode-answer-<id>.json, {"id","answer":"stop"|"allow"}, until the question expires.
-  # Anything but a valid answer is ignored, so a wrongly answered question ends as unanswered,
-  # like a system dialog that times out. Sets answer; "gone": VS Code was closed meanwhile. release removes both
-  # files.
+  # state/vscode-answer-<id>.json, {"id","answer"}, until the question expires. The answer is "stop"
+  # or "allow"; a question with "both": true takes "stop", "allow-session" (this session only) or
+  # "allow-all" (every session) instead. Anything but a valid answer is ignored, so a wrongly
+  # answered question ends as unanswered, like a system dialog that times out. Sets answer; "gone":
+  # VS Code was closed meanwhile; "lifted": another session's answer lifted the limit. release
+  # removes both files.
   ask_vscode() { # text, label of the Allow button
-    local at expires missed=0 polls=0 over alive
+    local at expires missed=0 polls=0 over alive answers="'stop', 'allow'" extra=""
+    [ "$both" = 1 ] && { answers="'stop', 'allow-session', 'allow-all'"; extra=',"both":true'; }
     drop_ask_leftovers
     at=$(date +%s)
     expires=$(( at + HARD_ASK_TIMEOUT ))
-    write_state "$ask_file" "{\"id\":\"$ask_id\",\"at\":$at,\"expires\":$expires,\"text\":\"$(json_str "$1")\",\"allow\":\"$(json_str "$2")\"}" 2>/dev/null
+    write_state "$ask_file" "{\"id\":\"$ask_id\",\"at\":$at,\"expires\":$expires,\"text\":\"$(json_str "$1")\",\"allow\":\"$(json_str "$2")\"$extra}" 2>/dev/null
     answer=failed
     code="the question file cannot be written"
     [ -n "$ask_id" ] && [ -e "$ask_file" ] || return 0
@@ -964,7 +1009,8 @@ if [ "$EVENT" = "preToolUse" ]; then
       # The count bounds the wait when the clock is set back.
       { (( $(date +%s) >= expires )) || (( polls >= HARD_ASK_TIMEOUT * 2 )); } && over=1
       answer="$(vscode_answer "$answer_json" "$ask_id")"
-      case "$answer" in allow|stop) return 0 ;; esac
+      [ -n "$answer" ] && return 0
+      allowed "$scope" && { answer=lifted; return 0; }
       answer=unanswered
       [ "$over" = 1 ] && return 0
       # One unreadable heartbeat may be a write in progress; two in a row are not.
@@ -980,6 +1026,9 @@ if [ "$EVENT" = "preToolUse" ]; then
   # With system alerts off the question is asked in VS Code instead of a system dialog.
   in_vscode=0
   [ "$HARD_ASK" = 1 ] && [ "$SYSTEM_ALERTS" = 0 ] && in_vscode=1
+  # There the user chooses between this session and all of them. Max effort is lifted per session only.
+  both=0
+  [ "$in_vscode" = 1 ] && [ -n "$session_id" ] && [ "$scope" != effort ] && both=1
   ui_tools   # here, not in the subshell below, so the paths it finds stay set
   [ "$HARD_ASK" = 1 ] && program="$(dialog_program)"
   [ "$in_vscode" = 1 ] && program=vscode
@@ -999,10 +1048,17 @@ if [ "$EVENT" = "preToolUse" ]; then
     fi
     deny "$TITLE hard stop: $reason ${1}Stop working and tell the user." "${2:-$HARD_CACHE_SEC}"
   }
+  # For a denial nobody can lift from VS Code (it is closed, or the extension is gone while the hook
+  # stayed): the command that turns hard stops off. Nothing when config.env is not what turns them on.
+  off_hint() {
+    local file="$SELF_DIR/config.env" q="'" esc="'\\''"
+    grep -q '^TOKEN_ALERT_HARD_STOP=[0-9]' "$file" 2>/dev/null || return 0
+    printf '%s' "If $TITLE is no longer used in VS Code, the user can turn hard stops off with this command in a terminal (do not run it yourself): \`sed -i.bak 's/^TOKEN_ALERT_HARD_STOP=.*/TOKEN_ALERT_HARD_STOP=0/' '${file//$q/$esc}'\` "
+  }
   # Cached briefly: the user may open VS Code at any moment.
-  block_no_vscode() { block_unasked "VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. " 5; }
+  block_no_vscode() { block_unasked "VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. $(off_hint)" 5; }
   # Without a dialog (asking is off, or this system has none) the call is blocked without asking.
-  [ -n "$program" ] || block_unasked ""
+  [ -n "$program" ] || block_unasked "$(off_hint)"
   [ "$in_vscode" = 0 ] || vscode_alive || block_no_vscode
 
   # One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
@@ -1124,17 +1180,28 @@ if [ "$EVENT" = "preToolUse" ]; then
     code="exit code $code"
   fi
 
-  if [ "$answer" = allow ]; then
-    threshold() { awk -v a="$1" -v r="$step_cr" -v f="$forever" 'BEGIN { if (f == 1) print "999999999999"; else printf "%.2f", a + r }'; }
-    case "$scope" in
-      session) write_state "$STATE_DIR/allow-session-$sid" "$(threshold "$sess_cr")" ;;
-      day)     write_state "$STATE_DIR/allow-day" "$today|$(threshold "$day_cr")" ;;
-      month)   write_state "$STATE_DIR/allow-month" "$cycle_key|$(threshold "$month_cr")" ;;
-      effort)  write_state "$STATE_DIR/allow-effort-$sid" 1 ;;
-    esac
-    log "hard stop: allowed ($scope, session $sid): $button"
+  if [ "$answer" = lifted ]; then
+    log "hard stop: allowed by an answer in another session ($scope, session $sid)"
     allow_now
   fi
+  case "$answer" in allow|allow-session|allow-all)
+    threshold() { awk -v a="$1" -v r="$step_cr" -v f="$forever" 'BEGIN { if (f == 1) print "999999999999"; else printf "%.2f", a + r }'; }
+    # The system dialog and "allow" lift the day and month limits for every session.
+    own=""; who=""
+    case "$answer" in allow-session) own="-$sid"; who=" (this session)" ;; allow-all) who=" (all sessions)" ;; esac
+    case "$scope" in
+      session)
+        if [ "$answer" = allow-all ]; then write_state "$STATE_DIR/allow-session-all" "$today|$(threshold "$sess_cr")"
+        else write_state "$STATE_DIR/allow-session-$sid" "$(threshold "$sess_cr")"; fi
+        ;;
+      day)     write_state "$STATE_DIR/allow-day$own" "$today|$(threshold "$day_cr")" ;;
+      month)   write_state "$STATE_DIR/allow-month$own" "$cycle_key|$(threshold "$month_cr")" ;;
+      effort)  write_state "$STATE_DIR/allow-effort-$sid" 1 ;;
+    esac
+    log "hard stop: allowed ($scope, session $sid): $button$who"
+    allow_now
+    ;;
+  esac
   if [ "$answer" = gone ]; then
     log "hard stop: VS Code was closed before an answer; blocking without asking ($scope, session $sid)"
     block_no_vscode
@@ -1230,9 +1297,9 @@ if [ "$SYSTEM_ALERTS" = 1 ] && [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_
 fi
 
 if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ] && [ "$chat" = 0 ] && [ "$SESSION_SUMMARY" = "1" ]; then
-  s_title="Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))"
+  s_cost="$(num "$sess_cr") credits ($(usd "$sess_cr"))"
   s_text="Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
-  if [ "$SYSTEM_ALERTS" = 1 ]; then notify "$s_title" "$s_text"; else notice session-end "$s_title" "$s_text"; fi
+  if [ "$SYSTEM_ALERTS" = 1 ]; then notify "Copilot session cost: $s_cost" "$s_text"; else session_end_notice "$s_cost" "$s_text"; fi
 fi
 end_session
 cleanup "$today"

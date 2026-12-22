@@ -13,11 +13,11 @@ const { defaultValues, deriveConfig } = require('../settings-migration');
 const { cycleKey, localDay } = require('../hook-state');
 
 const NOW = new Date(2026, 11, 22, 12, 0, 0);
-const cfg = { monthlyBudget: 1900, usdPerCredit: 0.01, workdays: 21, billingCycleStartDay: 1, notifyThresholds: true, warnOnMaxEffort: true, warnContextTokens: 400000, hookPopups: true, hookMaxEffortNotice: true, hookThrottleSeconds: 60, hardStopEnabled: false };
+const cfg = { monthlyBudget: 1900, usdPerCredit: 0.01, workdays: 21, billingCycleStartDay: 1, notifyThresholds: true, notifyDaily: true, notifyContext: true, warnOnMaxEffort: true, warnContextTokens: 400000, hookPopups: true, hookMaxEffortNotice: true, hookThrottleSeconds: 60, hardStopEnabled: false };
 const none = { month: 0, day: 0 };
 
-test('4.6: the monthly ladder is 50/75/90/100, then every further 50%', () => {
-  assert.deepEqual([0, 49.9, 50, 74, 75, 89, 90, 99.9, 100, 149, 150, 199, 200, 1234].map(alerts.monthLevel), [0, 0, 50, 50, 75, 75, 90, 90, 100, 100, 150, 150, 200, 1200]);
+test('4.6: the monthly ladder is 75 and 100%', () => {
+  assert.deepEqual([0, 49.9, 50, 74, 75, 89, 90, 99.9, 100, 149, 150, 199, 200, 1234].map(alerts.monthLevel), [0, 0, 0, 0, 75, 75, 75, 75, 100, 100, 100, 100, 100, 100]);
   assert.equal(alerts.monthLevel(NaN), 0);
 });
 
@@ -45,7 +45,7 @@ test('4.6: decideBudgetAlert prefers the monthly level, covers the day, respects
   // The hook popped up for 75% (or higher, with its own ladder): no second alert in VS Code.
   assert.equal(alerts.decideBudgetAlert({ monthPct: 80, dayPct: 50, shown: none, hook: { month: 75, day: 0 }, snoozed: false }), null);
   assert.equal(alerts.decideBudgetAlert({ monthPct: 160, dayPct: 50, shown: none, hook: { month: 200, day: 0 }, snoozed: false }), null);
-  assert.deepEqual(alerts.decideBudgetAlert({ monthPct: 95, dayPct: 50, shown: none, hook: { month: 75, day: 0 }, snoozed: false }), { kind: 'month', level: 90, dayLevel: 0 });
+  assert.deepEqual(alerts.decideBudgetAlert({ monthPct: 105, dayPct: 50, shown: none, hook: { month: 75, day: 0 }, snoozed: false }), { kind: 'month', level: 100, dayLevel: 0 });
   assert.equal(alerts.decideBudgetAlert({ monthPct: 95, dayPct: 500, shown: none, hook: null, snoozed: true }), null);
 });
 
@@ -139,11 +139,11 @@ test('4.6: with the hook popping up, VS Code waits and then stays silent for wha
   fs.writeFileSync(path.join(state, 'max-sess-1'), '');
   const later = new Date(NOW.getTime() + 120000);
   assert.deepEqual(alerts.collect({ ...a, now: later }), []);
-  // 90% is reached and the hook stays silent (popups off in its config, or no tool call): VS Code speaks after the grace.
-  const b = { ...a, status: { ...a.status, monthPct: 91 } };
+  // 100% is reached and the hook stays silent (popups off in its config, or no tool call): VS Code speaks after the grace.
+  const b = { ...a, status: { ...a.status, monthPct: 101 } };
   assert.deepEqual(alerts.collect({ ...b, now: later }), []);
   const out = alerts.collect({ ...b, now: new Date(later.getTime() + 91000) });
-  assert.deepEqual(out.map((n) => [n.kind, n.text.slice(0, 33)]), [['month', 'Copilot Spend Guard: 90% of your ']]);
+  assert.deepEqual(out.map((n) => [n.kind, n.text.slice(0, 34)]), [['month', 'Copilot Spend Guard: 100% of your ']]);
 });
 
 test('4.6: hookPopups off makes VS Code the only channel for budget alerts', () => {
@@ -179,7 +179,7 @@ test('EXT-6: the levels of 0.5.x in globalState become markers and the keys are 
   const dir = path.join(tempDir(), 'alerts');
   const legacy = alerts.migrateLegacy(dir, [['month-2026-12-1', 150], [`day-${NOW.toDateString()}`, 300], ['day-Mon Nov 02 2026', 100], ['hardStopPausedUntil', 5]], NOW, 1, 1900);
   assert.deepEqual(legacy, ['month-2026-12-1', `day-${NOW.toDateString()}`, 'day-Mon Nov 02 2026']);
-  assert.deepEqual(alerts.shownLevels(dir, { month: `month-${cycleKey(1, NOW)}-b1900-`, day: `day-${localDay(NOW)}-b1900-` }), { month: 150, day: 200 });
+  assert.deepEqual(alerts.shownLevels(dir, { month: `month-${cycleKey(1, NOW)}-b1900-`, day: `day-${localDay(NOW)}-b1900-` }), { month: 100, day: 200 });
 });
 
 test('P4-5: the max-effort notice the hook showed does not come back after the session ends', () => {
@@ -232,6 +232,24 @@ test('hookSystemAlerts off: VS Code alerts at once and ignores what the hook rec
   fs.writeFileSync(path.join(state, 'max-sess-1'), '');
   const a = /** @type {any} */ (input({ stateDir: state, cfg: { ...cfg, hookSystemAlerts: false } }));
   assert.deepEqual(alerts.collect(a).map((n) => n.kind), ['month', 'effort', 'context']);
+});
+
+test('by default only the monthly budget is announced; the daily one, the context and the effort are opt-in', () => {
+  const { defaultValues } = require('../settings-migration');
+  const a = /** @type {any} */ (input({ cfg: { ...cfg, ...defaultValues(), monthlyBudget: 1900 } }));
+  assert.deepEqual(alerts.collect(a).map((n) => n.kind), ['month']);
+  assert.deepEqual(alerts.collect({ ...a, status: { ...a.status, dayPct: 5000 } }), []);
+});
+
+test('a "not enforced" message is dropped once the hook has read the usage again', () => {
+  const state = tempDir();
+  const at = Math.floor(NOW.getTime() / 1000);
+  fs.writeFileSync(path.join(state, 'vscode-notice-not-enforced.json'), JSON.stringify({ at, kind: 'not-enforced', text: 'x' }));
+  const a = /** @type {any} */ (input({ noticeDir: state, live: false, cfg: { ...cfg, notifyThresholds: false, hookSystemAlerts: false } }));
+  fs.writeFileSync(path.join(state, 'last-ok'), `${at + 5}\n`);
+  assert.deepEqual(alerts.collect(a), []);
+  fs.writeFileSync(path.join(state, 'last-ok'), `${at - 5}\n`);
+  assert.equal(alerts.collect(a).length, 1);
 });
 
 test('messages of the hook show once across windows, only with system alerts off', () => {

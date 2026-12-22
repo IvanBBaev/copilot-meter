@@ -240,11 +240,69 @@ test('uninstall removes registration, script, state and config', () => {
   install(home);
   const p = lifecycle.hookPaths(home);
   fs.writeFileSync(p.config, 'x\n');
-  assert.equal(lifecycle.uninstallHook({ copilotHome: home }).existed, true);
+  fs.mkdirSync(p.state, { recursive: true });
+  const r = lifecycle.uninstallHook({ copilotHome: home });
+  assert.equal(r.existed, true);
+  assert.match(r.leftover, /delete that folder once they are closed/);
   assert.equal(fs.existsSync(p.json), false);
-  assert.equal(fs.existsSync(p.dir), false);
-  assert.equal(lifecycle.uninstallHook({ copilotHome: home }).existed, false);
-  assert.equal(status(home).state, 'missing');
+  const left = process.platform === 'win32' ? ['token-alert.cmd', 'token-alert.js'] : ['token-alert.js', 'token-alert.sh'];
+  assert.deepEqual(fs.readdirSync(p.dir).sort(), left, 'only what sessions that are still open call');
+  const st = status(home);
+  assert.equal(st.state, 'missing');
+  assert.equal(st.installedVersion, 0);
+  assert.match(st.reason, /is not installed in .*delete that folder once they are closed/);
+  assert.equal(lifecycle.writeHookConfigFile(home, 'x\n'), 'no-hook');
+  assert.equal(fs.existsSync(p.config), false);
+  // Again: nothing to remove, and the scripts stay.
+  fs.mkdirSync(p.state);
+  const again = lifecycle.uninstallHook({ copilotHome: home });
+  assert.deepEqual([again.existed, again.leftover], [false, r.leftover]);
+  assert.deepEqual(fs.readdirSync(p.dir).sort(), left);
+  // A new install replaces them.
+  install(home);
+  assert.equal(status(home).state, 'ok');
+  // A home that never had the hook gets nothing.
+  const empty = tempDir();
+  assert.deepEqual(lifecycle.uninstallHook({ copilotHome: empty }), { existed: false, hooksDir: path.join(empty, 'hooks'), leftover: '' });
+  assert.deepEqual(fs.readdirSync(empty), []);
+});
+
+for (const impl of /** @type {const} */ (['node', 'bash'])) {
+  test(`removal (${impl} hook): a session that is still open keeps its tool calls`, { skip: impl === 'bash' && !BASH_OK && 'needs /bin/bash and /usr/bin/sqlite3' }, () => {
+    const h = hookHome({ impl });
+    h.addUsage('s', 500);
+    h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0, HARD_STOP_FAIL_CLOSED: 1 });
+    // The harness keeps the registration it read at the start, as an open session does.
+    const commands = ['preToolUse', 'postToolUse', 'agentStop', 'sessionEnd', 'subagentStart', 'subagentStop', 'userPromptSubmitted'].map((e) => h.command(e));
+    const [file, args] = commands[0];
+    const input = JSON.stringify({ sessionId: 's', pad: 'x'.repeat(300000) });
+    const run = (/** @type {string} */ f, /** @type {string[]} */ a) => spawnSync(f, a, { input, encoding: 'utf8', env: h.env() });
+    assert.match(run(file, args).stdout, /deny/);
+    lifecycle.uninstallHook({ copilotHome: h.home });
+    for (const [f, a] of [...commands, /** @type {[string, string[]]} */ ([process.execPath, [h.paths.nodeScript, 'preToolUse']])]) {
+      const r = run(f, a);
+      assert.deepEqual([r.status, r.stdout, r.stderr, r.error], [0, '', '', undefined], a.join(' '));
+    }
+    assert.equal(fs.existsSync(h.state), false, 'nothing is written');
+  });
+}
+
+test('removal on Windows leaves a launcher and a script that do nothing; in a WSL home, the shell script', (t) => {
+  const home = tempDir();
+  const p = lifecycle.hookPaths(home);
+  fs.mkdirSync(p.dir, { recursive: true });
+  fs.writeFileSync(p.json, '{}');
+  lifecycle.uninstallHook({ copilotHome: home, platform: 'win32' });
+  assert.deepEqual(fs.readdirSync(p.dir).sort(), ['token-alert.cmd', 'token-alert.js']);
+  const cmd = fs.readFileSync(p.launcher, 'latin1');
+  assert.match(cmd, /^[\r\n\x20-\x7e]*$/);
+  assert.equal(/[^\r]\n/.test(cmd), false, 'CRLF');
+  assert.match(cmd, /\r\nexit \/b 0\r\n$/);
+  const wsl = tempDir();
+  fs.mkdirSync(lifecycle.hookPaths(wsl).dir, { recursive: true });
+  t.mock.method(require('../paths'), 'isWslPath', () => true);
+  lifecycle.uninstallHook({ copilotHome: wsl, platform: 'win32' });
+  assert.deepEqual(fs.readdirSync(lifecycle.hookPaths(wsl).dir), ['token-alert.sh']);
 });
 
 test('a runtime that is gone: token-alert.sh runs the bash hook instead, which still enforces the limits', { skip: !BASH_OK && 'needs /bin/bash and /usr/bin/sqlite3' }, () => {
@@ -683,6 +741,7 @@ test('WIN-13, WIN-14: a busy file is retried, a failed write leaves no temp file
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ['pause']);
   m.mock.restore();
 
+  fs.mkdirSync(lifecycle.hookPaths(path.dirname(file)).state, { recursive: true });
   const rm = t.mock.method(fs, 'rmSync', () => {});
   lifecycle.uninstallHook({ copilotHome: path.dirname(file) });
   assert.equal(rm.mock.callCount(), 2);

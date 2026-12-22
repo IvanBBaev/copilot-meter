@@ -251,14 +251,14 @@ function hardStopState(o) {
   if (last) {
     const credits = num(last.credits);
     const limit = num(cfg.hardStopSessionCredits);
-    check('session', limit > 0 && credits >= limit, ov.session !== null && credits < ov.session, until(ov.session, 'in this session', 'for the rest of the session'));
+    check('session', limit > 0 && credits >= limit, ov.session !== null && credits < ov.session, ov.sessionAll ? until(ov.session, 'in every session today', 'in every session for the rest of today') : until(ov.session, 'in this session', 'for the rest of the session'));
   }
   const day = num(summary.dayCredits);
   const dayLimit = num(cfg.hardStopDailyCredits);
-  check('daily', dayLimit > 0 && day >= dayLimit, ov.day !== null && day < ov.day, until(ov.day, 'today', 'for the rest of today'));
+  check('daily', dayLimit > 0 && day >= dayLimit, ov.day !== null && day < ov.day, until(ov.day, 'today', 'for the rest of today') + (ov.dayOnlyHere ? ', in this session only' : ''));
   const month = num(summary.monthCredits);
   const monthLimit = num(cfg.hardStopMonthlyCredits);
-  check('monthly', monthLimit > 0 && month >= monthLimit, ov.month !== null && month < ov.month, until(ov.month, 'this billing month', 'for the rest of this billing month'));
+  check('monthly', monthLimit > 0 && month >= monthLimit, ov.month !== null && month < ov.month, until(ov.month, 'this billing month', 'for the rest of this billing month') + (ov.monthOnlyHere ? ', in this session only' : ''));
   if (last) check('max effort', !!cfg.hardStopMaxEffort && last.effort === 'max', ov.effort, 'in this session');
 
   const allowedText = allowed.length ? `Hard stop reached (${allowed.join('; ')})` : '';
@@ -325,7 +325,7 @@ function lampStates(o) {
   if (cfg.hardStopEnabled && num(o.chatAt) > 0) {
     const old = (o.now ?? Date.now()) - num(o.chatAt) > CHAT_STALE_MS;
     if (old && stopColor === '') stopColor = 'warning';
-    stopTip += `. Local chat cost ${old ? 'could not be read since' : 'as of'} ${new Date(num(o.chatAt)).toLocaleTimeString()}; a running chat request counts only once VS Code records its cost`;
+    stopTip += `${/[.!?]$/.test(stopTip) ? '' : '.'} Local chat cost ${old ? 'could not be read since' : 'as of'} ${new Date(num(o.chatAt)).toLocaleTimeString()}; a running chat request counts only once VS Code records its cost`;
   }
   const stopWord = stopProblem && stopProblem.level === 'error' && hs.state !== 'off' ? 'not enforced' : hs.state;
 

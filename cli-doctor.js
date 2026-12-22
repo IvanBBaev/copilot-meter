@@ -192,7 +192,7 @@ function runChecks(o) {
     checks.push({ name: 'Hook checks', level: 'info', detail: `last successful ${at(hook.lastOk)}, last error ${at(hook.lastError)}` });
   }
 
-  checks.push(...configChecks(p.config, fs.existsSync(p.dir)));
+  checks.push(...configChecks(p.config, fs.existsSync(p.dir) && !lifecycle.hookRemoved(o.copilotHome)));
 
   const errors = lastErrors(p.log);
   if (errors.length) checks.push({ name: 'Recent hook errors', level: 'info', detail: errors.join('\n') });

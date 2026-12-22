@@ -394,6 +394,10 @@ test('getSummary: a chat session that is also a CLI session is not counted twice
   const s = await getSummary(dbPath, historyPath);
   assert.deepEqual(chatFigures(s), [8, 8, 8, 8]);
   close(s.monthCredits, 11);
+  // Nor in the details, which add the chat cost of each day to the CLI rows. The requests stay listed.
+  const { vscode: v, errors } = await getDetails(dbPath, 'all', historyPath);
+  assert.deepEqual(errors, []);
+  for (const r of [v.totals, v.daily[0], v.byModel[0], v.byWorkspace[0]]) assert.deepEqual([r.requests, ...chatCost(r)], [4, 8, 4, 0]);
 });
 
 test('HS-7: getSummary names the part of the CLI figures that the store does not have', async () => {

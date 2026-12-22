@@ -4,7 +4,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { tempDir } = require('./helpers');
+const { tempDir, query } = require('./helpers');
+const { buildHistoryInline } = require('../history');
 const { readChatNow, readChatNowInline } = require('../chat-live');
 const { chatSpend } = require('../chat-budget');
 const { openWritable } = require('../db');
@@ -102,4 +103,41 @@ test('HS-8: the date passed to the hook is of the same clock reading as the amou
   s.write('c1', [s.req('a', late - HOUR, 900)]);
   const r = await readChatNowInline({ ...s.o, now: late });
   assert.deepEqual(chatSpend(/** @type {any} */ (r), new Date(r.at)), { month: 900, day: 900, date: 20261222 });
+});
+
+test('review 2: requests copied by "Fork Conversation" are not counted again', async () => {
+  const s = setup();
+  const done = (/** @type {any} */ r, ms = 60000) => ({ ...r, modelState: { value: 1, completedAt: r.timestamp + ms } });
+  s.write('orig', [done(s.req('a', NOW - 3 * DAY, 1000))]);
+  s.write('fork', [done(s.req('n1', NOW - 5000, 1000), 0), done(s.req('n2', NOW - 1000, 7))]);
+  assert.deepEqual(await s.figures(), [1007, 1007, 7, 7]);
+  const out = path.join(s.dir, 'history.db');
+  await buildHistoryInline({ dbPath: s.o.dbPath, copilotDir: s.dir, outPath: out, vscodeUserDir: s.o.vscodeUserDir });
+  assert.deepEqual(query(out, 'SELECT SUM(credits) AS c, COUNT(*) AS n FROM vscode_requests'), [{ c: 1007, n: 2 }]);
+});
+
+test('review 5: a chat that exists in two places counts once, live and in the history', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10)]);
+  const empty = path.join(s.o.vscodeUserDir, 'globalStorage', 'emptyWindowChatSessions');
+  fs.mkdirSync(empty, { recursive: true });
+  fs.copyFileSync(s.file('c1'), path.join(empty, 'c1.jsonl'));
+  assert.equal((await s.figures())[2], 10);
+  const out = path.join(s.dir, 'history.db');
+  await buildHistoryInline({ dbPath: s.o.dbPath, copilotDir: s.dir, outPath: out, vscodeUserDir: s.o.vscodeUserDir });
+  assert.deepEqual(query(out, 'SELECT SUM(credits) AS c FROM vscode_requests'), [{ c: 10 }]);
+});
+
+test('review 6: one unreadable folder does not cost the other chats', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'needs POSIX permissions' : false }, async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10)]);
+  const locked = path.join(s.o.vscodeUserDir, 'workspaceStorage', 'h2', 'chatSessions');
+  fs.mkdirSync(locked, { recursive: true });
+  fs.chmodSync(locked, 0);
+  try {
+    const r = await readChatNowInline(s.o);
+    assert.deepEqual([r.chatDayCredits, r.unread], [10, 1]);
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
 });

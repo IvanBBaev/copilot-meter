@@ -276,19 +276,31 @@
         "copilotMeter.notifyThresholds": {
           "type": "boolean",
           "default": true,
-          "description": "Show a VS Code warning when a monthly or daily budget threshold is crossed.",
+          "description": "Show a VS Code warning when 75% and 100% of the monthly budget are used.",
+          "scope": "application"
+        },
+        "copilotMeter.notifyDaily": {
+          "type": "boolean",
+          "default": false,
+          "description": "With the monthly warning on, also warn at 100%, 200%, 500% and 1000% of the daily budget.",
           "scope": "application"
         },
         "copilotMeter.warnOnMaxEffort": {
           "type": "boolean",
-          "default": true,
+          "default": false,
           "description": "Show a VS Code warning, once per session, when the live session uses reasoning effort \"max\".",
+          "scope": "application"
+        },
+        "copilotMeter.notifyContext": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show a VS Code warning, once per session, when a call of the live session reaches the large-context size below.",
           "scope": "application"
         },
         "copilotMeter.warnContextTokens": {
           "type": "integer",
           "default": 400000,
-          "description": "Show a VS Code warning, once per session, when a call of the live session sends this many tokens of context or more. 0 turns it off.",
+          "description": "From this many tokens of context per call the lamp and the tooltip mark the live session as expensive. 0 turns it off.",
           "scope": "application",
           "minimum": 0
         },
@@ -312,7 +324,7 @@
         },
         "copilotMeter.hookSessionSummary": {
           "type": "boolean",
-          "default": true,
+          "default": false,
           "description": "Show what a Copilot CLI session cost when it ends, in VS Code or, with system notifications on, as a system notification. Needs the hook.",
           "scope": "application"
         },

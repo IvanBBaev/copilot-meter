@@ -163,6 +163,10 @@ test('Bug A: a limit lifted by "Allow" shows "allowed until", not red', () => {
   // The allowance is spent: red again.
   assert.equal(lamps(on, { overrides: { ...all, day: 110 } }).stop.color, 'error');
   // Max effort lifted for the session.
+  const scoped = lamps(on, { overrides: { ...all, sessionAll: true, dayOnlyHere: true, monthOnlyHere: true } });
+  assert.match(scoped.stop.tooltip, /session, allowed .*in every session/);
+  assert.match(scoped.stop.tooltip, /daily, allowed [^;]*, in this session only/);
+  assert.match(scoped.stop.tooltip, /monthly, allowed [^;)]*, in this session only/);
   const effort = lamps(cfg({ hardStopEnabled: true, hardStopMaxEffort: true }), { summary: summary({}, { effort: 'max' }), overrides: { ...noOverrides(), effort: true } });
   assert.equal(effort.stop.color, 'warning');
   assert.match(effort.stop.tooltip, /max effort, allowed in this session/);

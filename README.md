@@ -189,11 +189,16 @@ A session is live while its latest model call is less than 2 minutes old.
 
 Alerts appear in VS Code, each one once, in the window that has the focus:
 
-- **Budget**: 50, 75, 90 and 100% of the monthly budget, then every further 50%; and 100, 200, 500 and
-  1000% of today's share. **Snooze today** silences these until midnight.
-- **Live Copilot CLI session**: max reasoning effort, or a context of 400K tokens or more.
-- **From the hook**: what a Copilot CLI session cost when it ends, a hard stop that blocked a call
-  without asking, and hard stops that cannot be enforced.
+- **Budget**: 75 and 100% of the monthly budget. **Snooze today** silences these until midnight.
+- **Hard stops**: a hard stop that blocked a call without asking, and hard stops that cannot be
+  enforced.
+
+These are off until you turn them on in the settings:
+
+- `notifyDaily`: 100, 200, 500 and 1000% of today's share.
+- `warnOnMaxEffort` and `notifyContext`: a live Copilot CLI session with max reasoning effort, or with
+  a context of 400K tokens or more.
+- `hookSessionSummary`: what a Copilot CLI session cost when it ends.
 
 **While VS Code is closed there are no budget alerts**, unless you turn on `hookSystemAlerts`. The
 hook then shows system notifications of its own. They use what the system ships: `osascript` on
@@ -296,13 +301,15 @@ path.
 | | `colorBy` | month | Budget that drives yellow and red: month, day, off |
 | | `warningAtPercent` / `errorAtPercent` | 75 / 100 | Yellow and red thresholds (yellow never above red) |
 | | `statusBarLamps` | true | Show the four lamps |
-| Alerts in VS Code | `notifyThresholds` | true | Warn at budget thresholds |
-| | `warnOnMaxEffort` | true | Warn once per live session on max reasoning effort |
-| | `warnContextTokens` | 400000 | Warn once per live session at this context size (0 = off) |
+| Alerts in VS Code | `notifyThresholds` | true | Warn at 75% and 100% of the monthly budget |
+| | `notifyDaily` | false | Also warn at 100, 200, 500 and 1000% of the daily budget |
+| | `warnOnMaxEffort` | false | Warn once per live session on max reasoning effort |
+| | `notifyContext` | false | Warn once per live session when it reaches `warnContextTokens` |
+| | `warnContextTokens` | 400000 | Context size the lamp and tooltip mark as expensive (0 = off) |
 | Copilot CLI hook | `hookSystemAlerts` | false | System notifications and a system dialog at a hard stop, also while VS Code is closed |
 | | `hookPopups` | true | With system notifications on: budget thresholds |
 | | `hookMaxEffortNotice` | true | With system notifications on: once per session on max effort |
-| | `hookSessionSummary` | true | Show the cost when a Copilot CLI session ends |
+| | `hookSessionSummary` | false | Show the cost when a Copilot CLI session ends |
 | Hard stops | `hardStopEnabled` | false | Turn hard stops on |
 | | `hardStopSessionUsd` | 0 | Limit per Copilot CLI session in dollars (0 = off) |
 | | `hardStopDailyUsd` | 0 | Daily limit in dollars, all sessions (0 = off) |
@@ -400,6 +407,8 @@ and so on for other builds).
 
 1. Remove the hook **first**: run **Copilot Meter: Remove Copilot CLI hook**, or
    `npx copilot-meter uninstall-hook`. Uninstalling the extension does not remove it.
+   A script that does nothing stays in `~/.copilot/hooks/token-alert/`, so that Copilot sessions that are
+   still open keep working. Delete that folder once they are closed.
 2. Uninstall the extension from the Extensions view.
 3. Delete `<VS Code user folder>/globalStorage/ivanbbaev.copilot-meter/` if it is still there (see
    [Privacy](#privacy)).
