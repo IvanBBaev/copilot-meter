@@ -14,7 +14,8 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest
+    # Packaging needs no macOS: vsce builds darwin targets on Linux, and Linux minutes are the cheapest.
+    runs-on: ubuntu-latest
     env:
       VSCE_PAT: ${{ secrets.VSCE_PAT }}
       OVSX_PAT: ${{ secrets.OVSX_PAT }}
