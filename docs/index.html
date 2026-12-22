@@ -50,6 +50,8 @@
   nav .links { margin-left: auto; display: flex; gap: 26px; font: 600 14px/1 var(--cond); letter-spacing: .14em; text-transform: uppercase; }
   nav .links a { color: var(--muted); }
   nav .links a:hover { color: var(--amber); }
+  nav .links a.sponsor { color: #ff6fae; }
+  nav .links a.sponsor:hover { color: #ff9cc8; }
 
   /* Hero */
   .hero { padding: 64px 0 80px; background: radial-gradient(800px 500px at 50% 45%, rgba(255,176,32,.08), transparent 70%); }
@@ -187,6 +189,14 @@
   details[open] summary::before { background: var(--green); box-shadow: 0 0 10px var(--green); }
   details p { color: var(--muted); margin: 0; padding: 0 20px 18px 54px; }
 
+  /* Support */
+  .support { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
+  .support > * { min-width: 0; }
+  .support .plate { display: flex; flex-direction: column; }
+  .support .plate p { flex: 1; margin-bottom: 20px; }
+  .support .btn, .support .tag { align-self: flex-start; }
+  .btn.gh { color: #fff; background: linear-gradient(#ef5fa0, #db2777); border-color: #f68bbb; box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 4px 0 #831843, 0 0 26px rgba(236,72,153,.3); }
+
   footer { padding: 40px 0 80px; color: var(--dim); font-size: 14px; border-top: 1px solid #000; box-shadow: inset 0 1px 0 rgba(255,255,255,.04); }
   footer .wrap { display: flex; flex-wrap: wrap; gap: 14px 32px; justify-content: space-between; }
   footer a { color: var(--muted); } footer a:hover { color: var(--amber); }
@@ -201,6 +211,7 @@
     nav .links { display: none; }
     .grid3 { grid-template-columns: 1fr 1fr; }
     .split, .install { grid-template-columns: 1fr; gap: 44px; }
+    .support { grid-template-columns: 1fr; }
     .split.rev > :first-child { order: 2; }
   }
   @media (max-width: 600px) {
@@ -230,6 +241,7 @@
       <a href="#install">Install</a>
       <a href="#faq">FAQ</a>
       <a href="https://github.com/IvanBBaev/copilot-meter">GitHub</a>
+      <a class="sponsor" href="#support">&#9829; Sponsor</a>
     </div>
   </div>
 </nav>
@@ -490,9 +502,37 @@
   </div>
 </section>
 
+<section id="support">
+  <div class="wrap">
+    <div class="label cap">Fuel</div>
+    <h2>Support the project</h2>
+    <p class="sub">Copilot Spend Guard is free and open source, built and maintained in my own time. If it saves you money, a tip keeps it going: new features, fixes, and Windows and Linux support.</p>
+    <div class="support">
+      <div class="plate">
+        <span class="tag">preferred · one-off or monthly</span>
+        <h3>GitHub Sponsors</h3>
+        <p>One-off or recurring, with no platform fee taken out.</p>
+        <a class="btn gh" href="https://github.com/sponsors/IvanBBaev" target="_blank" rel="noopener">&#9829; Sponsor</a>
+      </div>
+      <div class="plate">
+        <span class="tag">one-off · PayPal</span>
+        <h3>Ko-fi</h3>
+        <p>Quick one-off support. Accepts PayPal, so it works without a GitHub account.</p>
+        <a class="btn" href="https://ko-fi.com/ivanbbaev" target="_blank" rel="noopener">&#9749; Ko-fi</a>
+      </div>
+      <div class="plate">
+        <span class="tag">no account · card</span>
+        <h3>Donatree</h3>
+        <p>A donation page that needs no account: card, PayPal and more.</p>
+        <a class="btn" href="https://donatr.ee/ivanbbaev/" target="_blank" rel="noopener">&#127873; Donate</a>
+      </div>
+    </div>
+  </div>
+</section>
+
 <footer>
   <div class="wrap">
-    <div>Copilot Spend Guard · <a href="https://github.com/IvanBBaev/copilot-meter/blob/main/LICENSE">GPL-3.0</a> · <a href="https://github.com/IvanBBaev/copilot-meter">Source</a> · <a href="https://github.com/IvanBBaev/copilot-meter/issues">Issues</a></div>
+    <div>Copilot Spend Guard · <a href="https://github.com/IvanBBaev/copilot-meter/blob/main/LICENSE">GPL-3.0</a> · <a href="https://github.com/IvanBBaev/copilot-meter">Source</a> · <a href="https://github.com/IvanBBaev/copilot-meter/issues">Issues</a> · <a href="https://github.com/sponsors/IvanBBaev">Sponsor</a> · <a href="https://ko-fi.com/ivanbbaev">Ko-fi</a> · <a href="https://donatr.ee/ivanbbaev/">Donate</a></div>
     <div>Not affiliated with GitHub or Microsoft. GitHub Copilot is a trademark of GitHub, Inc.</div>
   </div>
 </footer>

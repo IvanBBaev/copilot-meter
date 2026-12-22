@@ -113,6 +113,14 @@ git tag v0.4.0 && git push origin v0.4.0
 `vsce`, publishes to the VS Code Marketplace, Open VSX and npm when the `VSCE_PAT`, `OVSX_PAT`
 and `NPM_TOKEN` repository secrets are set, and attaches the `.vsix` files to a GitHub release.
 
+## Support
+
+Copilot Spend Guard is free and built in my own time. If it saves you money, a tip keeps it going:
+
+- **[GitHub Sponsors](https://github.com/sponsors/IvanBBaev)**: one-off or recurring, no platform fee (preferred).
+- **[Ko-fi](https://ko-fi.com/ivanbbaev)**: quick one-off support, also accepts PayPal.
+- **[Donatree](https://donatr.ee/ivanbbaev/)**: no-account donation page (card, PayPal and more).
+
 ## License
 
 [GPL-3.0](LICENSE)

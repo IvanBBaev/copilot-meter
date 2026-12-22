@@ -19,6 +19,9 @@
     "url": "https://github.com/IvanBBaev/copilot-meter/issues"
   },
   "homepage": "https://github.com/IvanBBaev/copilot-meter#readme",
+  "sponsor": {
+    "url": "https://github.com/sponsors/IvanBBaev"
+  },
   "keywords": [
     "copilot",
     "github copilot",
