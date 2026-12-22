@@ -1,0 +1,405 @@
+// @ts-check
+'use strict';
+
+/**
+ * What the status bar item, its tooltip and the four lamps show, as plain data. extension.js
+ * copies these models onto the VS Code items; nothing here requires the `vscode` module.
+ */
+
+const { num, int, usd, tokens, escapeMd, localTime } = require('./format');
+const { FOREVER_CREDITS, noOverrides } = require('./hook-state');
+
+// A session counts as live while its latest model call is this recent.
+const LIVE_WINDOW_MS = 2 * 60 * 1000;
+
+/** @typedef {import('./usage').Summary} Summary */
+/** @typedef {import('./usage').Status} Status */
+/** @typedef {import('./hook-lifecycle').HookStatus} HookStatus */
+/** @typedef {import('./hook-state').HookOverrides} HookOverrides */
+/** @typedef {'ok' | 'warning' | 'error' | 'live' | 'off' | ''} LampColor '' is the default foreground. */
+
+/**
+ * @typedef {Object} LampModel
+ * @property {string} icon Codicon or contributed icon id, without $( ).
+ * @property {LampColor} color
+ * @property {string} tooltip
+ * @property {string} label Screen reader text.
+ * @property {string} command
+ */
+
+/**
+ * @typedef {Object} HookProblem
+ * @property {'error' | 'warning'} level
+ * @property {string} text
+ * @property {'install' | 'update' | ''} fix
+ */
+
+/**
+ * The hook's state as the details view shows it.
+ * @typedef {Object} HookView
+ * @property {boolean} installed
+ * @property {'install' | 'update' | ''} fix
+ * @property {'ok' | 'warning' | 'error'} level
+ * @property {string} text
+ */
+
+const PERIOD_WORDS = {
+  month: 'this month',
+  week: 'in the last 7 days',
+  day: 'today',
+  hour: 'in the last hour',
+  session: 'in the live session',
+};
+
+/**
+ * @param {Summary} summary
+ * @param {number} [now] Epoch milliseconds.
+ */
+function isLive(summary, now = Date.now()) {
+  const last = summary.lastSession;
+  if (!last) return false;
+  const at = new Date(String(last.lastAt)).getTime();
+  return Number.isFinite(at) && now - at < LIVE_WINDOW_MS;
+}
+
+/**
+ * Credits per status-bar period.
+ * @param {Summary} summary
+ * @param {boolean} live
+ * @returns {Record<string, number>}
+ */
+function periodCredits(summary, live) {
+  return {
+    month: num(summary.monthCredits),
+    week: num(summary.weekCredits),
+    day: num(summary.dayCredits),
+    hour: num(summary.hourCredits),
+    session: live && summary.lastSession ? num(summary.lastSession.credits) : 0,
+  };
+}
+
+/**
+ * @param {Record<string, any>} cfg
+ * @returns {string} The second period, or '' when none is shown.
+ */
+function secondPeriod(cfg) {
+  return cfg.statusBarSecondPeriod !== 'none' && cfg.statusBarSecondPeriod !== cfg.statusBarPeriod ? String(cfg.statusBarSecondPeriod) : '';
+}
+
+/**
+ * Text of the main status bar item.
+ * @param {Summary} summary
+ * @param {Record<string, any>} cfg
+ * @param {boolean} live
+ */
+function statusText(summary, cfg, live) {
+  const by = periodCredits(summary, live);
+  const second = secondPeriod(cfg);
+  const pulse = live && cfg.showLiveIndicator && !cfg.statusBarLamps ? '$(pulse) ' : '';
+  const main = by[cfg.statusBarPeriod] ?? by.month;
+  return `${pulse}${second ? `${usd(by[second] ?? 0, cfg, true)} · ` : ''}${usd(main, cfg, true)}`;
+}
+
+/**
+ * Theme colour id of the item's background for a budget level.
+ * @param {Status} status
+ * @returns {string | undefined}
+ */
+function statusBackground(status) {
+  if (status.level === 'error') return 'statusBarItem.errorBackground';
+  if (status.level === 'warning') return 'statusBarItem.warningBackground';
+  return undefined;
+}
+
+/**
+ * Screen reader text of the main item.
+ * @param {Summary} summary
+ * @param {Status} status
+ * @param {Record<string, any>} cfg
+ * @param {boolean} live
+ */
+function statusLabel(summary, status, cfg, live) {
+  const by = periodCredits(summary, live);
+  const main = String(cfg.statusBarPeriod in by ? cfg.statusBarPeriod : 'month');
+  const second = secondPeriod(cfg);
+  const amounts = [`${usd(by[main], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (main)]}`];
+  if (second) amounts.unshift(`${usd(by[second], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (second)]}`);
+  const level = status.level === 'error' ? ', over the red limit' : status.level === 'warning' ? ', above the yellow limit' : '';
+  return `Copilot Spend Guard: ${amounts.join(', ')}. ${int(status.monthPct)} percent of the monthly budget used${level}.${live ? ' A Copilot CLI session is running.' : ''}`;
+}
+
+/**
+ * Markdown of the main item's tooltip (rendered with theme icons, untrusted).
+ * @param {Summary} summary
+ * @param {Status} status
+ * @param {Record<string, any>} cfg
+ * @param {boolean} live
+ */
+function tooltipMarkdown(summary, status, cfg, live) {
+  const last = summary.lastSession;
+  const budget = num(cfg.monthlyBudget);
+  const month = num(summary.monthCredits);
+  let md = `**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${int(budget)} credits/month\n\n`;
+  md += '| | Cost | Credits | |\n|---|---:|---:|---|\n';
+  md += `| Last hour | ${usd(summary.hourCredits, cfg)} | ${int(summary.hourCredits)} | burn rate per hour |\n`;
+  md += `| Today | ${usd(summary.dayCredits, cfg)} | ${int(summary.dayCredits)} | ${int(status.dayPct)}% of ${int(status.dayBudget)}/day |\n`;
+  md += `| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${int(summary.weekCredits)} | |\n`;
+  md += `| This month | ${usd(month, cfg)} | ${int(month)} | ${int(status.monthPct)}% of ${int(budget)} |\n`;
+  if (status.overBudgetCredits > 0) {
+    md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int(status.overBudgetCredits)} | above your included share |\n`;
+  } else {
+    md += `| Remaining | ${usd(budget - month, cfg)} | ${int(budget - month)} | this month |\n`;
+  }
+  md += `| Forecast | ${usd(status.forecastCredits, cfg)} | ${int(status.forecastCredits)} | at month end |\n`;
+  if (last) {
+    md += `| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${int(last.credits)} | ${int(last.calls)} calls |\n`;
+    md += `\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`;
+    if (last.effort === 'max') md += '\n\n$(warning) Max reasoning effort is the most expensive setting.';
+    const limit = num(cfg.warnContextTokens);
+    if (limit > 0 && num(last.contextTokens) >= limit) {
+      md += `\n\n$(warning) Context of ${tokens(last.contextTokens)} tokens is above your ${tokens(limit)} warning: every call in this session is expensive.`;
+    }
+  }
+  md += '\n\n_Click for all metrics_';
+  return md;
+}
+
+/**
+ * What stands between the hard-stop settings and a hook that enforces them, or null when nothing.
+ * @param {HookStatus | null} hook
+ * @param {string[]} otherHomes Other Copilot CLI homes with the hook installed.
+ * @param {string} copilotHome The home config.env is written to.
+ * @returns {HookProblem | null}
+ */
+function hookProblem(hook, otherHomes, copilotHome) {
+  if (!hook) return { level: 'error', text: 'The Copilot CLI hook could not be checked.', fix: '' };
+  if (hook.state === 'missing') {
+    const elsewhere = otherHomes.length
+      ? ` It is installed in ${otherHomes.join(', ')}, but settings are written to ${copilotHome} (copilotMeter.dbPath or COPILOT_HOME), so that copy runs on its defaults.`
+      : '';
+    return { level: 'error', text: `${hook.reason}${elsewhere}`, fix: 'install' };
+  }
+  if (hook.state === 'outdated') return { level: 'warning', text: hook.reason, fix: 'update' };
+  if (hook.state === 'failing') return { level: 'error', text: hook.reason, fix: '' };
+  if (otherHomes.length) {
+    return { level: 'warning', text: `The hook is also installed in ${otherHomes.join(', ')}, which gets no settings from VS Code (they are written to ${copilotHome}). Copilot CLI sessions that use that folder run on the hook's defaults.`, fix: '' };
+  }
+  return null;
+}
+
+/**
+ * @param {HookStatus | null} hook
+ * @param {HookProblem | null} problem
+ * @returns {HookView}
+ */
+function hookView(hook, problem) {
+  return {
+    installed: !!hook && hook.state !== 'missing',
+    fix: problem ? problem.fix : '',
+    level: problem ? problem.level : 'ok',
+    text: problem ? problem.text : hook ? hook.reason : '',
+  };
+}
+
+/**
+ * @typedef {Object} HardStopState
+ * @property {'off' | 'paused' | 'stopped' | 'reached' | 'allowed' | 'armed'} state
+ * @property {string[]} blocking Limits reached and not lifted: the hook blocks or asks.
+ * @property {string[]} allowed Limits reached but lifted by "Allow", with how far.
+ * @property {string} text
+ */
+
+/**
+ * The hard-stop state as the hook would decide it for the latest session: every limit on its own,
+ * each lifted only by its own override, a Stop held only while a limit still blocks.
+ * @param {{ cfg: Record<string, any>, summary: Summary, live: boolean, now?: number, pausedUntil?: number,
+ *   overrides?: HookOverrides, hookVersion?: number | string }} o now in epoch ms, pausedUntil in epoch seconds.
+ * @returns {HardStopState}
+ */
+function hardStopState(o) {
+  const { cfg, summary } = o;
+  const now = o.now ?? Date.now();
+  const ov = o.overrides || noOverrides();
+  if (!cfg.hardStopEnabled) return { state: 'off', blocking: [], allowed: [], text: 'Hard stops are off' };
+  const pausedUntil = num(o.pausedUntil);
+  if (pausedUntil * 1000 > now) {
+    return { state: 'paused', blocking: [], allowed: [], text: `Hard stops paused until ${new Date(pausedUntil * 1000).toLocaleTimeString()}` };
+  }
+  // A stopped session makes no more model calls, so it soon stops counting as live; it is still blocked.
+  const last = summary.lastSession && (o.live || ov.stopped) ? summary.lastSession : null;
+  /** @type {string[]} */
+  const blocking = [];
+  /** @type {string[]} */
+  const allowed = [];
+  /**
+   * @param {string} name
+   * @param {boolean} reached
+   * @param {boolean} lifted
+   * @param {string} how
+   */
+  const check = (name, reached, lifted, how) => {
+    if (!reached) return;
+    if (lifted) allowed.push(`${name}, allowed ${how}`);
+    else blocking.push(name);
+  };
+  /** @param {number | null} until @param {string} where @param {string} rest */
+  const until = (until, where, rest) => (until !== null && until >= FOREVER_CREDITS ? rest : `until ${usd(until, cfg)} ${where}`);
+
+  if (last) {
+    const credits = num(last.credits);
+    const limit = num(cfg.hardStopSessionCredits);
+    check('session', limit > 0 && credits >= limit, ov.session !== null && credits < ov.session, until(ov.session, 'in this session', 'for the rest of the session'));
+  }
+  const day = num(summary.dayCredits);
+  const dayLimit = num(cfg.hardStopDailyCredits);
+  check('daily', dayLimit > 0 && day >= dayLimit, ov.day !== null && day < ov.day, until(ov.day, 'today', 'for the rest of today'));
+  const month = num(summary.monthCredits);
+  const monthLimit = num(cfg.hardStopMonthlyCredits);
+  check('monthly', monthLimit > 0 && month >= monthLimit, ov.month !== null && month < ov.month, until(ov.month, 'this billing month', 'for the rest of this billing month'));
+  if (last) check('max effort', !!cfg.hardStopMaxEffort && last.effort === 'max', ov.effort, 'in this session');
+
+  const allowedText = allowed.length ? `Hard stop reached (${allowed.join('; ')})` : '';
+  if (blocking.length) {
+    const action = ov.stopped
+      ? 'you chose Stop, so Copilot CLI blocks tool calls in this session until you send it a new prompt'
+      : `Copilot CLI ${cfg.hardStopAskToContinue ? 'asks before' : 'blocks'} the next tool call`;
+    return {
+      state: ov.stopped ? 'stopped' : 'reached',
+      blocking,
+      allowed,
+      text: `Hard stop ${ov.stopped ? 'stopped the session' : 'reached'} (${blocking.join(', ')}): ${action}${allowed.length ? `. Lifted: ${allowed.join('; ')}` : ''}`,
+    };
+  }
+  if (allowed.length) return { state: 'allowed', blocking, allowed, text: allowedText };
+  return { state: 'armed', blocking, allowed, text: `Hard stops are armed (Copilot CLI hook version ${o.hookVersion ?? '?'})` };
+}
+
+/**
+ * The four lamps left of the amount.
+ * @param {{ summary: Summary, status: Status, cfg: Record<string, any>, live: boolean, now?: number, pausedUntil?: number,
+ *   hook: HookStatus | null, problem: HookProblem | null, overrides?: HookOverrides }} o
+ * @returns {{ budget: LampModel, effort: LampModel, stop: LampModel, live: LampModel }}
+ */
+function lampStates(o) {
+  const { summary, status, cfg, live, problem } = o;
+  const last = live ? summary.lastSession : null;
+  const details = 'copilotMeter.showDetails';
+
+  /** @type {LampColor} */
+  const budgetColor = status.level === 'error' ? 'error' : status.level === 'warning' ? 'warning' : 'ok';
+  const budgetTip = `Budget: ${int(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${int(status.dayPct)}% of today's share`;
+  const budgetWord = budgetColor === 'error' ? 'over the red limit' : budgetColor === 'warning' ? 'above the yellow limit' : 'within budget';
+
+  const costly = [];
+  if (last && last.effort === 'max') costly.push('reasoning effort is max, the most expensive setting');
+  const ctxLimit = num(cfg.warnContextTokens);
+  if (last && ctxLimit > 0 && num(last.contextTokens) >= ctxLimit) costly.push(`context is ${tokens(last.contextTokens)} tokens per call`);
+  const effortTip = costly.length ? `Live session: ${costly.join('; ')}` : 'No expensive settings in the live session';
+
+  const hs = hardStopState({ cfg, summary, live, now: o.now, pausedUntil: o.pausedUntil, overrides: o.overrides, hookVersion: o.hook ? o.hook.installedVersion : '?' });
+  // "Armed" only when a current, healthy hook is installed where config.env is written.
+  const stopProblem = cfg.hardStopEnabled ? problem : null;
+  const fixHint = stopProblem && stopProblem.fix ? ` Click to ${stopProblem.fix} the hook.` : '';
+  /** @type {LampColor} */
+  let stopColor;
+  let stopTip;
+  if (hs.state === 'off') {
+    stopColor = 'off';
+    stopTip = hs.text;
+  } else if (stopProblem && stopProblem.level === 'error') {
+    stopColor = 'error';
+    stopTip = `Hard stops are not enforced: ${stopProblem.text}${fixHint}`;
+  } else {
+    stopColor = hs.state === 'reached' || hs.state === 'stopped' ? 'error'
+      : stopProblem || hs.state === 'paused' || hs.state === 'allowed' ? 'warning' : '';
+    stopTip = stopProblem ? `${hs.text}. Warning: ${stopProblem.text}${fixHint}` : hs.text;
+  }
+  const stopWord = stopProblem && stopProblem.level === 'error' && hs.state !== 'off' ? 'not enforced' : hs.state;
+
+  const liveTip = last ? `Live session: ${usd(last.credits, cfg)} · ${int(last.calls)} calls` : 'No Copilot CLI session running';
+
+  return {
+    budget: { icon: 'spend-guard-dollar', color: budgetColor, tooltip: budgetTip, label: `Spend Guard budget lamp, ${budgetWord}. ${budgetTip}`, command: details },
+    effort: { icon: 'spend-guard-warning', color: costly.length ? 'warning' : 'off', tooltip: effortTip, label: `Spend Guard expensive settings lamp, ${costly.length ? 'on' : 'off'}. ${effortTip}`, command: details },
+    stop: {
+      icon: hs.state === 'paused' ? 'debug-pause' : 'spend-guard-stop',
+      color: stopColor,
+      tooltip: stopTip,
+      label: `Spend Guard hard stop lamp, ${stopWord}. ${stopTip}`,
+      command: stopProblem && stopProblem.fix ? 'copilotMeter.installHook' : details,
+    },
+    live: { icon: 'spend-guard-clock', color: last ? 'live' : 'off', tooltip: liveTip, label: `Spend Guard live session lamp, ${last ? 'on' : 'off'}. ${liveTip}`, command: details },
+  };
+}
+
+/**
+ * @typedef {Object} ItemModel
+ * @property {string} text
+ * @property {string} tooltip Markdown.
+ * @property {string} label Screen reader text.
+ * @property {string | undefined} background Theme colour id.
+ */
+
+/**
+ * The item when the Copilot CLI session store does not exist (yet).
+ * @param {string} dbPath
+ * @returns {ItemModel}
+ */
+function noStoreItem(dbPath) {
+  const tip = `Spend Guard has no Copilot CLI data yet. It reads ${dbPath}, which appears after your first Copilot CLI session. If your Copilot CLI home is elsewhere, set copilotMeter.dbPath.`;
+  return { text: '$(spend-guard-dollar) Set up', tooltip: escapeMd(tip), label: `Copilot Spend Guard: ${tip}`, background: undefined };
+}
+
+/**
+ * A short, actionable sentence for a failed read of the usage data.
+ * @param {unknown} err
+ */
+function explainError(err) {
+  const raw = String(err instanceof Error ? err.message : err ?? '');
+  if (/ENOENT/.test(raw) && /sqlite3/.test(raw)) return 'The sqlite3 command line tool was not found.';
+  if (/no such (table|column)/i.test(raw)) return 'The Copilot CLI session store has a layout this version does not know; a Copilot CLI update may have changed it.';
+  if (/database is locked|SQLITE_BUSY/i.test(raw)) return 'The Copilot CLI session store is busy; the next refresh tries again.';
+  if (/not a database|malformed|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(raw)) return 'The Copilot CLI session store is not a readable SQLite database.';
+  // Only the first line: sqlite errors can quote the statement that failed.
+  return raw.split('\n')[0].slice(0, 200) || 'Unknown error.';
+}
+
+/**
+ * The item after a failed refresh: the last good values stay, marked as stale.
+ * @param {(ItemModel & { at: number }) | null} lastGood
+ * @param {string} message From explainError.
+ * @param {number} [now] Epoch ms.
+ * @returns {ItemModel}
+ */
+function failedItem(lastGood, message, now = Date.now()) {
+  const when = new Date(now).toLocaleTimeString();
+  const head = `$(warning) **Could not read the usage data** at ${escapeMd(when)}: ${escapeMd(message)}`;
+  const log = '[Show log](command:copilotMeter.showLog)';
+  if (!lastGood) {
+    return { text: '$(warning) Spend Guard', tooltip: `${head}\n\n${log}`, label: `Copilot Spend Guard could not read the usage data: ${message}`, background: undefined };
+  }
+  const since = new Date(lastGood.at).toLocaleTimeString();
+  return {
+    text: `${lastGood.text} $(warning)`,
+    tooltip: `${head}\n\nShowing the values from ${escapeMd(since)}. ${log}\n\n---\n\n${lastGood.tooltip}`,
+    label: `${lastGood.label} These values are from ${since}; the last refresh failed: ${message}`,
+    background: lastGood.background,
+  };
+}
+
+module.exports = {
+  LIVE_WINDOW_MS,
+  isLive,
+  periodCredits,
+  statusText,
+  statusBackground,
+  statusLabel,
+  tooltipMarkdown,
+  hookProblem,
+  hookView,
+  hardStopState,
+  lampStates,
+  noStoreItem,
+  explainError,
+  failedItem,
+};

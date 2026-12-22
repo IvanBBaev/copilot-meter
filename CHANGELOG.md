@@ -13,6 +13,7 @@ dates are those of the first commit.
 
 ### Changed
 
+- Extension: the hard-stop lamp shows limits lifted by "Allow" ("allowed until $X") and a session held by Stop; the hover follows `warnContextTokens`; `defaultDetailsPeriod`, `importHistory` (off deletes history.db) and `dbPath` changes apply at once; a failed refresh keeps the last amount and logs to the "Copilot Spend Guard" output channel; the details view updates in place, has a stricter CSP, empty and error states and screen-reader labels; status and view logic moved to testable modules.
 - README rewritten for new users: requirements, install, what "budget" means, the status bar
   colours and lamps as they behave, hard stops, privacy, settings, command line and uninstall.
 - Landing page: install links point at GitHub Releases until the Marketplace and npm listings
