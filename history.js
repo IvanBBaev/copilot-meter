@@ -88,6 +88,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
     const file = path.join(stateDir, id, 'events.jsonl');
     if (knownSessions.has(id) || !fs.existsSync(file)) continue;
 
+    const sessionStart = out.length;
     let turn = -1;
     /** @type {string|null} */
     let effort = null;
@@ -144,7 +145,11 @@ async function importCliSessions(copilotDir, knownSessions, out) {
         default:
       }
     });
-    if (sessionCalls === 0) continue;
+    if (sessionCalls === 0) {
+      // Discard pending prompts until their session has usage to import.
+      out.length = sessionStart;
+      continue;
+    }
     out.push(insert('extra_sessions', {
       id,
       cwd: start.cwd || null,

@@ -60,3 +60,23 @@ test('live usage takes precedence over imported history without multiplying sess
   assert.equal((await buildHistory(opts)).cliSessions, 1);
   assert.deepEqual(await runQuery(dbPath, query, outPath), expected);
 });
+
+test('a session without usage leaves no orphaned prompt in the history database', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-incomplete-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const folder = path.join(dir, 'session-state', 'pending');
+  fs.mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, 'events.jsonl');
+  const timestamp = new Date().toISOString();
+  const opts = { dbPath: path.join(dir, 'store.db'), outPath: path.join(dir, 'history.db'),
+    copilotDir: dir, vscodeUserDir: dir };
+  fs.writeFileSync(file, JSON.stringify({ type: 'user.message', timestamp, data: { content: 'Pending' } }));
+  const query = 'SELECT user_message FROM extra_turns';
+  assert.equal((await buildHistory(opts)).cliSessions, 0);
+  assert.deepEqual(await runQuery(opts.outPath, query), []);
+
+  fs.appendFileSync(file, '\n' + JSON.stringify({ type: 'session.usage_record', timestamp,
+    data: { usage: { copilotUsage: { totalNanoAiu: 1e9 } } } }));
+  assert.equal((await buildHistory(opts)).cliSessions, 1);
+  assert.deepEqual(await runQuery(opts.outPath, query), [{ user_message: 'Pending' }]);
+});
