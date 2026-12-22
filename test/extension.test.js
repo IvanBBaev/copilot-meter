@@ -297,5 +297,24 @@ test('extension wiring', { skip: SKIP }, async (t) => {
     await setSettings({ usdPerCredit: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });
   });
 
+  await t.test('P4-13: a limit reset in VS Code Settings does not bring the 0.5.x limit back', async () => {
+    const day = () => (/^TOKEN_ALERT_HARD_STOP_DAY=(.*)$/m.exec(fs.readFileSync(lifecycle.hookPaths(home).config, 'utf8')) || [])[1];
+    // Earlier subtests copied this key; without an old value that is forgotten.
+    await setSettings({ hardStopDailyCredits: undefined, hardStopDailyUsd: undefined });
+    await setSettings({ hardStopEnabled: true, hardStopDailyCredits: 2000, hardStopDailyUsd: undefined });
+    assert.equal(day(), '2000', 'not copied yet: the old limit applies');
+    await setSettings({ hardStopDailyUsd: 20 });
+    assert.deepEqual(state.get('copiedSettings'), ['hardStopDailyCredits']);
+    await setSettings({ hardStopDailyUsd: -1 });
+    assert.equal(day(), '2000', 'an invalid value does not lift the limit');
+    // Typing 0 in the Settings editor removes the key.
+    await setSettings({ hardStopDailyUsd: undefined });
+    assert.equal(day(), '0');
+    await commands['copilotMeter.refresh']();
+    assert.equal(day(), '0');
+    await setSettings({ hardStopEnabled: false, hardStopDailyCredits: undefined });
+    assert.deepEqual(state.get('copiedSettings'), [], 'forgotten with the old value');
+  });
+
   for (const s of context.subscriptions) s.dispose();
 });

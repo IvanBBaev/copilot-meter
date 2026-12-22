@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { SETTINGS, LEGACY_SETTINGS, validateSetting } = require('../settings');
-const { deriveConfig, migrationUpdates, defaultValues } = require('../settings-migration');
+const { deriveConfig, migrationUpdates, copiedKeys, defaultValues } = require('../settings-migration');
 const { hookConfigText } = require('../hook-lifecycle');
 
 /** @param {Record<string, any>} [over] */
@@ -104,4 +104,10 @@ test('4.8: removed and replaced settings are deprecated in package.json and gone
     assert.ok(props[`copilotMeter.${key}`], `${key} stays a VS Code setting`);
   }
   for (const def of SETTINGS) assert.doesNotMatch(def.label, /AI credits, 0 = off/, `${def.key}: limits are typed in dollars`);
+});
+
+test('P4-13: copied keys are remembered while the old value exists; uncopied ones are not', () => {
+  assert.deepEqual(copiedKeys({ monthlyBudget: 2500, includedCredits: 2500, hardStopDailyCredits: 100, hardStopMonthlyCredits: 9e9 }, []), ['monthlyBudget']);
+  assert.deepEqual(copiedKeys({ hardStopDailyCredits: 100 }, ['hardStopDailyCredits', 'monthlyBudget']), ['hardStopDailyCredits']);
+  assert.deepEqual(copiedKeys({ hardStopDailyCredits: 100, hardStopDailyUsd: -1 }, []), []);
 });

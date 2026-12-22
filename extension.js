@@ -14,7 +14,7 @@ const { runQuery, getSummary, getDetails, computeStatus, toBudget, PERIOD_LABELS
 const { getComparison } = require('./compare');
 const { buildHistory } = require('./history');
 const { ALL_SETTINGS, LEGACY_SETTINGS, validateSetting, reconcileSettings } = require('./settings');
-const { deriveConfig, migrationUpdates } = require('./settings-migration');
+const { deriveConfig, migrationUpdates, copiedKeys } = require('./settings-migration');
 const onboarding = require('./onboarding');
 const quickpick = require('./quickpick');
 const lifecycle = require('./hook-lifecycle');
@@ -37,9 +37,10 @@ const { createSessionCommand } = require('./session-view');
 /**
  * Reads only the user (global) value of every setting. Workspace values are ignored even where
  * VS Code would apply them, so a repository cannot change budgets, hard stops or the data path.
+ * @param {readonly string[]} [copied] 0.5.x keys already copied to their replacement; they are ignored.
  * @returns {Config}
  */
-function readConfig() {
+function readConfig(copied = []) {
   const c = vscode.workspace.getConfiguration('copilotMeter');
   /** @type {Record<string, any>} */
   const values = {};
@@ -54,7 +55,12 @@ function readConfig() {
   }
   reconcileSettings(values);
   // Budget and hard-stop limits are stored in dollars; the credit values used downstream are derived.
-  deriveConfig(values, userSet, legacyValues(c));
+  const legacy = legacyValues(c);
+  for (const def of LEGACY_SETTINGS) {
+    // Only a removed replacement means "back to the default"; an invalid one must not lift a limit.
+    if (copied.includes(def.key) && c.inspect(def.replacedBy)?.globalValue === undefined) delete legacy[def.key];
+  }
+  deriveConfig(values, userSet, legacy);
   const fallback = path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
   let db = values.dbPath ? String(values.dbPath) : fallback;
   if (db === '~' || db.startsWith('~/')) db = path.join(os.homedir(), db.slice(1));
@@ -112,7 +118,13 @@ function activate(context) {
     return;
   }
   const log = vscode.window.createOutputChannel('Copilot Spend Guard', { log: true });
-  let cfg = readConfig();
+  const COPIED_KEY = 'copiedSettings';
+  /** @returns {string[]} */
+  const copied = () => {
+    const v = /** @type {unknown} */ (context.globalState.get(COPIED_KEY));
+    return Array.isArray(v) ? v.map(String) : [];
+  };
+  let cfg = readConfig(copied());
   const item = createItem();
   const lamps = createLamps();
   /** @type {NodeJS.Timeout | undefined} */
@@ -193,7 +205,7 @@ function activate(context) {
     const home = copilotHome();
     try {
       // Re-read: this window may not have seen the latest settings change yet.
-      const current = periodic ? readConfig() : cfg;
+      const current = periodic ? readConfig(copied()) : cfg;
       if (periodic && !hookConfigNeedsRepair(lifecycle.hookPaths(home).config, current)) return;
       lifecycle.writeHookConfigFile(home, lifecycle.hookConfigText(current, pausedUntil()));
     } catch (err) {
@@ -380,15 +392,31 @@ function activate(context) {
   /** Copies the 0.5.x credit settings to their dollar replacements and clears dropped ones (4.2, 4.8). */
   async function migrateSettings() {
     const c = vscode.workspace.getConfiguration('copilotMeter');
+    const user = migrationInput();
+    for (const def of LEGACY_SETTINGS) if (copied().includes(def.key) && user[def.replacedBy] === undefined) delete user[def.key];
+    const updates = migrationUpdates(user, cfg.usdPerCredit);
+    for (const u of updates) await c.update(u.key, u.value, vscode.ConfigurationTarget.Global);
+    if (updates.length) log.info(`Copied settings of an earlier version: ${updates.map((u) => `${u.key}${u.value === undefined ? ' (removed)' : ` = ${u.value}`}`).join(', ')}`);
+    await noteCopied();
+  }
+
+  /** Records which 0.5.x settings have a replacement, so they do not apply again when that is reset. */
+  async function noteCopied() {
+    const before = copied();
+    const now = copiedKeys(migrationInput(), before);
+    if (now.join() !== before.join()) await context.globalState.update(COPIED_KEY, now);
+  }
+
+  /** User values of the 0.5.x settings and their replacements. */
+  function migrationInput() {
+    const c = vscode.workspace.getConfiguration('copilotMeter');
     /** @type {Record<string, unknown>} */
     const user = {};
     for (const key of LEGACY_SETTINGS.flatMap((d) => [d.key, d.replacedBy]).filter(Boolean)) {
       const info = c.inspect(key);
       if (info && info.globalValue !== undefined) user[key] = info.globalValue;
     }
-    const updates = migrationUpdates(user, cfg.usdPerCredit);
-    for (const u of updates) await c.update(u.key, u.value, vscode.ConfigurationTarget.Global);
-    if (updates.length) log.info(`Copied settings of an earlier version: ${updates.map((u) => `${u.key}${u.value === undefined ? ' (removed)' : ` = ${u.value}`}`).join(', ')}`);
+    return user;
   }
 
   /**
@@ -620,10 +648,12 @@ function activate(context) {
    * @param {boolean} live
    */
   function showAlerts(summary, st, live) {
-    if (vscode.window.state && !vscode.window.state.focused) return;
     let notices;
     try {
       const stateDir = hook && hook.working && hook.home === copilotHome() ? lifecycle.hookPaths(copilotHome()).state : '';
+      // Before the focus check: the hook's marker is gone once the session has ended.
+      alerts.noteHookEffort(alertDir, stateDir, summary, cfg, live);
+      if (vscode.window.state && !vscode.window.state.focused) return;
       notices = alerts.collect({ dir: alertDir, stateDir, summary, status: st, cfg, live, pausedUntil: pausedUntil(), grace: alertGrace });
     } catch (err) {
       logError('Could not check the alerts', err);
@@ -813,7 +843,8 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
       const prev = cfg;
-      cfg = readConfig();
+      cfg = readConfig(copied());
+      noteCopied().catch((err) => logError('Could not record the copied settings', err));
       if (cfg.defaultDetailsPeriod !== prev.defaultDetailsPeriod) panelPeriod = cfg.defaultDetailsPeriod;
       const storeChanged = cfg.dbPath !== prev.dbPath;
       // Values from another store, or from before the budget changed, must not come back on a failure.
@@ -838,7 +869,7 @@ function activate(context) {
       }
       renderSafe();
       // An open session panel follows hidePrompts and the price too.
-      showSession.update().catch((err) => logError('Could not update the session view', err));
+      if (prev.hidePrompts !== cfg.hidePrompts || prev.usdPerCredit !== cfg.usdPerCredit || storeChanged) showSession.update().catch((err) => logError('Could not update the session view', err));
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
     { dispose: () => {

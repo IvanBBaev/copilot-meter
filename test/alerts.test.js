@@ -184,6 +184,12 @@ test('P4-5: the max-effort notice the hook showed does not come back after the s
   fs.writeFileSync(path.join(state, 'max-sess-1'), '');
   assert.deepEqual(alerts.collect(a), []);
   fs.rmSync(path.join(state, 'max-sess-1'));
+  // An unfocused window only notes it (extension.js); the alert must not follow either.
+  const b = /** @type {any} */ (input({ stateDir: state, cfg: { ...cfg, notifyThresholds: false, warnContextTokens: 0 } }));
+  fs.writeFileSync(path.join(state, 'max-sess-1'), '');
+  alerts.noteHookEffort(b.dir, state, b.summary, b.cfg, true);
+  fs.rmSync(path.join(state, 'max-sess-1'));
+  for (const s of [5, 100]) assert.deepEqual(alerts.collect({ ...b, now: new Date(NOW.getTime() + s * 1000) }), []);
   for (const s of [30, 95, 125]) assert.deepEqual(alerts.collect({ ...a, now: new Date(NOW.getTime() + s * 1000) }), []);
 });
 

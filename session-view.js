@@ -287,6 +287,8 @@ function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = ()
   /** @type {import('vscode').WebviewPanel | undefined} */
   let panel;
   let currentId = '';
+  /** Only the latest render may write: an earlier, slower one read older settings. */
+  let renders = 0;
   /** @param {unknown} err */
   const message = (err) => String(err instanceof Error ? err.message : err).split('\n')[0].slice(0, 300);
 
@@ -313,16 +315,17 @@ function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = ()
     const p = panel;
     const id = currentId;
     if (!p) return;
+    const turn = ++renders;
     const cfg = getConfig();
     p.title = `Session ${id.slice(0, 8)}`;
     p.webview.html = sessionHtml({ cfg, loading: true, sessionId: id });
     try {
       const drill = await analytics.getSessionDrill(cfg.dbPath, id, { historyPath: getHistoryPath(), copilotDir: path.dirname(cfg.dbPath) });
-      if (panel !== p || currentId !== id) return;
+      if (panel !== p || turn !== renders) return;
       p.webview.html = sessionHtml({ cfg, drill });
     } catch (err) {
       logError('Could not read the session', err);
-      if (panel === p && currentId === id) p.webview.html = sessionHtml({ cfg, error: message(err) });
+      if (panel === p && turn === renders) p.webview.html = sessionHtml({ cfg, error: message(err) });
     }
   }
 

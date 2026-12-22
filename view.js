@@ -995,7 +995,7 @@ const SCRIPT = `
 
   // A selector that finds the focused control again after its part of the page was replaced.
   const focusSelector = (el) => {
-    if (!el || !(byId('data').contains(el) || byId('header').contains(el))) return '';
+    if (!el || !['data', 'header', 'pause'].some((id) => byId(id) && byId(id).contains(el))) return '';
     if (el.id) return '#' + CSS.escape(el.id);
     if (el.tagName === 'SUMMARY' && el.parentElement.id) return '#' + CSS.escape(el.parentElement.id) + ' > summary';
     const attrs = ['data-period', 'data-action', 'data-pause', 'data-hook', 'data-set-filter', 'data-scope'].filter((a) => el.hasAttribute(a));
@@ -1014,14 +1014,14 @@ const SCRIPT = `
       byId('data').innerHTML = m.data;
       applyOpen();
       applyFilter();
-      const again = keep ? document.querySelector(keep) : null;
-      if (again) {
-        again.focus();
-        if (caret && again instanceof HTMLInputElement) try { again.setSelectionRange(caret[0], caret[1]); } catch (err) { /* not a text input */ }
-      }
       const pause = byId('pause');
       if (pause) pause.innerHTML = m.pause;
       document.querySelectorAll('.hookwarn-slot').forEach((el) => { el.innerHTML = m.hookWarn; });
+      const again = keep ? document.querySelector(keep) : null;
+      if (again) {
+        again.focus({ preventScroll: true });
+        if (caret && again instanceof HTMLInputElement) try { again.setSelectionRange(caret[0], caret[1]); } catch (err) { /* not a text input */ }
+      }
       // The control being edited keeps what the user is typing.
       settings.querySelectorAll('[data-key]').forEach((el) => {
         const key = el.dataset.key;

@@ -192,8 +192,11 @@ test('P4-10: exports hold folder names, never paths or the user name', () => {
   assert.equal(ex.folderName('C:\\Users\\jane.doe\\'), '~');
   assert.equal(ex.folderName('C:\\src\\app'), 'app');
   assert.equal(ex.folderName('org/repo'), 'org/repo');
+  for (const p of ['c:\\users\\jane', '/users/jane', '/c/Users/jane', '/mnt/c/Users/jane', '\\\\srv\\home\\jane', '/Volumes/Data/Users/jane', 'vscode-remote://ssh-remote+box/home/jane']) assert.equal(ex.folderName(p), '~', p);
+  assert.equal(ex.folderName('vscode-remote://ssh-remote+box/home/jane/x'), 'x');
+  assert.equal(ex.hideHomes('see /Users/jane/x, C:\\Users\\jane\\y and /mnt/c/users/jane; https://x.com/home/page'), 'see ~/x, ~\\y and ~; https://x.com/home/page');
   assert.equal(ex.folderName(null), '');
-  const d = { ...details, byRepo: [{ repo: '/Users/jane.doe/secret-client', sessions: 1, calls: 1, credits: 1 }], topSessions: [{ id: 's', cwd: '/Users/jane.doe', calls: 1, credits: 1 }], vscode: { byWorkspace: [{ workspace: '/Users/jane.doe/w' }] } };
+  const d = { ...details, byRepo: [{ repo: '/Users/jane.doe/secret-client', sessions: 1, calls: 1, credits: 1 }], topPrompts: [{ sid: 's', turn: 1, prompt: 'read /Users/jane.doe/x', calls: 1, credits: 1 }], topSessions: [{ id: 's', cwd: '/Users/jane.doe', summary: 'in /Users/jane.doe/y', calls: 1, credits: 1 }], vscode: { byWorkspace: [{ workspace: '/Users/jane.doe/w' }] } };
   for (const includePrompts of [false, true]) {
     const ctx = { title: 't', label: 'l', range, cfg, includePrompts, now: NOW };
     for (const out of [ex.toJson(d, ctx), ex.markdownReport(d, ctx)]) assert.doesNotMatch(out, /jane\.doe|Users/);

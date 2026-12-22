@@ -148,20 +148,32 @@ function callsCsv(rows, cfg) {
 
 // ---------------------------------------------------------------- JSON
 
+/** A home folder inside a text: /Users/x, /home/x, C:\Users\x, /mnt/c/Users/x, any letter case. */
+const HOME_IN_TEXT = /(?<![\w.-])(?:[A-Za-z]:|\/mnt\/[a-z]|\/[a-z])?[/\\](?:Users|home)[/\\][^/\\\s"'`<>|:;,)\]]+/gi;
+
 /**
- * The last part of a folder path, so an export does not reveal where it is or the user name; a home
- * folder becomes "~". Repository names ("owner/name") are returned as they are.
+ * Text with home folders shortened to "~", so a prompt excerpt does not name the user.
+ * @param {unknown} v
+ */
+function hideHomes(v) {
+  return String(v ?? '').split(os.homedir()).join('~').replace(HOME_IN_TEXT, '~');
+}
+
+/**
+ * The last part of a folder path or URI, so an export does not reveal where it is or the user name;
+ * a home folder becomes "~". Repository names ("owner/name") are returned as they are.
  * @param {unknown} v
  */
 function folderName(v) {
   const s = String(v ?? '');
-  if (!/^(?:[/\\~]|[A-Za-z]:[/\\])/.test(s)) return s;
-  if (s === os.homedir() || /^(?:[A-Za-z]:)?[/\\](?:Users|home)[/\\][^/\\]+[/\\]?$/.test(s)) return '~';
-  return s.split(/[/\\]+/).filter(Boolean).pop() || s;
+  if (!/^(?:[/\\~]|[A-Za-z]:[/\\]|[A-Za-z][\w+.-]*:\/\/)/.test(s)) return s;
+  const parts = s.split(/[/\\]+/).filter(Boolean);
+  if (s === os.homedir() || /^(?:users|home)$/i.test(parts[parts.length - 2] || '')) return '~';
+  return parts.pop() || s;
 }
 
 /**
- * Shortens every folder path in a Details-like object, in place.
+ * Shortens every folder path in a Details-like object, and the home folders in its texts, in place.
  * @param {any} v
  * @returns {any}
  */
@@ -169,6 +181,7 @@ function foldersOnly(v) {
   if (!v || typeof v !== 'object') return v;
   for (const [k, x] of Object.entries(v)) {
     if (typeof x === 'string' && ['repo', 'cwd', 'workspace'].includes(k)) v[k] = folderName(x);
+    else if (typeof x === 'string' && ['prompt', 'summary'].includes(k)) v[k] = hideHomes(x);
     else foldersOnly(x);
   }
   return v;
@@ -291,7 +304,7 @@ function markdownReport(d, ctx) {
     ['Session', 'Folder', ...(withText ? ['Summary'] : []), '#Calls', '#Cost', 'Last call (UTC)'],
     list('topSessions').map((r) => [
       mdCell(r.id), mdCell(folderName(r.cwd)),
-      ...(withText ? [mdCell(String(r.summary || '').slice(0, 110))] : []),
+      ...(withText ? [mdCell(hideHomes(r.summary).slice(0, 110))] : []),
       n(r.calls), $(r.credits), mdCell(String(r.lastAt || '').slice(0, 16).replace('T', ' ')),
     ])
   ));
@@ -299,7 +312,7 @@ function markdownReport(d, ctx) {
   if (!withText) out.push('Prompt text is not included in this export.\n');
   out.push(mdTable(
     ['Session', '#Turn', ...(withText ? ['Prompt'] : []), '#Calls', '#Cost'],
-    list('topPrompts').map((r) => [mdCell(r.sid), n(r.turn), ...(withText ? [mdCell(String(r.prompt || '').slice(0, 160))] : []), n(r.calls), $(r.credits)])
+    list('topPrompts').map((r) => [mdCell(r.sid), n(r.turn), ...(withText ? [mdCell(hideHomes(r.prompt).slice(0, 160))] : []), n(r.calls), $(r.credits)])
   ));
 
   out.push('## Daily\n');
@@ -508,6 +521,6 @@ async function exportCommand(vscode, deps) {
 }
 
 module.exports = {
-  CALL_COLUMNS, periodRange, cycleRange, rangeLabel, rangeSql, csvCell, toCsv, callsCsv, folderName, sanitizeDetails, toJson,
+  CALL_COLUMNS, periodRange, cycleRange, rangeLabel, rangeSql, csvCell, toCsv, callsCsv, folderName, hideHomes, sanitizeDetails, toJson,
   mdCell, mdTable, markdownReport, defaultFileName, queryCalls, queryRange, exportCommand,
 };

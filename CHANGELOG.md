@@ -24,6 +24,7 @@ dates are those of the first commit.
 - Upgrading copies the credit limits of 0.5.x to the dollar settings and keeps the old keys, so a window or
   machine still on 0.5.x does not switch hard stops off. The hook's config is repaired when its limits are looser
   than the settings, and the price per credit must be above 0.
+  Reload or close every VS Code window after updating: a window still on 0.5.x keeps writing its old limits.
 - Exports contain folder names instead of full paths.
 - CLI: `report --period`, `--by`, `--since` and `--verbose` (`--json` no longer prints the last
   session's summary or working directory without it), `doctor` and `watch [--interval N]`.

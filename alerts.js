@@ -391,6 +391,20 @@ function migrateLegacy(dir, entries, now, cycleStartDay, budget) {
  */
 
 /**
+ * Remembers that the hook has shown its max-effort notice. The hook deletes its own marker when the
+ * session ends, while VS Code still counts the session as live. Runs in unfocused windows too.
+ * @param {string} dir
+ * @param {string} stateDir
+ * @param {import('./usage').Summary} summary
+ * @param {Record<string, any>} cfg
+ * @param {boolean} live
+ */
+function noteHookEffort(dir, stateDir, summary, cfg, live) {
+  const sid = summary.lastSession ? String(summary.lastSession.id) : '';
+  if (live && stateDir && cfg.hookMaxEffortNotice !== false && hookNotifiedEffort(stateDir, sid)) claim(dir, `effort-${sid}`);
+}
+
+/**
  * Everything due now, each already claimed for this window. The caller only shows them.
  * @param {CollectInput} input
  * @returns {Notice[]}
@@ -405,6 +419,7 @@ function collect(input) {
   /** @type {Notice[]} */
   const out = [];
   prune(dir, now);
+  noteHookEffort(dir, stateDir, summary, cfg, input.live);
 
   if (cfg.notifyThresholds) {
     const hookBudget = !!stateDir && cfg.hookPopups !== false;
@@ -432,9 +447,7 @@ function collect(input) {
       const hookEffort = !!stateDir && cfg.hookMaxEffortNotice !== false;
       const key = `effort-${sid}`;
       const hookSaid = hookEffort && hookNotifiedEffort(stateDir, sid);
-      // The hook deletes its marker when the session ends, while VS Code still counts it as live.
-      if (hookSaid) claim(dir, key);
-      else if ((!hookEffort || grace.due(key, ms, graceMs)) && claim(dir, key)) {
+      if (!hookSaid && (!hookEffort || grace.due(key, ms, graceMs)) && claim(dir, key)) {
         out.push({ kind: 'effort', text: `${PRODUCT}: this Copilot CLI session runs on reasoning effort "max", the most expensive setting. /model switches to High or Auto.`, actions: [ACTION_DETAILS] });
       }
     }
@@ -449,5 +462,5 @@ function collect(input) {
 module.exports = {
   PRODUCT, MONTH_STEPS, DAY_STEPS, ACTION_DETAILS, ACTION_PAUSE, ACTION_SNOOZE,
   monthLevel, dayLevel, decideBudgetAlert, budgetActions, budgetMessage, Grace,
-  readHookLevels, hookNotifiedEffort, shownLevels, claim, isSnoozed, snoozeToday, prune, migrateLegacy, collect,
+  readHookLevels, hookNotifiedEffort, noteHookEffort, shownLevels, claim, isSnoozed, snoozeToday, prune, migrateLegacy, collect,
 };

@@ -334,6 +334,11 @@ test('copilotMeter.showSession: argument, quick pick, hardened panel, package.js
   await show.update();
   assert.doesNotMatch(panel.html, /second prompt/, 'P4-9: an open panel follows hidePrompts');
   hidePrompts = false;
+  const slow = show.update();
+  hidePrompts = true;
+  await Promise.all([slow, show.update()]);
+  assert.doesNotMatch(panel.html, /second prompt/, 'P4-15: an earlier render does not overwrite a later one');
+  hidePrompts = false;
 
   await show({ sessionId: S2 });
   assert.equal(panel.revealed, 1, 'the panel is reused');

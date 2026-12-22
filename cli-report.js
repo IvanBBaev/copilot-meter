@@ -378,7 +378,7 @@ function formatSummary(summary, budget) {
   ];
   const last = summary.lastSession;
   if (last) {
-    lines.push(`Last session ${usd(last.credits, budget).padStart(11)}  ${int(last.calls)} calls · ${last.model || '?'} · effort ${last.effort || '-'} · ${new Date(last.lastAt).toLocaleString()}`);
+    lines.push(`Last session ${usd(last.credits, budget).padStart(11)}  ${int(last.calls)} calls · ${clip(String(last.model || '?'), 60)} · effort ${clip(String(last.effort || '-'), 20)} · ${new Date(last.lastAt).toLocaleString()}`);
   }
   return lines.join('\n');
 }

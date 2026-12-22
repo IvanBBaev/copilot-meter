@@ -8,8 +8,9 @@
  * config.env) keeps working in credits: deriveConfig adds the credit values to the configuration
  * once, at the boundary where settings are read.
  *
- * The 0.5.x credit settings are copied by migrationUpdates and honoured while their replacement is
- * unset. They are not deleted in this release: a window still running 0.5.x, a synced machine or a
+ * The 0.5.x credit settings are copied by migrationUpdates and honoured only until then: once a key
+ * has been copied (copiedKeys) it is ignored, because VS Code removes a setting that is put back to
+ * its default, and a limit turned off that way must not return. The old keys are not deleted in this release: a window still running 0.5.x, a synced machine or a
  * downgrade reads them, and would write limits of 0 (hard stops off) for the hook if they were gone.
  */
 
@@ -105,6 +106,19 @@ function migrationUpdates(user, usdPerCredit) {
 }
 
 /**
+ * The 0.5.x keys that need no more attention: their replacement holds a valid value, or did before.
+ * A key without an old value is dropped from the list, so a later downgrade starts afresh.
+ * @param {Record<string, unknown>} user User values of the legacy and the new keys, by key.
+ * @param {readonly string[]} before The keys recorded so far.
+ * @returns {string[]}
+ */
+function copiedKeys(user, before) {
+  return [['includedCredits', 'monthlyBudget'], ...LIMITS]
+    .filter(([key, old]) => user[old] !== undefined && (before.includes(old) || isSet(key, user[key])))
+    .map(([, old]) => old);
+}
+
+/**
  * Every setting at its default, with the derived credit values: the configuration of a new user.
  * @returns {Record<string, any>}
  */
@@ -113,4 +127,4 @@ function defaultValues() {
   return deriveConfig(Object.fromEntries(ALL_SETTINGS.map((d) => [d.key, d.default])), new Set(), {});
 }
 
-module.exports = { LIMITS, deriveConfig, migrationUpdates, usdToCredits, defaultValues };
+module.exports = { LIMITS, deriveConfig, migrationUpdates, copiedKeys, usdToCredits, defaultValues };
