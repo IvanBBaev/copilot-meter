@@ -92,7 +92,7 @@ fi
 # created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"), so bounds are built the same way.
 # Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
 shift_days=$(( CYCLE_DAY - 1 ))
-read -r month_cr day_cr sess_cr sess_calls day_calls effort < <(
+read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano effort < <(
   sqlite3 -separator ' ' -readonly "file:$DB?mode=ro" "
     WITH b AS (
       SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
@@ -104,6 +104,8 @@ read -r month_cr day_cr sess_cr sess_calls day_calls effort < <(
       printf('%.2f', COALESCE((SELECT SUM(total_nano_aiu) FROM assistant_usage_events WHERE session_id = '$session_id'), 0) / 1e9),
       (SELECT COUNT(*) FROM assistant_usage_events WHERE session_id = '$session_id'),
       COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0),
+      COALESCE(SUM(e.total_nano_aiu), 0),
+      COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0),
       COALESCE((SELECT NULLIF(reasoning_effort, '') FROM assistant_usage_events
                 WHERE session_id = '$session_id' ORDER BY id DESC LIMIT 1), '-')
     FROM assistant_usage_events e, b
@@ -217,9 +219,18 @@ if [ "$EVENT" = "preToolUse" ]; then
   deny "$HARD_STOP_HOLD_SEC"
 fi
 
-day_budget=$(awk -v m="$MONTHLY_BUDGET" -v w="$WORKDAYS" 'BEGIN { printf "%.0f", m / w }')
-month_pct=$(calc "$month_cr * 100 / $MONTHLY_BUDGET")
-day_pct=$(calc "$day_cr * 100 / $day_budget")
+# Keep fractional budgets for comparisons. Only round the displayed budget.
+read -r day_budget month_pct day_pct < <(
+  LC_ALL=C awk -v m="$MONTHLY_BUDGET" -v w="$WORKDAYS" -v month="$month_nano" -v day="$day_nano" '
+    BEGIN {
+      if (m <= 0 || w <= 0) { print "0 0 0"; exit }
+      budget = sprintf("%.4f", m / w)
+      sub(/0+$/, "", budget)
+      sub(/[.]$/, "", budget)
+      per_percent = m * 1e9 / 100
+      print budget, int(month / per_percent), int(day * w / per_percent)
+    }'
+)
 
 # Linear projection of this billing month's spend to its end.
 cycle_key=$(date -v-"${shift_days}"d +%Y-%m)

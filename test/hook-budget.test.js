@@ -1,0 +1,65 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+// The hook relies on BSD date and the system SQLite CLI on macOS.
+const options = { skip: process.platform !== 'darwin' };
+
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {number} nanoCredits
+ * @param {string} monthly
+ * @param {string} workdays
+ */
+function fixture(t, nanoCredits, monthly, workdays) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-meter-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hook = path.join(dir, 'token-alert.sh');
+  fs.copyFileSync(path.join(__dirname, '../hook/token-alert.sh'), hook);
+  execFileSync('sqlite3', [path.join(dir, 'session-store.db'), `
+    CREATE TABLE assistant_usage_events(id, session_id, created_at, total_nano_aiu, reasoning_effort);
+    INSERT INTO assistant_usage_events VALUES (1, 'sample', strftime('%Y-%m-%dT%H:%M:%SZ','now'), ${nanoCredits}, 'low');
+  `]);
+  const env = {
+    PATH: '/usr/bin:/bin', HOME: dir, COPILOT_HOME: dir, TOKEN_ALERT_POPUPS: '0',
+    TOKEN_ALERT_MONTHLY_BUDGET: monthly, TOKEN_ALERT_WORKDAYS: workdays,
+  };
+  return {
+    /** @param {string} event */
+    run: (event) => execFileSync('bash', [hook, event], { env, input: '{}', encoding: 'utf8' }),
+    log: path.join(dir, 'state', 'alerts.log'),
+  };
+}
+
+test('the daily budget can be less than one credit', options, (t) => {
+  const hook = fixture(t, 50000000, '1', '20');
+  assert.match(hook.run('report'), /100% of daily budget 0\.05,/);
+  hook.run('postToolUse');
+  assert.match(fs.readFileSync(hook.log, 'utf8'), /day 100% reached/);
+});
+
+test('rounding must not trigger the daily warning early', options, (t) => {
+  const hook = fixture(t, 90000000000, '1900', '21');
+  hook.run('postToolUse');
+  assert.equal(fs.existsSync(hook.log), false);
+});
+
+test('one nano-credit below the daily limit does not trigger an alert', options, (t) => {
+  const hook = fixture(t, 49999999, '1', '20');
+  hook.run('postToolUse');
+  assert.equal(fs.existsSync(hook.log), false);
+});
+
+test('the first monthly warning starts at exactly half the budget', options, (t) => {
+  const below = fixture(t, 499999999, '1', '1');
+  below.run('postToolUse');
+  assert.equal(fs.existsSync(below.log), false);
+  const half = fixture(t, 500000000, '1', '1');
+  half.run('postToolUse');
+  assert.match(fs.readFileSync(half.log, 'utf8'), /month 50% reached/);
+});
