@@ -76,8 +76,8 @@ Settings -> Rules -> Rulesets:
   updates, restrict deletions, block force pushes; bypass list: Repository admin. A release tag can then
   only be created by you and can never be moved or deleted (v0.4.0 was re-tagged four times).
 - **Branch `main`** (new branch ruleset, target the default branch): restrict deletions, block force pushes,
-  require a pull request before merging (0 approvals is fine for a single maintainer); once a CI workflow
-  for pull requests exists, also require its status checks. The workflow refuses to publish a tag whose
+  require a pull request before merging (0 approvals is fine for a single maintainer), and require the
+  status checks of the CI workflow (`.github/workflows/ci.yml`). The workflow refuses to publish a tag whose
   commit is not on `origin/main`, so this is what makes "on main" mean "reviewed".
 
 ### 3. Visual Studio Marketplace: trusted publishing
@@ -95,7 +95,7 @@ Trusted Publishing -> Create:
 
 The policy belongs to the publisher. The documentation does not say whether it also works for the very
 first publish of an extension that does not exist yet. If the first `marketplace` job fails with an
-authentication error, upload the two VSIX files from the run's `release-dist` artifact by hand
+authentication error, upload the VSIX file from the run's `release-dist` artifact by hand
 (publisher management -> New extension -> Visual Studio Code), then re-run the job: `--skip-duplicate`
 turns it green, and later releases go through OIDC. Use `VSCE_PAT` only as a last resort before
 2027-01-27.
@@ -142,9 +142,13 @@ not re-run them. The first registry release is a new version.
 
 ## Release procedure
 
-1. On a branch: bump `version` in `package.json`, add the `CHANGELOG.md` entry, open a pull request and
-   merge it into `main`.
-2. Optional but recommended: run a dry run on `main` (below) and look at the VSIX files.
+1. On a branch: bump `version` in `package.json`, move the **Unreleased** entries in `CHANGELOG.md` under
+   the new version with its date, update the compare links at the end of that file, open a pull request
+   and merge it into `main`.
+2. Run a dry run on `main` (below) and look at the VSIX file. This is optional later, but do it before the
+   first release for Windows and Linux: `test` must pass on all three platforms. The texts say that only
+   macOS has been run so far (README, CHANGELOG, CONTRIBUTING, `docs/index.html`); update them only for
+   what you have run.
 3. Tag the merge commit on `main` and push the tag:
 
    ```bash
@@ -157,7 +161,7 @@ not re-run them. The first registry release is a new version.
    publish jobs wait. Click **Review deployments**, tick `release` and approve; one approval covers all
    four jobs.
 5. Check the results: the Marketplace item page, `npx ovsx get ivanbbaev.copilot-meter --metadata`,
-   `npm view copilot-meter version`, the GitHub release with its VSIX files, the npm tarball and
+   `npm view copilot-meter version`, the GitHub release with its VSIX file, the npm tarball and
    `SHA256SUMS`.
 
 Users can verify a downloaded file with `sha256sum --check SHA256SUMS` and
@@ -178,7 +182,8 @@ Users can verify a downloaded file with `sha256sum --check SHA256SUMS` and
 ## Dry run
 
 Actions -> Release -> Run workflow, pick a branch (normally `main`) or a tag, leave **dry_run** ticked.
-`test` and `build` run, the `release-dist` artifact (VSIX files, npm tarball, `SHA256SUMS`) is uploaded,
-and nothing is attested or published. On a branch, a version that has no tag yet and a commit that is not
+`test` and `build` run, the `release-dist` artifact (VSIX file, npm tarball, `SHA256SUMS`) is uploaded,
+and nothing is attested or published. For a VSIX on your own machine use `npm run package`
+(`scripts/package.js`). On a branch, a version that has no tag yet and a commit that is not
 on `main` are reported as warnings instead of errors, so a feature branch can be dry-run too. A run that is
 not a dry run fails unless it was started from a tag.

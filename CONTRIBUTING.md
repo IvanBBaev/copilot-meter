@@ -7,10 +7,13 @@ Security problems: please do not open a public issue; see [SECURITY.md](SECURITY
 
 ## Setup
 
-You need macOS, Windows or Linux and Node.js 22.13 or later (for `node:sqlite`). There is nothing
-to install for the tests: the project has no runtime dependencies and no build step. `npm ci`
-installs the type-check tooling (`npm run typecheck`). Every npm script works without bash; `npm run check` leaves the shell
-scripts out where there is none.
+You need macOS, Windows or Linux and Node.js 22.13 or later (on the 23 line, 23.4 or later), for
+`node:sqlite`. So far the project has been run only on macOS, so results from Windows and Linux are
+especially welcome.
+
+There is nothing to install for the tests: the project has no runtime dependencies and no build
+step. `npm ci` installs the type-check tooling. Every npm script works without bash; `npm run check`
+leaves the shell scripts out where there is none.
 
 ```bash
 git clone https://github.com/IvanBBaev/copilot-meter.git
@@ -27,20 +30,27 @@ npm run package -- --install       # build a local .vsix into dist/ and install 
 npm run install-hook               # install the Copilot CLI hook from this checkout
 ```
 
+`npm run package` runs `scripts/package.js`. `npm run install-hook` installs into your real
+`~/.copilot`, or into `$COPILOT_HOME` when it is set.
+
 ## Style
 
 - Everything in the repository is written in English: code, comments, docs, commit messages.
 - Plain JavaScript (CommonJS) with `// @ts-check` and JSDoc types. No TypeScript build, no bundler.
 - **No runtime dependencies.** SQLite is read through `node:sqlite` (read-only for the Copilot
-  store); the bash hook uses `/usr/bin/sqlite3 -safe -readonly`. Dialogs and notifications use what each platform ships: `osascript` on macOS, PowerShell
-  on Windows, `zenity` / `kdialog` / `notify-send` on Linux.
+  store); the bash hook uses `/usr/bin/sqlite3 -safe -readonly`. System dialogs and notifications
+  use what each platform ships: `osascript` on macOS, PowerShell on Windows, `zenity` / `kdialog` /
+  `notify-send` on Linux.
 - The hook has two implementations that must behave the same: `hook/token-alert.js` (Node.js) and
   `hook/token-alert.sh` (bash), which on macOS and Linux starts the Node.js hook and stands in for
-  it when its runtime is gone or fails. `test/hook.test.js` runs every case against both. The hook
-  must never fail a `preToolUse` call by accident (a hook that exits non-zero denies the call) and must
-  validate every value it reads from files or the payload. Tests run it only in a scratch
-  `COPILOT_HOME` with stubbed dialog programs (`test/hook-helpers.js`); never run it against your
-  real `~/.copilot`.
+  it when its runtime is gone or fails. `test/hook.test.js` runs every case against both. On Windows
+  `hook/token-alert.cmd` starts the Node.js hook.
+- When you change the hook, raise `HOOK_VERSION` in both implementations (a test checks that they
+  match). Users are then told to update their installed copy.
+- The hook must never fail a `preToolUse` call by accident (a hook that exits non-zero denies the
+  call) and must validate every value it reads from files or the payload. Tests run it only in a
+  scratch `COPILOT_HOME` with stubbed dialog programs (`test/hook-helpers.js`); never test it against
+  your real `~/.copilot`.
 - Settings are defined once in `settings.js`. After changing one, run `npm run sync-settings` to
   regenerate the `contributes.configuration` block in `package.json`, and update the settings table
   in `README.md`.
@@ -52,7 +62,7 @@ npm run install-hook               # install the Copilot CLI hook from this chec
 ## Pull requests
 
 - One topic per pull request; describe what changes for the user and how you tested it.
-- `npm test` and `npm run check` must pass.
+- `npm test`, `npm run check` and `npm run typecheck` must pass.
 - Do not include personal data (prompts, paths, session ids) in test fixtures or screenshots.
 
 ## Licence of contributions

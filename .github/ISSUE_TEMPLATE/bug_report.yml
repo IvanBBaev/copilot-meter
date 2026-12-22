@@ -23,8 +23,8 @@ body:
       label: Which part
       multiple: true
       options:
-        - VS Code extension (status bar, lamps, details view, settings)
-        - Copilot CLI hook (popups, hard stops)
+        - VS Code extension (status bar, lamps, alerts, details view, settings)
+        - Copilot CLI hook (hard stops, session cost, system notifications)
         - copilot-meter command line
         - Landing page or docs
     validations:
@@ -38,10 +38,11 @@ body:
     validations:
       required: true
   - type: input
-    id: macos
+    id: os
     attributes:
-      label: macOS version and chip
-      placeholder: macOS 15.2, Apple silicon
+      label: Operating system and version
+      description: On Windows, also say whether PowerShell 7 is installed and whether you use WSL.
+      placeholder: macOS 15.2 (Apple silicon), Windows 11 24H2 or Ubuntu 24.04
     validations:
       required: true
   - type: input
@@ -52,17 +53,23 @@ body:
   - type: input
     id: copilot
     attributes:
-      label: Copilot CLI version and usage store schema
+      label: Copilot CLI version
+      description: Output of `copilot --version`.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `copilot-meter doctor`
       description: |
-        Output of `copilot --version`, and of
-        `sqlite3 -readonly ~/.copilot/session-store.db 'SELECT * FROM schema_version'`.
+        Run `npx copilot-meter doctor`, or `node bin/cli.js doctor` in a clone. It checks the usage data,
+        the runtime and the hook. It can contain file paths with your user name: remove them before pasting.
+      render: text
   - type: textarea
     id: report
     attributes:
       label: Output of `copilot-meter report`
       description: |
-        Run `npx copilot-meter report` (plain text, not `--json`: the JSON output contains the start of
-        a prompt and a working directory). Check it for anything private before pasting.
+        For wrong amounts: run `npx copilot-meter report`, without `--verbose`, which adds the start of
+        prompts and working directories. Check it for anything private before pasting.
       render: text
   - type: textarea
     id: log
