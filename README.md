@@ -1,7 +1,27 @@
-# Copilot Meter
+# Copilot Spend Guard
 
-Shows what Copilot has cost so far, in dollars, in the VS Code status bar next to the Copilot icon,
-and every metric the local Copilot data allows in a details view.
+![icon](images/icon.png)
+
+See what GitHub Copilot CLI costs you, in dollars, next to the Copilot icon in the VS Code status
+bar. Get budget alerts while you work, optional hard stops that pause Copilot at a limit, and a
+breakdown of where the money goes: reasoning effort, sub-agents, cache writes, context size,
+sessions and prompts.
+
+> **Not affiliated with GitHub or Microsoft.** "GitHub Copilot" is a trademark of GitHub, Inc.
+> Everything is read from files on your machine; nothing is sent anywhere.
+
+**Platform:** macOS. It relies on `osascript` notifications, the system `sqlite3` and macOS paths.
+
+## Install
+
+| What | How |
+|---|---|
+| VS Code extension | Marketplace: search **Copilot Spend Guard** (`ivanbbaev.copilot-meter`), or install a `.vsix` from [Releases](https://github.com/IvanBBaev/copilot-meter/releases) |
+| Copilot CLI hook (budget popups, hard stops) | `npx copilot-meter install-hook` |
+| Cost report in the terminal | `npx copilot-meter report` (`--json` for machine-readable output) |
+
+The extension and the hook work independently; together they share settings through
+`~/.copilot/hooks/token-alert/config.env`.
 
 ## Data sources
 
@@ -73,13 +93,29 @@ call is blocked without asking. Hard stops can be paused for 1, 4 or 24 hours fr
 - `total_nano_aiu` is in billionths of an AI credit; one AI credit costs $0.01 and 1,900 credits are
   included per month (Copilot Business). All three are settings.
 
-## Build and install
+## Build from source
 
 ```bash
-npm run package                    # dist/copilot-meter-<version>.vsix
-bash scripts/package.sh --install  # build and install into VS Code
-npm run install-hook               # install the Copilot CLI hook
+npm run check                      # syntax checks
+bash scripts/package.sh --install  # build a local .vsix and install it into VS Code
+npm run install-hook               # install the Copilot CLI hook from this checkout
 ```
+
+## Release
+
+Bump `version` in `package.json`, add a `CHANGELOG.md` entry, commit, then push a matching tag:
+
+```bash
+git tag v0.4.0 && git push origin v0.4.0
+```
+
+`.github/workflows/release.yml` checks the code, builds macOS packages (arm64 and x64) with
+`vsce`, publishes to the VS Code Marketplace, Open VSX and npm when the `VSCE_PAT`, `OVSX_PAT`
+and `NPM_TOKEN` repository secrets are set, and attaches the `.vsix` files to a GitHub release.
+
+## License
+
+[GPL-3.0](LICENSE)
 
 No dependencies and no build step: plain JavaScript checked with `// @ts-check`, reading SQLite
 through the system `sqlite3`.

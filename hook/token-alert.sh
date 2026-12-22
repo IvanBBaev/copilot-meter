@@ -9,7 +9,7 @@
 #   token-alert.sh report                                          (print a cost summary to the terminal)
 #   token-alert.sh popup                                           (show the cost summary as a popup now)
 #
-# Settings come from config.env next to this script (written by the Copilot Meter extension),
+# Settings come from config.env next to this script (written by the Copilot Spend Guard extension),
 # then from TOKEN_ALERT_* environment variables, then from the defaults below.
 
 set -u
@@ -155,7 +155,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   as_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
   deny() { # seconds the denial is reused without asking again
-    local full="Copilot Meter hard stop: $reason Stop working and tell the user; they can continue from the Copilot Meter dialog or raise the limit in its settings."
+    local full="Copilot Spend Guard hard stop: $reason Stop working and tell the user; they can continue from the Copilot Spend Guard dialog or raise the limit in its settings."
     printf '%s|%s\n' "$(( $(date +%s) - HARD_CACHE_SEC + $1 ))" "$full" > "$cache"
     jq -cn --arg r "$full" '{permissionDecision: "deny", permissionDecisionReason: $r}'
     exit 0
@@ -166,7 +166,7 @@ if [ "$EVENT" = "preToolUse" ]; then
     if [ ! -e "$marker" ]; then
       touch "$marker"
       logline "hard stop: $reason"
-      nohup osascript -e "display alert \"Copilot Meter: hard stop\" message \"$(as_escape "$reason $spent")\" as critical giving up after 300" >/dev/null 2>&1 &
+      nohup osascript -e "display alert \"Copilot Spend Guard: hard stop\" message \"$(as_escape "$reason $spent")\" as critical giving up after 300" >/dev/null 2>&1 &
     fi
     deny "$HARD_CACHE_SEC"
   fi
@@ -196,7 +196,7 @@ if [ "$EVENT" = "preToolUse" ]; then
     again="If you continue, this dialog will not come back for that choice."
   fi
   logline "hard stop asked: $reason $spent"
-  answer=$(osascript -e "display dialog \"$(as_escape "$reason")\" & return & return & \"$(as_escape "$spent")\" & return & return & \"$(as_escape "$again") No answer in $HARD_ASK_TIMEOUT seconds stops Copilot.\" with title \"Copilot Meter: hard stop\" buttons {\"Stop\", \"Continue all sessions\", \"Continue this session\"} default button \"Stop\" with icon caution giving up after $HARD_ASK_TIMEOUT" 2>/dev/null)
+  answer=$(osascript -e "display dialog \"$(as_escape "$reason")\" & return & return & \"$(as_escape "$spent")\" & return & return & \"$(as_escape "$again") No answer in $HARD_ASK_TIMEOUT seconds stops Copilot.\" with title \"Copilot Spend Guard: hard stop\" buttons {\"Stop\", \"Continue all sessions\", \"Continue this session\"} default button \"Stop\" with icon caution giving up after $HARD_ASK_TIMEOUT" 2>/dev/null)
   # With no repeat step the override never expires: use a threshold no usage will reach.
   step() { awk -v a="$1" -v r="$HARD_REPEAT" 'BEGIN { if (r > 0) printf "%.2f", a + r; else print "999999999999" }'; }
   case "$answer" in

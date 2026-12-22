@@ -1,0 +1,13 @@
+.git/
+.github/
+.gitignore
+.vscodeignore
+dist/
+scripts/
+images/icon.svg
+hook/state/
+hook/config.env
+**/*.vsix
+**/.DS_Store
+WORKLOG.md
+CLAUDE.md

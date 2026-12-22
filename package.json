@@ -1,21 +1,67 @@
 {
   "name": "copilot-meter",
-  "displayName": "Copilot Meter",
-  "description": "Shows the dollar cost of Copilot CLI usage next to the Copilot icon, with a details view of every metric in the local session store.",
-  "version": "0.3.0",
-  "publisher": "local",
-  "license": "UNLICENSED",
-  "private": true,
-  "engines": {
-    "vscode": "^1.90.0"
+  "displayName": "Copilot Spend Guard",
+  "description": "See what GitHub Copilot CLI costs you in dollars, next to the Copilot icon, with budget alerts, opt-in hard stops and a full usage breakdown. Not affiliated with GitHub or Microsoft.",
+  "version": "0.4.0",
+  "publisher": "ivanbbaev",
+  "author": "Ivan Baev",
+  "license": "GPL-3.0-only",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#14213d",
+    "theme": "dark"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/IvanBBaev/copilot-meter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/IvanBBaev/copilot-meter/issues"
+  },
+  "homepage": "https://github.com/IvanBBaev/copilot-meter#readme",
+  "keywords": [
+    "copilot",
+    "github copilot",
+    "copilot cli",
+    "ai credits",
+    "usage",
+    "cost",
+    "budget",
+    "tokens",
+    "status bar",
+    "hard stop"
+  ],
   "categories": [
-    "Other"
+    "Other",
+    "Visualization",
+    "AI"
+  ],
+  "engines": {
+    "vscode": "^1.90.0",
+    "node": ">=18"
+  },
+  "os": [
+    "darwin"
   ],
   "extensionKind": [
     "ui"
   ],
   "main": "./extension.js",
+  "bin": {
+    "copilot-meter": "bin/cli.js"
+  },
+  "files": [
+    "bin/",
+    "hook/",
+    "usage.js",
+    "history.js",
+    "settings.js",
+    "extension.js",
+    "images/icon.png",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -35,7 +81,7 @@
       }
     ],
     "configuration": {
-      "title": "Copilot Meter",
+      "title": "Copilot Spend Guard",
       "properties": {
         "copilotMeter.monthlyBudget": {
           "type": "number",
@@ -279,8 +325,9 @@
   },
   "scripts": {
     "package": "bash scripts/package.sh",
-    "check": "node --check extension.js && node --check usage.js && node --check history.js && node --check settings.js",
+    "check": "node --check extension.js && node --check usage.js && node --check history.js && node --check settings.js && node --check bin/cli.js && bash -n hook/token-alert.sh",
     "sync-settings": "node scripts/sync-settings.js",
-    "install-hook": "bash scripts/install-hook.sh"
+    "install-hook": "bash scripts/install-hook.sh",
+    "vsce:package": "vsce package --target darwin-arm64 && vsce package --target darwin-x64"
   }
 }

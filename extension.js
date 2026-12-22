@@ -64,7 +64,7 @@ function writeHookConfig(cfg, pausedUntil) {
   try {
     fs.writeFileSync(path.join(dir, 'config.env'), `${text}\n`);
   } catch (err) {
-    console.error('Copilot Meter: could not write the hook config', err);
+    console.error('Copilot Spend Guard: could not write the hook config', err);
   }
 }
 
@@ -132,6 +132,11 @@ function highestLevel(pct, levels) {
 
 /** @param {vscode.ExtensionContext} context */
 function activate(context) {
+  // Notifications, the sqlite3 command line and the Copilot/VS Code storage paths used here are macOS ones.
+  if (process.platform !== 'darwin') {
+    vscode.window.showInformationMessage('Copilot Spend Guard currently supports macOS only.');
+    return;
+  }
   let cfg = readConfig();
   let item = createItem();
   /** @type {NodeJS.Timeout | undefined} */
@@ -163,7 +168,7 @@ function activate(context) {
       await refresh();
       if (panel) await renderSafe(panel);
     } catch (err) {
-      console.error('Copilot Meter: history rebuild failed', err);
+      console.error('Copilot Spend Guard: history rebuild failed', err);
     } finally {
       rebuilding = false;
     }
@@ -171,7 +176,7 @@ function activate(context) {
 
   function createItem() {
     const it = vscode.window.createStatusBarItem('copilotMeter.cost', vscode.StatusBarAlignment.Right, cfg.statusBarPriority);
-    it.name = 'Copilot Meter';
+    it.name = 'Copilot Spend Guard';
     it.command = 'copilotMeter.showDetails';
     it.text = '$(sync~spin)';
     it.show();
@@ -217,7 +222,7 @@ function activate(context) {
       if (live && last) warnAboutSession(last);
     } catch (err) {
       item.text = '$ ⚠';
-      item.tooltip = `Copilot Meter: ${err instanceof Error ? err.message : String(err)}`;
+      item.tooltip = `Copilot Spend Guard: ${err instanceof Error ? err.message : String(err)}`;
       item.backgroundColor = undefined;
     } finally {
       refreshing = false;
@@ -232,7 +237,7 @@ function activate(context) {
   function tooltip(summary, status, live) {
     const last = summary.lastSession;
     const md = new vscode.MarkdownString(undefined, true);
-    md.appendMarkdown(`**Copilot Meter** · ${escapeMd(usd(1, cfg))}/credit · ${int.format(cfg.monthlyBudget)} credits/month\n\n`);
+    md.appendMarkdown(`**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${int.format(cfg.monthlyBudget)} credits/month\n\n`);
     md.appendMarkdown('| | Cost | Credits | |\n|---|---:|---:|---|\n');
     md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${int.format(summary.hourCredits)} | burn rate per hour |\n`);
     md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${int.format(summary.dayCredits)} | ${int.format(status.dayPct)}% of ${int.format(status.dayBudget)}/day |\n`);
@@ -300,7 +305,7 @@ function activate(context) {
     if (panel) {
       panel.reveal();
     } else {
-      panel = vscode.window.createWebviewPanel('copilotMeter.details', 'Copilot Meter', vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: false });
+      panel = vscode.window.createWebviewPanel('copilotMeter.details', 'Copilot Spend Guard', vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: false });
       panel.onDidDispose(() => { panel = undefined; });
       panel.webview.onDidReceiveMessage(async (msg) => {
         if (msg && msg.type === 'period' && Object.prototype.hasOwnProperty.call(PERIOD_LABELS, msg.value)) panelPeriod = msg.value;
@@ -321,7 +326,7 @@ function activate(context) {
           return;
         }
         if (msg && msg.type === 'openSettings') {
-          vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.copilot-meter');
+          vscode.commands.executeCommand('workbench.action.openSettings', '@ext:ivanbbaev.copilot-meter');
           return;
         }
         if (msg && msg.type === 'pauseHardStops') {
@@ -600,7 +605,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
   td.bar span { display: block; height: 8px; border-radius: 0 4px 4px 0; background: var(--vscode-charts-blue, var(--vscode-focusBorder)); }
   tr:hover td { background: var(--vscode-list-hoverBackground); }
 </style></head><body>
-  <h1>Copilot Meter</h1>
+  <h1>Copilot Spend Guard</h1>
   <div class="muted">${escapeHtml(usd(1, cfg))} per AI credit · ${int.format(cfg.monthlyBudget)} credits included per month · daily budget ${int.format(status.dayBudget)} credits</div>
   ${settingsHtml}
   <div class="tiles">${budgetTiles}</div>

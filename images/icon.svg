@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect width="256" height="256" rx="48" fill="#14213d"/>
+  <!-- gauge track and filled arc -->
+  <path d="M48 170 A84 84 0 0 1 208 170" fill="none" stroke="#2c3e63" stroke-width="22" stroke-linecap="round"/>
+  <path d="M48 170 A84 84 0 0 1 172 96" fill="none" stroke="#3794ff" stroke-width="22" stroke-linecap="round"/>
+  <path d="M172 96 A84 84 0 0 1 208 170" fill="none" stroke="#f0a020" stroke-width="22" stroke-linecap="round"/>
+  <!-- needle -->
+  <line x1="128" y1="170" x2="176" y2="104" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="128" cy="170" r="14" fill="#ffffff"/>
+  <!-- dollar sign -->
+  <text x="128" y="228" text-anchor="middle" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="46" font-weight="700" fill="#ffffff">$</text>
+</svg>
