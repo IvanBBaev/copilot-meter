@@ -103,3 +103,23 @@ test('embedded null characters do not break a rebuild or truncate the rest of a 
   const rows = await runQuery(f.outPath, 'SELECT DISTINCT title FROM vscode_requests');
   assert.deepEqual(rows, [{ title: "What's\uFFFDnext?\uFFFD" }]);
 });
+
+test('detail percentiles use the median and nearest-rank p95 of each non-null sample', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const details = () => getDetails(f.dbPath, 'all', f.outPath);
+  assert.deepEqual((await details()).percentiles, {
+    durationP50: null, durationP95: null, ttftP95: null, contextP50: null, contextP95: null,
+  });
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 21)
+    INSERT INTO assistant_usage_events
+      (id, session_id, created_at, duration_ms, input_tokens, time_to_first_token_ms)
+    SELECT n, 'sample', '2026-01-02T03:04:05Z',
+      CASE WHEN n <= 20 THEN n END, n * 100, CASE WHEN n > 1 THEN n END FROM seq;
+  ` });
+  assert.deepEqual((await details()).percentiles, {
+    durationP50: 10.5, durationP95: 19, ttftP95: 20, contextP50: 1100, contextP95: 2000,
+  });
+});

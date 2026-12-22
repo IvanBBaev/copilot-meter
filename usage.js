@@ -265,13 +265,16 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
       FROM ${E}`),
     q(`WITH ${P},
+        -- Median averages the middle pair for even counts. P95 uses zero-based ceil(0.95 * n) - 1.
         f AS (SELECT e.duration_ms AS d, e.input_tokens AS i, e.time_to_first_token_ms AS t FROM ${E})
       SELECT
-        (SELECT d FROM f WHERE d IS NOT NULL ORDER BY d LIMIT 1 OFFSET (SELECT COUNT(d) / 2 FROM f)) AS durationP50,
-        (SELECT d FROM f WHERE d IS NOT NULL ORDER BY d LIMIT 1 OFFSET (SELECT CAST(COUNT(d) * 0.95 AS INT) FROM f)) AS durationP95,
-        (SELECT t FROM f WHERE t IS NOT NULL ORDER BY t LIMIT 1 OFFSET (SELECT CAST(COUNT(t) * 0.95 AS INT) FROM f)) AS ttftP95,
-        (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT COUNT(i) / 2 FROM f)) AS contextP50,
-        (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT CAST(COUNT(i) * 0.95 AS INT) FROM f)) AS contextP95`),
+        (SELECT AVG(d) FROM (SELECT d FROM f WHERE d IS NOT NULL ORDER BY d
+          LIMIT (SELECT 2 - COUNT(d) % 2 FROM f) OFFSET (SELECT (COUNT(d) - 1) / 2 FROM f))) AS durationP50,
+        (SELECT d FROM f WHERE d IS NOT NULL ORDER BY d LIMIT 1 OFFSET (SELECT (95 * COUNT(d) - 1) / 100 FROM f)) AS durationP95,
+        (SELECT t FROM f WHERE t IS NOT NULL ORDER BY t LIMIT 1 OFFSET (SELECT (95 * COUNT(t) - 1) / 100 FROM f)) AS ttftP95,
+        (SELECT AVG(i) FROM (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i
+          LIMIT (SELECT 2 - COUNT(i) % 2 FROM f) OFFSET (SELECT (COUNT(i) - 1) / 2 FROM f))) AS contextP50,
+        (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT (95 * COUNT(i) - 1) / 100 FROM f)) AS contextP95`),
     q(`WITH ${P} SELECT json_extract(j.value, '$.tokenType') AS tokenType,
         SUM(json_extract(j.value, '$.tokenCount')) AS tokens,
         SUM(json_extract(j.value, '$.tokenCount') * json_extract(j.value, '$.costPerBatch') / json_extract(j.value, '$.batchSize')) ${CR} AS credits
