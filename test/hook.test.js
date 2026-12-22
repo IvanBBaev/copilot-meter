@@ -1,24 +1,36 @@
 'use strict';
 
-const nodeTest = require('node:test');
+// Behaviour of the Copilot CLI hook, run as Copilot CLI runs it. Both implementations must behave
+// the same: every case runs against the Node.js hook (hook/token-alert.js, started by token-alert.sh
+// with the recorded runtime) and against the bash hook (hook/token-alert.sh alone).
 
-// The hook targets macOS (BSD date, osascript, /usr/bin/sqlite3): skip its tests elsewhere instead of failing.
-const SKIP = process.platform === 'darwin' ? false : 'the token-alert hook runs on macOS only';
-/** Both implementations of the hook must behave the same: every case runs against each. */
-const IMPLS = /** @type {const} */ (['bash', 'node']);
-/** @param {string} name @param {(impl: 'bash' | 'node') => unknown} fn */
-const test = (name, fn) => {
-  for (const impl of IMPLS) nodeTest(`${impl}: ${name}`, { skip: SKIP }, () => fn(impl));
-};
+const { test: nodeTest } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { hookHome, decision, tempDir } = require('./helpers');
+const { hookHome, decision, eventually, waitFor, assertScratch, BASH_OK } = require('./hook-helpers');
+
+/** The bash hook runs on macOS and Linux with /usr/bin/sqlite3. */
+const IMPLS = /** @type {const} */ (['bash', 'node']);
+/**
+ * @param {string} name
+ * @param {{ skip?: string | false } | ((impl: 'bash' | 'node') => unknown)} a
+ * @param {(impl: 'bash' | 'node') => unknown} [b]
+ */
+const test = (name, a, b) => {
+  const fn = typeof a === 'function' ? a : /** @type {(impl: 'bash' | 'node') => unknown} */ (b);
+  const opts = typeof a === 'function' ? {} : a;
+  for (const impl of IMPLS) {
+    const skip = opts.skip || (impl === 'bash' && !BASH_OK ? 'the bash hook needs /bin/bash and /usr/bin/sqlite3' : false);
+    nodeTest(`${impl}: ${name}`, { skip }, async () => { await fn(impl); });
+  }
+};
 
 const SESSION = 'sess-parent-1';
 const AGENT = 'agent-child-1';
 const ALLOW = 'button returned:Allow, gave up:false';
 const STOP = 'button returned:Stop, gave up:false';
+const unix = process.platform !== 'win32';
 
 test('hard stops off: preToolUse allows without output', (impl) => {
   const h = hookHome({ impl });
@@ -29,7 +41,7 @@ test('hard stops off: preToolUse allows without output', (impl) => {
   assert.equal(r.stdout, '');
 });
 
-test('session limit denies with valid JSON when asking is off (no jq needed)', (impl) => {
+test('session limit denies with valid JSON when asking is off', async (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
@@ -37,8 +49,86 @@ test('session limit denies with valid JSON when asking is off (no jq needed)', (
   assert.equal(r.status, 0);
   const d = decision(r.stdout);
   assert.equal(d.permissionDecision, 'deny');
-  assert.match(d.permissionDecisionReason, /This session has used 500 AI credits/);
+  assert.match(d.permissionDecisionReason, /This session has used 500 AI credits \(\$5\.00\)\. Limit: 100 \(\$1\.00\)\./);
   assert.doesNotMatch(d.permissionDecisionReason, /settings|dialog/, 'the model is not told where the switch is');
+  assert.match(await eventually(() => h.uiCalls(), /as critical/), /as critical/, 'a critical alert');
+  h.expireCache();
+  h.run('preToolUse', { sessionId: SESSION });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(h.calls().length, 1, 'the alert is shown once per session');
+});
+
+test('the payload of Copilot CLI\'s native hook runner is understood', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  const payload = `{"sessionId":"${SESSION}","timestamp":1797960068288.0,"cwd":"/tmp","toolName":"bash","toolArgs":{"command":"echo \\"sessionId\\":\\"x\\""}}`;
+  assert.equal(decision(h.run('preToolUse', payload).stdout)?.permissionDecision, 'deny');
+});
+
+test('the session id comes from the top-level payload field only', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  // A nested sessionId in the tool arguments must not move the call to another (cheap) session.
+  const nested = { sessionId: SESSION, toolName: 'bash', toolArgs: { sessionId: 'sess-cheap-9', session_id: 'sess-cheap-9' } };
+  assert.equal(decision(h.run('preToolUse', nested).stdout)?.permissionDecision, 'deny');
+  h.expireCache();
+  // session_id is read when sessionId is absent.
+  assert.equal(decision(h.run('preToolUse', { session_id: SESSION }).stdout)?.permissionDecision, 'deny');
+  h.expireCache();
+  // No top-level id: only nested ones, or text that is not JSON, give no session at all.
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  const r = h.run('preToolUse', { toolArgs: { sessionId: SESSION } });
+  assert.equal(r.stdout, '');
+  const broken = h.run('preToolUse', `garbage "sessionId":"${SESSION}"`);
+  assert.equal(broken.status, 0);
+  assert.equal(broken.stdout, '');
+});
+
+test('a sub-agent nobody mapped is measured against the latest session in its folder', (impl) => {
+  const h = hookHome({ impl });
+  h.addSession(SESSION, '/work/repo');
+  h.addSession('sess-elsewhere-3', '/work/other');
+  h.addUsage(SESSION, 500);
+  h.addUsage('sess-elsewhere-3', 1);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  // The hook was installed mid-session: no subagentStart was seen and the sub-agent has no calls yet.
+  const r = h.run('preToolUse', { sessionId: 'agent-unmapped-7', cwd: '/work/repo' });
+  assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
+  assert.match(h.log(), /unknown id agent-unmapped-7: measured against session sess-parent-1/);
+  // A new main session (in the sessions table) is not measured against another one.
+  h.addSession('sess-new-4', '/work/repo');
+  assert.equal(h.run('preToolUse', { sessionId: 'sess-new-4', cwd: '/work/repo' }).stdout, '');
+});
+
+test('an unmapped sub-agent without a session in its folder still meets the day and month limits', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  assert.equal(h.run('preToolUse', { sessionId: 'agent-unmapped-8', cwd: '/nowhere' }).stdout, '', 'no session limit to apply');
+  assert.match(h.log(), /unknown id agent-unmapped-8: no session found for its folder; only the day and month limits apply/);
+  assert.equal(h.log().match(/unknown id agent-unmapped-8/g)?.length, 1, 'logged once');
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_DAY: 200, HARD_STOP_ASK: 0 });
+  h.expireCache();
+  assert.equal(decision(h.run('preToolUse', { sessionId: 'agent-unmapped-8' }).stdout)?.permissionDecision, 'deny');
+  assert.equal(h.log().match(/unknown id agent-unmapped-8/g)?.length, 1, 'still logged once');
+  assert.equal(fs.existsSync(path.join(h.state, 'sess-agent-unmapped-8.json')), false, 'no session total is kept for it');
+});
+
+test('no environment variable replaces the dialog programs', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  // The variables of the 0.5.x test hook change nothing.
+  const elsewhere = path.join(h.home, 'decoy');
+  fs.mkdirSync(elsewhere);
+  const r = h.run('preToolUse', { sessionId: SESSION }, { COPILOT_METER_TEST_BIN: elsewhere, COPILOT_METER_TEST_PLATFORM: 'linux' });
+  assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
+  const { findTools } = require('../hook/token-alert');
+  fs.writeFileSync(path.join(elsewhere, 'osascript.js'), '');
+  const tools = findTools('darwin', { COPILOT_METER_TEST_BIN: elsewhere });
+  assert.ok(!tools.osascript || tools.osascript === '/usr/bin/osascript');
 });
 
 test('HOOK-1: a sub-agent id is resolved to its session through agent_id', (impl) => {
@@ -47,7 +137,7 @@ test('HOOK-1: a sub-agent id is resolved to its session through agent_id', (impl
   h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 200, HARD_STOP_ASK: 0 });
   const r = h.run('preToolUse', { sessionId: AGENT });
   assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
-  assert.equal(fs.readFileSync(path.join(h.state, `agent-${AGENT}`), 'utf8').trim(), SESSION);
+  assert.equal(h.stateFile(`agent-${AGENT}`)?.trim(), SESSION);
 });
 
 test('HOOK-1: subagentStart maps a sub-agent that has no model calls yet', (impl) => {
@@ -68,6 +158,10 @@ test('HOOK-1: max effort of a sub-agent is its own latest call', (impl) => {
   h.config({ HARD_STOP: 1, HARD_STOP_MAX_EFFORT: 1, HARD_STOP_ASK: 0 });
   assert.equal(decision(h.run('preToolUse', { sessionId: AGENT }).stdout)?.permissionDecision, 'deny');
   assert.equal(h.run('preToolUse', { sessionId: SESSION }).stdout, '', 'the main agent runs on high');
+  // A later main-agent call on max is seen through the incremental session totals.
+  h.addUsage(SESSION, 1, { effort: 'max' });
+  h.expireCache();
+  assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
 });
 
 test('HOOK-7: Stop holds until the next user prompt, without a new dialog', (impl) => {
@@ -93,6 +187,15 @@ test('HOOK-7: Stop holds until the next user prompt, without a new dialog', (imp
   assert.equal(h.dialogs(), 2, 'asks again after the user prompt');
 });
 
+test('an unanswered dialog counts as Stop', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  const d = decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW, STUB_GAVE_UP: '1' }).stdout);
+  assert.equal(d?.permissionDecision, 'deny');
+  assert.equal(fs.existsSync(path.join(h.state, `stopped-${SESSION}`)), true);
+});
+
 test('SEC-8 / UX-2: Allow lifts only the reached limit, by the configured step', (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 500, { effort: 'max' });
@@ -100,8 +203,8 @@ test('SEC-8 / UX-2: Allow lifts only the reached limit, by the configured step',
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_MAX_EFFORT: 1, HARD_STOP_REPEAT_CREDITS: 50 });
   const r = h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW });
   assert.equal(r.stdout, '', 'allowed');
-  assert.match(h.osascriptCalls(), /Allow \$0\.50 more today/);
-  const [day, next] = fs.readFileSync(path.join(h.state, 'allow-day'), 'utf8').trim().split('|');
+  assert.match(h.uiCalls(), /Allow \$0\.50 more today/);
+  const [day, next] = String(h.stateFile('allow-day')).trim().split('|');
   assert.match(day, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(next, '550.00');
 
@@ -109,7 +212,7 @@ test('SEC-8 / UX-2: Allow lifts only the reached limit, by the configured step',
   h.expireCache();
   h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
   assert.equal(h.dialogs(), 2);
-  assert.match(h.osascriptCalls().split('---').at(-2) || '', /reasoning effort max/);
+  assert.match(h.uiCalls().split('---').at(-2) || '', /reasoning effort max/);
 });
 
 test('Allow expires once the step is spent', (impl) => {
@@ -123,7 +226,16 @@ test('Allow expires once the step is spent', (impl) => {
   h.expireCache();
   h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
   assert.equal(h.dialogs(), 2, 'asks again after the step');
-  assert.match(h.osascriptCalls(), /Allow \$0\.50 more in this session/);
+  assert.match(h.uiCalls(), /Allow \$0\.50 more in this session/);
+});
+
+test('a step of 0 allows for the rest of the period', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_MONTH: 100, HARD_STOP_REPEAT_CREDITS: 0 });
+  h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW });
+  assert.match(h.uiCalls(), /Allow for the rest of this month/);
+  assert.match(String(h.stateFile('allow-month')), /^\d{4}-\d{2}\|999999999999\n$/);
 });
 
 test('A session override does not apply to another session', (impl) => {
@@ -137,25 +249,28 @@ test('A session override does not apply to another session', (impl) => {
   assert.equal(h.dialogs(), 2);
 });
 
-/** Background notifications reach the stub a moment after the hook exits. */
-async function eventually(/** @type {() => string} */ read, /** @type {RegExp} */ re) {
-  for (let i = 0; i < 40 && !re.test(read()); i++) await new Promise((r) => setTimeout(r, 50));
-  assert.match(read(), re);
-}
-
 test('HOOK-6 / D2: unreadable usage allows by default, logs, and denies with fail-closed', async (impl) => {
   const h = hookHome({ impl });
   fs.writeFileSync(h.db, 'this is not a database');
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1 });
   const open = h.run('preToolUse', { sessionId: SESSION });
   assert.equal(open.stdout, '');
+  assert.equal(open.status, 0);
   assert.match(h.log(), /error: usage query failed/);
-  await eventually(() => h.osascriptCalls(), /Hard stops are not enforced/);
+  assert.match(await eventually(() => h.uiCalls(), /Hard stops are not enforced/), /Hard stops are not enforced/);
 
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_FAIL_CLOSED: 1 });
   const closed = decision(h.run('preToolUse', { sessionId: SESSION }).stdout);
   assert.equal(closed?.permissionDecision, 'deny');
   assert.match(closed.permissionDecisionReason, /cannot read Copilot usage/);
+});
+
+test('a missing session store is reported, and fail-closed denies', (impl) => {
+  const h = hookHome({ impl });
+  fs.rmSync(h.db);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_FAIL_CLOSED: 1 });
+  assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
+  assert.match(h.log(), /error: session store not readable/);
 });
 
 test('report fails loudly when usage cannot be read', (impl) => {
@@ -171,7 +286,7 @@ test('SEC-9 / HOOK-12: state files and environment values are not evaluated', (i
   h.addUsage(SESSION, 5);
   const marker = path.join(h.home, 'pwned');
   fs.mkdirSync(h.state, { recursive: true });
-  fs.writeFileSync(path.join(h.state, 'last-check'), `now[$(touch ${marker})]`);
+  fs.writeFileSync(path.join(h.state, `last-check-${SESSION}`), `now[$(touch ${marker})]`);
   h.run('postToolUse', { sessionId: SESSION });
   h.run('preToolUse', { sessionId: SESSION }, { TOKEN_ALERT_HARD_STOP: '1', TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL: `now[$(touch ${marker})]` });
   h.run('report', {}, { TOKEN_ALERT_MONTHLY_BUDGET: `1; system("touch ${marker}")` });
@@ -183,8 +298,8 @@ test('SEC-9: the dialog timeout is a validated number', (impl) => {
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP, TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT: '5\ndo shell script "id"' });
-  assert.match(h.osascriptCalls(), /giving up after 60/);
-  assert.doesNotMatch(h.osascriptCalls(), /do shell script/);
+  assert.match(h.uiCalls(), /giving up after 60/);
+  assert.doesNotMatch(h.uiCalls(), /do shell script/);
 });
 
 test('SEC-3: a line appended to config.env cannot override the first one', (impl) => {
@@ -194,11 +309,22 @@ test('SEC-3: a line appended to config.env cannot override the first one', (impl
   assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
 });
 
-test('HOOK-9: a config.env without a final newline is read in full', (impl) => {
+test('config.env wins over TOKEN_ALERT_* environment variables', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }, { TOKEN_ALERT_HARD_STOP: '0' }).stdout)?.permissionDecision, 'deny');
+});
+
+test('HOOK-9: a config.env without a final newline, or with CRLF line ends, is read in full', (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 500);
   fs.writeFileSync(path.join(h.hookDir, 'config.env'), 'TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_ASK=0\nTOKEN_ALERT_HARD_STOP_MONTH=100');
   assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
+  const w = hookHome({ impl });
+  w.addUsage(SESSION, 500);
+  fs.writeFileSync(path.join(w.hookDir, 'config.env'), 'TOKEN_ALERT_HARD_STOP=1\r\nTOKEN_ALERT_HARD_STOP_ASK=0\r\nTOKEN_ALERT_HARD_STOP_MONTH=100\r\n');
+  assert.equal(decision(w.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
 });
 
 test('pause: hard stops paused until a future time allow the call', (impl) => {
@@ -214,12 +340,44 @@ test('HOOK-5: a lock left by a dead process is taken over at once', (impl) => {
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   const lock = path.join(h.state, 'ask-day.lock');
   fs.mkdirSync(lock, { recursive: true });
-  fs.writeFileSync(path.join(lock, 'pid'), '999999\n');
+  fs.writeFileSync(path.join(lock, 'owner'), '999999 0123456789abcdef\n');
   const started = Date.now();
   h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
   assert.ok(Date.now() - started < 5000, 'no wait for a stale lock');
   assert.equal(h.dialogs(), 1);
   assert.equal(fs.existsSync(lock), false, 'lock released');
+});
+
+test('a lock whose pid now belongs to an unrelated live process is taken over once its heartbeat is stale', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  const lock = path.join(h.state, 'ask-day.lock');
+  fs.mkdirSync(lock, { recursive: true });
+  const owner = path.join(lock, 'owner');
+  // The pid of this test process: alive, but not the hook that left the lock.
+  fs.writeFileSync(owner, `${process.pid} 0123456789abcdef\n`);
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(owner, old, old);
+  const started = Date.now();
+  h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
+  assert.ok(Date.now() - started < 5000, 'no wait for an abandoned lock');
+  assert.equal(h.dialogs(), 1);
+  assert.equal(fs.existsSync(lock), false, 'lock released');
+});
+
+test('a live lock owner keeps its lock while it renews the heartbeat', async (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  // The dialog stays open past the stale limit (15 s) of a lock that is not renewed.
+  const asker = h.start('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW, STUB_SLEEP: '18' });
+  await waitFor(() => h.dialogs() > 0, 'the dialog to open');
+  const waiter = h.start('preToolUse', { sessionId: 'sess-other-2' }, { STUB_ANSWER: STOP });
+  const [a, w] = await Promise.all([asker.done, waiter.done]);
+  assert.equal(h.dialogs(), 1, 'the waiter did not take the lock over');
+  assert.equal(a.stdout, '');
+  assert.equal(w.stdout, '', 'the waiter is allowed by the day override it waited for');
 });
 
 test('HOOK-4: a sub-agent waiting on its session\'s dialog gets that answer', async (impl) => {
@@ -228,20 +386,21 @@ test('HOOK-4: a sub-agent waiting on its session\'s dialog gets that answer', as
   h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
   h.run('subagentStart', { sessionId: SESSION, agentId: AGENT });
   const asker = h.start('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW, STUB_SLEEP: '2' });
-  await new Promise((r) => setTimeout(r, 700));
-  const waiter = h.run('preToolUse', { sessionId: AGENT }, { STUB_ANSWER: STOP });
+  await waitFor(() => h.dialogs() > 0, 'the dialog to open');
+  const waiter = h.start('preToolUse', { sessionId: AGENT }, { STUB_ANSWER: STOP });
   const a = await asker.done;
+  const w = await waiter.done;
   assert.equal(a.stdout, '');
-  assert.equal(waiter.stdout, '', 'the waiter is allowed by the answer it waited for');
+  assert.equal(w.stdout, '', 'the waiter is allowed by the answer it waited for');
   assert.equal(h.dialogs(), 1);
 });
 
-test('HOOK-5: SIGTERM during the dialog counts as Stop and releases the lock', async (impl) => {
+test('HOOK-5: SIGTERM during the dialog counts as Stop and releases the lock', { skip: !unix && 'no POSIX signals on Windows' }, async (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   const run = h.start('preToolUse', { sessionId: SESSION }, { STUB_SLEEP: '20' });
-  await new Promise((r) => setTimeout(r, 1000));
+  await waitFor(() => h.dialogs() > 0, 'the dialog to open');
   run.child.kill('SIGTERM');
   const started = Date.now();
   const r = await run.done;
@@ -255,24 +414,37 @@ test('HOOK-11: report does not wait for stdin', async (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 5);
   const { spawn } = require('child_process');
+  assertScratch(h.home, h.hookDir, h.env());
   const p = spawn(...h.command('report'), { env: h.env() });
   let out = '';
-  p.stdout.on('data', (c) => { out += c; });
+  p.stdout.on('data', (c) => {
+    out += c;
+  });
   const started = Date.now();
   const status = await new Promise((r) => p.on('close', r));
   assert.ok(Date.now() - started < 3000);
   assert.equal(status, 0);
-  assert.match(out, /Month:/);
+  assert.match(out, /Month:   5 \/ 1,900 credits \(\$0\.05\)/);
 });
 
 test('sessionEnd removes the session\'s override and stop files', (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 5);
   fs.mkdirSync(h.state, { recursive: true });
-  for (const f of [`stopped-${SESSION}`, `allow-session-${SESSION}`, `allow-effort-${SESSION}`]) fs.writeFileSync(path.join(h.state, f), '1\n');
+  const files = [`stopped-${SESSION}`, `allow-session-${SESSION}`, `allow-effort-${SESSION}`, `last-check-${SESSION}`];
+  for (const f of files) fs.writeFileSync(path.join(h.state, f), '1\n');
   h.config({ SESSION_SUMMARY: 0 });
   h.run('sessionEnd', { sessionId: SESSION });
-  for (const f of [`stopped-${SESSION}`, `allow-session-${SESSION}`, `allow-effort-${SESSION}`]) assert.equal(fs.existsSync(path.join(h.state, f)), false, f);
+  for (const f of files) assert.equal(fs.existsSync(path.join(h.state, f)), false, f);
+  assert.equal(fs.existsSync(path.join(h.state, `sess-${SESSION}.json`)), false);
+});
+
+test('the hook never calls jq; the Node.js hook needs no sqlite3, awk or bash', (impl) => {
+  const text = fs.readFileSync(path.join(__dirname, '..', 'hook', impl === 'node' ? 'token-alert.js' : 'token-alert.sh'), 'utf8').replace(/^\s*(#|\/\/|\*).*$/gm, '');
+  assert.doesNotMatch(text, /\bjq\b/);
+  if (impl === 'node') assert.doesNotMatch(text, /\b(sqlite3|awk|bash)\b/);
+  // The shipped scripts read no test switch from the environment (bypass: an always-Allow stub).
+  assert.doesNotMatch(text, /COPILOT_METER_TEST/);
 });
 
 test('report: digit grouping, dollars, and printf rounding (an exact tie goes to even)', (impl) => {
@@ -292,7 +464,7 @@ test('HOOK-8: with nothing enabled, postToolUse and agentStop exit before any qu
   h.config({ POPUPS: 0, MAX_EFFORT_NOTICE: 0, HARD_STOP: 0, THROTTLE_SEC: 0 });
   h.run('postToolUse', { sessionId: SESSION });
   h.run('agentStop', { sessionId: SESSION });
-  for (const f of ['last-check', 'last-ok']) assert.equal(fs.existsSync(path.join(h.state, f)), false, f);
+  for (const f of ['last-check', `last-check-${SESSION}`, 'last-ok']) assert.equal(fs.existsSync(path.join(h.state, f)), false, f);
   assert.equal(h.log(), '');
 
   h.config({ POPUPS: 0, MAX_EFFORT_NOTICE: 1, HARD_STOP: 0, THROTTLE_SEC: 0 });
@@ -301,8 +473,15 @@ test('HOOK-8: with nothing enabled, postToolUse and agentStop exit before any qu
   assert.ok(fs.existsSync(path.join(h.state, `max-${SESSION}`)));
 });
 
-test('the hook never calls jq', (impl) => {
-  const text = fs.readFileSync(path.join(__dirname, '..', 'hook', impl === 'node' ? 'token-alert.js' : 'token-alert.sh'), 'utf8');
-  assert.doesNotMatch(text.replace(/^#.*$/gm, ''), /\bjq\b/);
-  assert.ok(tempDir());
+test('both implementations print the same report and decisions', (impl) => {
+  if (impl === 'bash' || !BASH_OK) return;
+  const n = hookHome({ impl: 'node' });
+  const b = hookHome({ impl: 'bash' });
+  for (const h of [n, b]) {
+    h.addUsage(SESSION, 1234.5, { effort: 'max' });
+    h.addUsage('sess-other', 10);
+    h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0, MONTHLY_BUDGET: 1000 });
+  }
+  assert.equal(b.run('report').stdout, n.run('report').stdout);
+  assert.equal(b.run('preToolUse', { sessionId: SESSION }).stdout, n.run('preToolUse', { sessionId: SESSION }).stdout);
 });

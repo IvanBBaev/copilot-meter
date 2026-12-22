@@ -17,7 +17,7 @@ concurrency:
 jobs:
   static:
     name: Check, type check and package
-    # None of this needs macOS: vsce builds darwin targets on Linux.
+    # One universal VSIX: nothing platform-specific is packaged.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -49,20 +49,21 @@ jobs:
 
       - name: Package the extension without publishing
         run: |
-          # Global install: a local one would trip over package.json "os": ["darwin"] on Linux.
           npm install -g @vscode/vsce@4.1.1
-          vsce package --target darwin-arm64 --out dist/
+          vsce package --out dist/
           vsce ls
 
   test:
-    name: Tests (macOS, Node ${{ matrix.node }})
-    # The hook tests need the macOS userland (BSD date, /usr/bin/sqlite3, bash 3.2); they skip elsewhere.
-    runs-on: macos-latest
+    name: Tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    # The extension, the CLI and the hook run on macOS, Windows and Linux. node:sqlite needs
+    # Node 22.13 or later; tests that need a POSIX shell skip on Windows.
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        node: [18, 22]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,3 +82,7 @@ jobs:
 
       - name: Tests
         run: npm test
+
+      - name: Tests in UTC
+        if: runner.os != 'Windows'
+        run: TZ=UTC npm test

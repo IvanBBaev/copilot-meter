@@ -36,38 +36,52 @@ are not included.
 
 ## Requirements
 
-- **macOS.** The extension stays inactive with a notice on other systems; the hook refuses to install.
-  The minimum macOS version has not been tested.
-- **GitHub Copilot CLI**, which writes the usage store `~/.copilot/session-store.db`.
-- **`/usr/bin/sqlite3`** and **`/usr/bin/osascript`**, both part of macOS. Nothing else: no `jq`, no
-  runtime dependencies.
-- VS Code 1.90 or later for the extension; Node.js 18 or later for the `copilot-meter` command line.
+- **macOS, Windows or Linux.** Tested in CI on the current macOS, Windows and Ubuntu runners; the
+  minimum version of each system has not been tested.
+- **GitHub Copilot CLI**, which writes the usage store `session-store.db` in its folder
+  (`~/.copilot`, or `$COPILOT_HOME`; on Windows `%USERPROFILE%\.copilot`).
+- **VS Code 1.101 or later** for the extension. The usage store is read with `node:sqlite`, which is
+  built into the Node.js 22 runtime of VS Code 1.101 and later; with an older VS Code the extension
+  shows a notice and stays inactive.
+- For the **Copilot CLI hook**: a runtime with `node:sqlite`. The extension installs the hook with
+  VS Code's own runtime (its Electron, run as Node), so nothing else is needed. The command line
+  uses Node.js 22.13 or later (or 23.4 or later), or finds an installed VS Code.
+- Dialogs and notifications use what the system ships: `osascript` on macOS, Windows PowerShell on
+  Windows, and on Linux `zenity` or `kdialog` (dialogs) and `notify-send` (notifications) in a
+  desktop session. On Linux without `zenity` or `kdialog` a reached limit refuses the call without
+  asking. No other dependencies: no `sqlite3`, no `jq`.
 
 ## Install
 
 Two parts that work on their own and share settings when used together.
 
 **1. VS Code extension** (status bar, lamps, details view, settings form).
-Download the `.vsix` for your Mac (`darwin-arm64` for Apple silicon, `darwin-x64` for Intel) from
-[Releases](https://github.com/IvanBBaev/copilot-meter/releases), then in VS Code run
-**Extensions: Install from VSIX...**, or:
+Download the `.vsix` from [Releases](https://github.com/IvanBBaev/copilot-meter/releases) (one file
+for every platform), then in VS Code run **Extensions: Install from VSIX...**, or:
 
 ```bash
-code --install-extension copilot-meter-darwin-arm64-<version>.vsix
+code --install-extension copilot-meter-<version>.vsix
 ```
 
 Once the extension is listed on the Marketplace you can also search for **Copilot Spend Guard**
 (`ivanbbaev.copilot-meter`).
 
 **2. Copilot CLI hook** (budget popups, session cost, hard stops).
+From VS Code: run **Copilot Meter: Install / update Copilot CLI hook** (the extension also offers it
+when hard stops are on and the hook is missing or outdated). The hook then runs on VS Code's own
+runtime. Or from a terminal:
 
 ```bash
-npx copilot-meter install-hook
+npx copilot-meter install-hook                    # finds a runtime: Node.js >= 22.13 or VS Code
+npx copilot-meter install-hook --runtime /path/to/node
+npx copilot-meter hook-status                     # installed, current, and does it run?
 ```
 
-This copies the hook into `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/`). Start a new Copilot CLI
-session and run `/env` to confirm it is loaded. Until the package is published on npm, run it from a
-clone instead:
+This copies the hook into `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/`), records the runtime that
+runs it, registers it with absolute paths and runs it once as a self-test. Start a new Copilot CLI
+session and run `/env` to confirm it is loaded. `--shell` registers `bash` / `powershell` commands
+instead of `exec`, for Copilot CLI versions that do not support `exec`. Until the package is
+published on npm, run it from a clone instead:
 
 ```bash
 git clone https://github.com/IvanBBaev/copilot-meter.git
@@ -76,20 +90,28 @@ cd copilot-meter && node bin/cli.js install-hook
 
 The hook comes in two implementations that behave the same and share their settings and state, so
 you can switch between them at any time. `install-hook` installs the **Node.js** version and records
-the absolute path of the `node` that ran it (Copilot CLI may not have `node` on its `PATH`); it uses
-the built-in `node:sqlite` on Node.js 22.13 or later and `/usr/bin/sqlite3` on older versions.
-`install-hook --bash` installs the **bash** version, which needs no Node.js; the extension's
-**Install / update Copilot CLI hook** command installs it too, but keeps a Node.js install as it is.
-Both scripts are always copied: if the recorded `node` disappears (for example after removing an nvm
-version), the hook falls back to the bash version and the extension asks you to install it again.
+the absolute path of the `node` that ran it (Copilot CLI may not have `node` on its `PATH`;
+`--runtime <path>` picks another one); it reads usage with the built-in `node:sqlite`. The
+extension's **Install / update Copilot CLI hook** command installs the Node.js version too, run by
+VS Code's own runtime, and keeps a runtime recorded earlier that still works. On macOS and Linux,
+`install-hook --bash` installs the **bash** version, which needs no Node.js but `/usr/bin/sqlite3`.
+
+On macOS and Linux Copilot CLI starts `token-alert.sh`, which runs the Node.js hook with the
+recorded runtime. If that runtime is removed later (for example an nvm version) or fails to start,
+`token-alert.sh` runs as the hook itself, so the limits still apply, and logs it; `hook-status` and
+the extension report the hook as outdated. On Windows the recorded runtime runs the hook directly,
+so when it is gone Copilot CLI cannot start the hook and blocks every tool call: `hook-status`
+reports it as failing and the extension offers to install the hook again or remove it. Install the
+hook again in either case.
 
 The extension writes the hook's settings to `~/.copilot/hooks/token-alert/config.env` when it starts
 and whenever a setting changes, but only if the hook is installed. If you install the hook after the
 extension, reload the VS Code window (or change any setting) once. Without the extension the hook
 runs on its defaults: popups on, hard stops off.
 
-**Upgrading from 0.5.0 or earlier:** run `install-hook` again. The hook now also registers the
-`subagentStart`, `subagentStop` and `userPromptSubmitted` events, which hard stops rely on.
+**Upgrading from 0.5.x:** install the hook again (from VS Code or with `install-hook`). The bash
+hook of 0.5.x is replaced by a Node hook; `config.env` and the hook's state are kept. The extension
+reports the old hook as outdated.
 
 ## What "budget" means
 
@@ -103,8 +125,10 @@ runs on its defaults: popups on, hard stops off.
   which starts on day 1 by default (`copilotMeter.billingCycleStartDay`, 1-28).
 - **Today's share** (the daily budget) is the monthly budget divided by the working days per month
   (21 by default). Days are local calendar days.
-- **Forecast**: this billing month's spend so far, divided by the days elapsed and multiplied by the
-  days in the cycle.
+- **Forecast**: the spend so far plus the average spend per completed working day (Monday to
+  Friday) times the working days left in the billing month. Weekend spend is spread over the
+  working days. Until two working days of the month are complete the forecast is marked as having
+  too little data.
 
 ## Status bar
 
@@ -254,7 +278,8 @@ The hook settings and hard stops reach the hook through `config.env`; the hook c
 ## Command line
 
 ```bash
-npx copilot-meter install-hook     # install the Copilot CLI hook
+npx copilot-meter install-hook     # install the Copilot CLI hook (--runtime <path>, --shell)
+npx copilot-meter hook-status      # is it installed, current and able to run (--json)
 npx copilot-meter uninstall-hook   # remove it, with its state and config.env
 npx copilot-meter report           # last hour, today, last 7 days, month, forecast, last session
 npx copilot-meter report --json    # the same as JSON
@@ -277,20 +302,25 @@ session data and VS Code's chat data are only read, never changed.
 |---|---|---|
 | `~/.copilot/session-store.db` | extension, hook, CLI | Per-call tokens and AI credits, models, sessions, prompts, working directories, branches, files and references |
 | `~/.copilot/session-state/*/events.jsonl` | extension | Older Copilot CLI sessions, including prompt text |
-| `~/Library/Application Support/Code/User/workspaceStorage/*/chatSessions` and `globalStorage/emptyWindowChatSessions` | extension | VS Code Copilot Chat sessions (stable VS Code only) |
+| `<VS Code user folder>/workspaceStorage/*/chatSessions` and `globalStorage/emptyWindowChatSessions` | extension | VS Code Copilot Chat sessions of the VS Code product the extension runs in |
 
 **Written**
 
 | Where | Contains |
 |---|---|
-| `history.db` in the extension's global storage (`~/Library/Application Support/Code/User/globalStorage/ivanbbaev.copilot-meter/`) | For imported CLI sessions: the first 400 characters of every prompt, the first 100 characters of the first prompt as a summary, working directory, branch, and the per-call usage records. For VS Code Chat: workspace path, chat title, model, agent and token counts. Rebuilt in full on every import. |
+| `history.db` in the extension's global storage (`<VS Code user folder>/globalStorage/ivanbbaev.copilot-meter/`) | For imported CLI sessions: the first 400 characters of every prompt, the first 100 characters of the first prompt as a summary, working directory, branch, and the per-call usage records. For VS Code Chat: workspace path, chat title, model, agent and token counts. Rebuilt in full on every import. |
+| `~/.copilot/hooks/token-alert.json`, `~/.copilot/hooks/token-alert/` | The hook, its launcher and `runtime` (the absolute path of the runtime that runs it), written by the installer |
 | `~/.copilot/hooks/token-alert/config.env` | The numeric hook settings, written by the extension |
 | `~/.copilot/hooks/token-alert/state/` | Hook state: files named after session ids (thresholds reached, Stop and Allow answers), and `alerts.log` with times, credit amounts and session ids. No prompt text. |
 | VS Code global state | The hard-stop pause time and the budget thresholds already notified |
 
 `hidePrompts` only changes what the details view displays; the text is still imported. Turning
 `importHistory` off stops using `history.db` but does not delete it. Treat `history.db` like your
-shell history: it is covered by backups and sync tools that include `~/Library`.
+shell history: it is covered by backups and sync tools that include the VS Code user folder.
+
+The VS Code user folder is `~/Library/Application Support/Code/User` on macOS,
+`%APPDATA%\Code\User` on Windows and `~/.config/Code/User` on Linux (`Code - Insiders`, `VSCodium`
+and so on for other builds).
 
 ## Uninstall
 
@@ -299,7 +329,7 @@ shell history: it is covered by backups and sync tools that include `~/Library`.
    including its state and `config.env`. Uninstalling the extension does not remove the hook.
 2. Uninstall the extension from the Extensions view.
 3. Delete the imported history if it is still there:
-   `~/Library/Application Support/Code/User/globalStorage/ivanbbaev.copilot-meter/`.
+   `<VS Code user folder>/globalStorage/ivanbbaev.copilot-meter/` (see [Privacy](#privacy)).
 
 ## Contributing and security
 

@@ -3,122 +3,153 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync, spawn } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
+
+/** Scratch directories of this test process, removed when it exits. */
+const scratch = new Set();
+process.on('exit', () => {
+  // A detached stub (a background notification) may still be writing: retry briefly.
+  for (const dir of scratch) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
 
 /** A fresh temp directory, removed when the process exits. */
 function tempDir(prefix = 'spend-guard-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+  scratch.add(dir);
   return dir;
 }
 
-/** @param {string} db @param {string} sql */
-function sqlite(db, sql) {
-  const r = spawnSync('/usr/bin/sqlite3', [db], { input: sql, encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(r.stderr);
-  return r.stdout;
+// ---------------------------------------------------------------------------------------------
+// Fixture databases through node:sqlite (no sqlite3 binary needed, so these run on every platform).
+
+/** @param {string} file */
+function openDb(file) {
+  return require('../db').openWritable(file);
 }
 
-const USAGE_SCHEMA = `
+/**
+ * Rows of a SELECT against a database file, as plain objects.
+ * @param {string} file
+ * @param {string} sql
+ * @param {...any} params
+ */
+function query(file, sql, ...params) {
+  const conn = require('../db').openReadOnly(file);
+  try {
+    return conn.prepare(sql).all(...params).map((/** @type {any} */ r) => ({ ...r }));
+  } finally {
+    conn.close();
+  }
+}
+
+/** The tables and columns of a Copilot CLI session store (schema version 11) that the extension reads. */
+const STORE_TABLES = `
+CREATE TABLE schema_version (version INTEGER NOT NULL);
+INSERT INTO schema_version VALUES (11);
+CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, repository TEXT, host_type TEXT, branch TEXT, summary TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, user_message TEXT, assistant_response TEXT, timestamp TEXT, UNIQUE(session_id, turn_index));
+CREATE INDEX idx_turns_session ON turns(session_id);
 CREATE TABLE assistant_usage_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_index INTEGER, agent_id TEXT,
-  model TEXT, total_nano_aiu INTEGER, reasoning_effort TEXT, token_details_json TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_index INTEGER, agent_id TEXT, parent_tool_call_id TEXT,
+  model TEXT, copilot_usage_model TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+  cache_write_tokens INTEGER, reasoning_tokens INTEGER, total_nano_aiu INTEGER, request_multiplier REAL, duration_ms INTEGER,
+  time_to_first_token_ms INTEGER, output_ttft_ms REAL, inter_token_latency_ms INTEGER, initiator TEXT, api_endpoint TEXT,
+  reasoning_effort TEXT, finish_reason TEXT, content_filter_triggered INTEGER, token_details_json TEXT, created_at TEXT, event_id TEXT
 );
 CREATE INDEX idx_assistant_usage_events_session ON assistant_usage_events(session_id, id);
+CREATE TABLE session_files (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, file_path TEXT, tool_name TEXT, turn_index INTEGER, first_seen_at TEXT);
+CREATE TABLE session_refs (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ref_type TEXT, ref_value TEXT, turn_index INTEGER, created_at TEXT);
 `;
 
 /**
- * A COPILOT_HOME with a session store, the hook (bash or Node.js) installed under hooks/token-alert and a stub
- * osascript that records its arguments and answers with $STUB_ANSWER after $STUB_SLEEP seconds.
+ * @typedef {Object} StoreFixture
+ * @property {Array<Record<string, any>>} [events] assistant_usage_events rows; `credits` is converted to total_nano_aiu.
+ * @property {Array<Record<string, any>>} [sessions]
+ * @property {Array<Record<string, any>>} [turns]
+ * @property {Array<Record<string, any>>} [files]
+ * @property {Array<Record<string, any>>} [refs]
+ * @property {string} [schema] Replaces the default schema (for schema-guard tests).
  */
-function hookHome(/** @type {{ impl?: 'bash' | 'node' }} */ { impl = 'bash' } = {}) {
-  const home = tempDir();
-  const db = path.join(home, 'session-store.db');
-  sqlite(db, USAGE_SCHEMA);
-  const hookDir = path.join(home, 'hooks', 'token-alert');
-  fs.mkdirSync(hookDir, { recursive: true });
-  const file = impl === 'node' ? 'token-alert.js' : 'token-alert.sh';
-  const script = path.join(hookDir, file);
-  fs.copyFileSync(path.join(ROOT, 'hook', file), script);
-  fs.chmodSync(script, 0o755);
-  // The Node.js hook runs on the Node.js that runs the tests, as the registration records it.
-  /** @type {[string, string[]]} */
-  const command = impl === 'node' ? [process.execPath, [script]] : [script, []];
-  const bin = path.join(home, 'bin');
-  fs.mkdirSync(bin);
-  const calls = path.join(home, 'osascript-calls');
-  fs.writeFileSync(path.join(bin, 'osascript'), `#!/bin/bash
-printf '%s\\n---\\n' "$*" >> "${calls}"
-case "$*" in *"display dialog"*) sleep "\${STUB_SLEEP:-0}"; printf '%s\\n' "\${STUB_ANSWER:-button returned:Stop, gave up:false}" ;; esac
-`, { mode: 0o755 });
 
-  const h = {
-    impl,
-    home,
-    db,
-    hookDir,
-    script,
-    /** Program and arguments that run the hook with `event`. @param {string} event @returns {[string, string[]]} */
-    command(event) {
-      return [command[0], [...command[1], event]];
-    },
-    state: path.join(hookDir, 'state'),
-    /** @param {string} session @param {number} credits @param {{ agent?: string, effort?: string, at?: string }} [o] */
-    addUsage(session, credits, o = {}) {
-      const q = (/** @type {string|undefined} */ v) => (v === undefined ? 'NULL' : `'${v.replace(/'/g, "''")}'`);
-      sqlite(db, `INSERT INTO assistant_usage_events (session_id, agent_id, model, total_nano_aiu, reasoning_effort, created_at)
-        VALUES (${q(session)}, ${q(o.agent)}, 'm', ${Math.round(credits * 1e9)}, ${q(o.effort || 'high')}, ${q(o.at || new Date().toISOString())});`);
-    },
-    /** @param {Record<string, string|number>} values @param {string} [extra] */
-    config(values, extra = '') {
-      const text = Object.entries(values).map(([k, v]) => `TOKEN_ALERT_${k}=${v}`).join('\n');
-      fs.writeFileSync(path.join(hookDir, 'config.env'), `${text}\n${extra}`);
-    },
-    env(/** @type {Record<string, string>} */ extra = {}) {
-      return { HOME: home, COPILOT_HOME: home, COPILOT_METER_TEST_BIN: bin, LANG: 'en_US.UTF-8', ...extra };
-    },
-    /** @param {string} event @param {object|string} [payload] @param {Record<string, string>} [env] */
-    run(event, payload = {}, env = {}) {
-      const input = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      const r = spawnSync(...h.command(event), { input, env: h.env(env), encoding: 'utf8', timeout: 60000 });
-      return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr };
-    },
-    /** Starts the hook without waiting; resolves with its result. */
-    start(/** @type {string} */ event, /** @type {object} */ payload, /** @type {Record<string, string>} */ env = {}) {
-      const p = spawn(...h.command(event), { env: h.env(env) });
-      let stdout = '';
-      p.stdout.on('data', (c) => { stdout += c; });
-      p.stdin.end(JSON.stringify(payload));
-      const done = new Promise((resolve) => p.on('close', (status) => resolve({ status, stdout: stdout.trim() })));
-      return { child: p, done };
-    },
-    dialogs() {
-      if (!fs.existsSync(calls)) return 0;
-      return fs.readFileSync(calls, 'utf8').split('---').filter((c) => c.includes('display dialog')).length;
-    },
-    osascriptCalls() {
-      return fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '';
-    },
-    /** Forgets the 15-second decision cache, as if the next call came later. */
-    expireCache() {
-      if (!fs.existsSync(h.state)) return;
-      for (const f of fs.readdirSync(h.state)) if (f.startsWith('hard-') && !f.startsWith('hard-notified-')) fs.rmSync(path.join(h.state, f));
-    },
-    log() {
-      const f = path.join(h.state, 'alerts.log');
-      return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '';
-    },
-  };
-  return h;
+/**
+ * Writes rows with bound parameters.
+ * @param {any} conn
+ * @param {string} table
+ * @param {Array<Record<string, any>>} rows
+ */
+function insertRows(conn, table, rows) {
+  for (const row of rows) {
+    const cols = Object.keys(row);
+    conn.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+      .run(...cols.map((c) => (row[c] === undefined ? null : row[c])));
+  }
 }
 
+/**
+ * A session-store.db in `dir` with the given rows.
+ * @param {string} dir
+ * @param {StoreFixture} [f]
+ * @returns {string} The database path.
+ */
+function createStore(dir, f = {}) {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'session-store.db');
+  const conn = openDb(file);
+  try {
+    conn.exec(f.schema || STORE_TABLES);
+    const now = new Date().toISOString();
+    insertRows(conn, 'assistant_usage_events', (f.events || []).map((e) => {
+      const { credits, ...rest } = e;
+      return { model: 'm', created_at: now, ...(credits === undefined ? {} : { total_nano_aiu: Math.round(credits * 1e9) }), ...rest };
+    }));
+    insertRows(conn, 'sessions', f.sessions || []);
+    insertRows(conn, 'turns', f.turns || []);
+    insertRows(conn, 'session_files', f.files || []);
+    insertRows(conn, 'session_refs', f.refs || []);
+  } finally {
+    conn.close();
+  }
+  return file;
+}
+
+/**
+ * Writes a Copilot CLI session-state/<id>/events.jsonl.
+ * @param {string} copilotDir
+ * @param {string} id
+ * @param {Array<object|string>} events Objects are written as JSON lines, strings as they are.
+ */
+function writeSessionEvents(copilotDir, id, events) {
+  const d = path.join(copilotDir, 'session-state', id);
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'events.jsonl'), events.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n');
+}
+
+/**
+ * An events.jsonl usage record.
+ * @param {number} credits
+ * @param {Record<string, any>} [usage] Extra fields of data.usage.
+ * @param {string} [timestamp]
+ */
+function usageRecord(credits, usage = {}, timestamp = new Date().toISOString()) {
+  return { type: 'session.usage_record', timestamp, data: { usage: { model: 'm', inputTokens: 1000, copilotUsage: { totalNanoAiu: Math.round(credits * 1e9) }, ...usage } } };
+}
+
+/**
+ * The hook harness lives in hook-helpers.js (it needs this module); these forward to it so tests
+ * can take everything from here.
+ * @param {Parameters<typeof import('./hook-helpers').hookHome>} args
+ */
+function hookHome(...args) {
+  return require('./hook-helpers').hookHome(...args);
+}
 /** @param {string} stdout */
 function decision(stdout) {
-  if (!stdout) return null;
-  return JSON.parse(stdout);
+  return require('./hook-helpers').decision(stdout);
 }
 
-module.exports = { ROOT, tempDir, sqlite, hookHome, decision };
+module.exports = {
+  ROOT, tempDir,
+  openDb, query, createStore, insertRows, writeSessionEvents, usageRecord, STORE_TABLES,
+  hookHome, decision,
+};

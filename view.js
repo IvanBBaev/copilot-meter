@@ -15,7 +15,7 @@ const { SETTINGS } = require('./settings');
 
 /** @typedef {import('./status').HookView} HookView */
 
-const CONTEXT_BUCKETS = { 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '> 400K' };
+const CONTEXT_BUCKETS = { 0: '(unknown)', 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '> 400K' };
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache_write: 'Cache write', output: 'Output' };
 const PERIOD_PHRASES = { today: 'today', week: 'in the last 7 days', month: 'this month', '30d': 'in the last 30 days', all: 'yet' };
@@ -314,7 +314,8 @@ function dataHtml(m) {
   ${notes.length ? `<ul class="insights">${notes.map((n) => `<li>${e(n)}</li>`).join('')}</ul>` : ''}
   <div class="grid2">${render(sections.slice(0, 7))}</div>
   ${render(sections.slice(7, 9))}
-  <div class="grid2">${render(sections.slice(9))}</div>`;
+  <div class="grid2">${render(sections.slice(9))}</div>
+  ${Array.isArray(d.errors) && d.errors.length ? `<p class="muted" role="status"><strong>Some breakdowns could not be computed:</strong> ${e(d.errors.join(' · '))}</p>` : ''}`;
   }
 
   // VS Code Chat records tokens per request but no cost, so it gets its own section without dollars.

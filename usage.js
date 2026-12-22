@@ -3,20 +3,26 @@
 
 /**
  * Data layer: reads per-call AI-credit usage that Copilot CLI records in its local
- * session store (~/.copilot/session-store.db). Kept free of the vscode API so it can be
- * exercised with plain node.
+ * session store (session-store.db in the Copilot directory). Kept free of the vscode API so it
+ * can be exercised with plain node.
+ *
+ * The store is read with node:sqlite (db.js), read-only, one connection per batch of
+ * statements. getSummary and getDetails run on a worker thread; the *Sync variants are what the
+ * worker calls.
  */
 
 const fs = require('fs');
-const { execFile } = require('child_process');
-
-// The system sqlite3 that ships with macOS, so a PATH entry from a repository cannot answer for it.
-const SQLITE3 = fs.existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3';
+const db = require('./db');
+const { computeStatus, toBudget, billingCycle, insights } = require('./stats');
+/** @typedef {import('./stats').Budget} Budget */
+/** @typedef {import('./stats').Status} Status */
 
 // total_nano_aiu is in billionths of an AI credit; this matches the per-token prices
 // stored in token_details_json for each call.
 const NANO_PER_CREDIT = 1e9;
-const CR = `/ ${NANO_PER_CREDIT}`;
+// A REAL divisor. With an integer one SQLite divides integers and drops the fraction of every
+// credit figure (DATA-10, QA-5).
+const CR = '/ 1e9';
 
 /** @typedef {'today'|'week'|'month'|'30d'|'all'} Period */
 
@@ -35,21 +41,6 @@ const PERIOD_MODIFIERS = {
 };
 
 /**
- * Start and end of the billing month that contains `now`, in local time.
- * @param {number} [startDay] Day of the month the billing cycle starts on (1-28).
- * @param {Date} [now]
- * @returns {{ start: Date, end: Date }}
- */
-function billingCycle(startDay = 1, now = new Date()) {
-  const day = Math.min(28, Math.max(1, Math.floor(Number(startDay) || 1)));
-  const monthOffset = now.getDate() >= day ? 0 : -1;
-  return {
-    start: new Date(now.getFullYear(), now.getMonth() + monthOffset, day),
-    end: new Date(now.getFullYear(), now.getMonth() + monthOffset + 1, day),
-  };
-}
-
-/**
  * SQL expression for the start of a period.
  * @param {Period} period
  * @param {number} [cycleStartDay] Billing cycle start day; only affects "month".
@@ -62,55 +53,208 @@ function sinceExpr(period, cycleStartDay = 1) {
   return mods === null || mods === undefined ? `''` : `strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', ${mods}, 'utc')`;
 }
 
-const USAGE_COLUMNS = [
+const USAGE_COLUMN_LIST = [
   'session_id', 'turn_index', 'model', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
   'reasoning_tokens', 'total_nano_aiu', 'request_multiplier', 'duration_ms', 'time_to_first_token_ms', 'initiator',
   'api_endpoint', 'reasoning_effort', 'finish_reason', 'content_filter_triggered', 'token_details_json', 'agent_id', 'created_at',
-].join(', ');
+];
+const USAGE_COLUMNS = USAGE_COLUMN_LIST.join(', ');
+// Everything but the JSON column, which is most of the table's size and only the token-type split reads.
+const PERIOD_COLUMNS = USAGE_COLUMN_LIST.filter((c) => c !== 'token_details_json').join(', ');
+
+const VSC_COLUMN_LIST = [
+  'session_id', 'request_id', 'created_at', 'model', 'details', 'multiplier', 'prompt_tokens', 'output_tokens',
+  'tool_rounds', 'elapsed_ms', 'agent', 'workspace', 'title',
+];
 
 /**
- * sqlite3 -cmd arguments that define the unified temp views the queries use:
- * ev (model calls), ses (sessions), trn (user prompts), vsc (VS Code Chat requests).
- * Without a history database the views cover the Copilot store alone.
- * @param {string|undefined} historyPath
+ * Tables and columns of the Copilot store that every query depends on. The store's format is
+ * undocumented, so it is checked on every open: a change then produces a message naming what is
+ * missing instead of wrong numbers.
+ * @type {Record<string, string[]>}
+ */
+const STORE_SCHEMA = {
+  assistant_usage_events: ['id', ...USAGE_COLUMN_LIST],
+  sessions: ['id', 'cwd', 'repository', 'branch', 'summary'],
+  turns: ['session_id', 'turn_index', 'user_message', 'timestamp'],
+};
+
+/**
+ * Store tables only some breakdowns of the details view use; without them those breakdowns are
+ * empty and the view says why.
+ * @type {Record<string, string[]>}
+ */
+const OPTIONAL_STORE_SCHEMA = {
+  session_files: ['session_id', 'tool_name', 'first_seen_at'],
+  session_refs: ['ref_type', 'created_at'],
+};
+
+/** Tables of the extension's own history database (history.js). */
+const HISTORY_SCHEMA = {
+  extra_usage: USAGE_COLUMN_LIST,
+  extra_sessions: ['id', 'cwd', 'repository', 'branch', 'summary'],
+  extra_turns: ['session_id', 'turn_index', 'user_message', 'timestamp'],
+  vscode_requests: VSC_COLUMN_LIST,
+};
+
+/**
+ * "table.column" (or "table") for every required piece that is missing.
+ * @param {any} conn
+ * @param {Record<string, string[]>} required
+ * @param {string} [schema] Database name: main or an attached one.
  * @returns {string[]}
  */
-function viewArgs(historyPath) {
-  const h = !!historyPath && fs.existsSync(historyPath);
-  const stmts = [];
-  if (h) stmts.push(`ATTACH '${String(historyPath).replace(/'/g, "''")}' AS h`);
-  stmts.push(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS} FROM main.assistant_usage_events${h ? ` UNION ALL SELECT ${USAGE_COLUMNS} FROM h.extra_usage` : ''}`);
-  stmts.push(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${h ? ' UNION ALL SELECT id, cwd, repository, branch, summary FROM h.extra_sessions' : ''}`);
-  stmts.push(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${h ? ' UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns' : ''}`);
-  stmts.push(h
-    ? 'CREATE TEMP VIEW vsc AS SELECT * FROM h.vscode_requests'
-    : 'CREATE TEMP TABLE vsc (session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL, prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER, agent TEXT, workspace TEXT, title TEXT)');
-  return stmts.flatMap((s) => ['-cmd', s]);
+function missingSchema(conn, required, schema = 'main') {
+  const stmt = conn.prepare('SELECT name FROM pragma_table_info(?, ?)');
+  /** @type {string[]} */
+  const missing = [];
+  for (const [table, columns] of Object.entries(required)) {
+    const have = new Set(stmt.all(table, schema).map((/** @type {any} */ r) => r.name));
+    if (have.size === 0) missing.push(`table ${table}`);
+    else for (const c of columns) if (!have.has(c)) missing.push(`${table}.${c}`);
+  }
+  return missing;
 }
 
 /**
- * Runs one SQL statement against the database in read-only mode.
+ * schema_version of the store, or '?' when it has none.
+ * @param {any} conn
+ */
+function schemaVersion(conn) {
+  try {
+    const row = conn.prepare('SELECT MAX(version) AS v FROM main.schema_version').get();
+    return row && row.v !== null && row.v !== undefined ? String(row.v) : '?';
+  } catch {
+    return '?';
+  }
+}
+
+/**
+ * Throws when the store lacks a table or column the queries use (schema guard).
+ * @param {any} conn An open connection to the store.
+ * @param {string} [dbPath] For the message.
+ */
+function checkSchema(conn, dbPath = '') {
+  const missing = missingSchema(conn, STORE_SCHEMA);
+  if (missing.length) {
+    throw new Error(`The Copilot CLI session store${dbPath ? ` (${dbPath})` : ''} has schema version ${schemaVersion(conn)}, which this version of Copilot Spend Guard cannot read: missing ${missing.join(', ')}.`);
+  }
+}
+
+/** @param {string} file */
+function isFile(file) {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Attaches the history database as "h" when it exists and has the expected tables. A missing,
+ * unreadable or outdated history file is skipped: the store alone still gives correct totals.
+ * @param {any} conn
+ * @param {string} historyPath
+ * @returns {boolean}
+ */
+function attachHistory(conn, historyPath) {
+  if (!historyPath || !isFile(historyPath)) return false;
+  try {
+    conn.prepare('ATTACH DATABASE ? AS h').run(historyPath);
+  } catch {
+    return false;
+  }
+  try {
+    if (missingSchema(conn, HISTORY_SCHEMA, 'h').length === 0) return true;
+  } catch {
+    // Not a database: detach below.
+  }
+  try {
+    conn.exec('DETACH DATABASE h');
+  } catch {
+    // Nothing attached.
+  }
+  return false;
+}
+
+/**
+ * Defines the unified temp views the queries use: ev (model calls), ses (sessions),
+ * trn (user prompts), vsc (VS Code Chat requests). Without a history database the views cover
+ * the Copilot store alone. History rows are added only for sessions the store does not have, so a
+ * session present in both is never counted or joined twice (QA-6), even when the store gained it
+ * after the history was built.
+ * @param {any} conn
+ * @param {string} historyPath
+ */
+function createViews(conn, historyPath) {
+  const h = attachHistory(conn, historyPath);
+  conn.exec(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS} FROM main.assistant_usage_events${h
+    ? ` UNION ALL SELECT ${USAGE_COLUMNS} FROM h.extra_usage x
+        WHERE NOT EXISTS (SELECT 1 FROM main.assistant_usage_events m WHERE m.session_id = x.session_id)` : ''}`);
+  conn.exec(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${h
+    ? ` UNION ALL SELECT id, cwd, repository, branch, summary FROM h.extra_sessions x
+        WHERE NOT EXISTS (SELECT 1 FROM main.sessions m WHERE m.id = x.id)` : ''}`);
+  conn.exec(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${h
+    ? ` UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns x
+        WHERE NOT EXISTS (SELECT 1 FROM main.turns m WHERE m.session_id = x.session_id)` : ''}`);
+  conn.exec(h
+    ? `CREATE TEMP VIEW vsc AS SELECT ${VSC_COLUMN_LIST.join(', ')} FROM h.vscode_requests`
+    : 'CREATE TEMP TABLE vsc (session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL, prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER, agent TEXT, workspace TEXT, title TEXT)');
+  return h;
+}
+
+/**
+ * Opens the store read-only, checks its schema, optionally defines the views, runs `fn` and
+ * closes the connection.
+ * @template T
+ * @param {string} dbPath
+ * @param {string|undefined} historyPath undefined: no views; '' or a path: views (with history when it exists).
+ * @param {(conn: any, hasHistory: boolean) => T} fn Gets the connection and whether the history database is attached as "h".
+ * @returns {T}
+ */
+function withStore(dbPath, historyPath, fn) {
+  if (!isFile(dbPath)) throw new Error(`Copilot CLI session store not found: ${dbPath}`);
+  let conn;
+  try {
+    conn = db.openReadOnly(dbPath);
+  } catch (err) {
+    throw new Error(`Could not open the Copilot CLI session store ${dbPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
+    try {
+      checkSchema(conn, dbPath);
+    } catch (err) {
+      // "file is not a database" and similar surface on the first statement.
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(msg.startsWith('The Copilot CLI session store') ? msg : `Could not read the Copilot CLI session store ${dbPath}: ${msg}`);
+    }
+    const hasHistory = historyPath !== undefined ? createViews(conn, historyPath) : false;
+    return fn(conn, hasHistory);
+  } finally {
+    conn.close();
+  }
+}
+
+/**
+ * Runs one SELECT statement against the store, read-only, on the calling thread.
+ * @param {string} dbPath
+ * @param {string} sql
+ * @param {string} [historyPath] When given (even ''), the views ev/ses/trn/vsc are available.
+ * @returns {Array<Record<string, any>>}
+ */
+function querySync(dbPath, sql, historyPath) {
+  return withStore(dbPath, historyPath, (conn) => db.plain(conn.prepare(sql).all()));
+}
+
+/**
+ * Runs one SELECT statement against the database in read-only mode, off the calling thread.
  * @param {string} dbPath Absolute path to session-store.db.
  * @param {string} sql A single SELECT statement.
  * @param {string} [historyPath] The extension's history database; when given, the views ev/ses/trn/vsc are available.
  * @returns {Promise<Array<Record<string, any>>>} Result rows.
  */
 function runQuery(dbPath, sql, historyPath) {
-  const args = ['-json', '-readonly', ...(historyPath !== undefined ? viewArgs(historyPath) : []), dbPath, sql];
-  return new Promise((resolve, reject) => {
-    execFile(SQLITE3, args, { maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error((stderr || err.message).trim()));
-        return;
-      }
-      const text = stdout.trim();
-      try {
-        resolve(text ? JSON.parse(text) : []);
-      } catch (parseErr) {
-        reject(parseErr);
-      }
-    });
-  });
+  return db.runTask('query', { dbPath, sql, historyPath });
 }
 
 /**
@@ -138,17 +282,15 @@ function runQuery(dbPath, sql, historyPath) {
  */
 
 /**
- * Totals for the status bar: day, last hour, week, month, plus the most recently active session.
- * @param {string} dbPath Absolute path to session-store.db.
- * @param {string} [historyPath] The extension's history database ('' when none).
+ * getSummary on the calling thread (the worker's entry point).
+ * @param {string} dbPath
+ * @param {string} [historyPath]
  * @param {QueryOptions} [opts]
- * @returns {Promise<Summary>}
+ * @returns {Summary}
  */
-async function getSummary(dbPath, historyPath = '', opts = {}) {
-  const [totalsRows, lastRows] = await Promise.all([
-    runQuery(
-      dbPath,
-      `WITH b AS (
+function summarySync(dbPath, historyPath = '', opts = {}) {
+  return withStore(dbPath, historyPath || '', (conn) => {
+    const t = /** @type {Record<string, any>} */ (conn.prepare(`WITH b AS (
         SELECT ${sinceExpr('month', opts.cycleStartDay)} AS m, ${sinceExpr('week')} AS w, ${sinceExpr('today')} AS d,
                strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') AS h
       )
@@ -160,31 +302,39 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
         COALESCE(SUM(CASE WHEN e.created_at >= b.m THEN 1 END), 0) AS monthCalls,
         COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 END), 0) AS dayCalls
       FROM ev e, b
-      WHERE e.created_at >= min(b.m, b.w)`,
-      historyPath
-    ),
-    runQuery(
-      dbPath,
-      `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
-                  FROM assistant_usage_events ORDER BY id DESC LIMIT 1)
+      WHERE e.created_at >= min(b.m, b.w)`).get() || {});
+    // The latest call is in the store, and the views take no history rows for a session the store
+    // has, so the base table (and its session index) gives the same answer as ev, much faster.
+    const l = conn.prepare(`WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
+                  FROM main.assistant_usage_events ORDER BY id DESC LIMIT 1)
       SELECT l.session_id AS id, l.created_at AS lastAt, s.summary AS summary, s.cwd AS cwd,
-        (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id) ${CR} AS credits,
-        (SELECT COUNT(*) FROM ev WHERE session_id = l.session_id) AS calls,
+        COALESCE((SELECT SUM(total_nano_aiu) FROM main.assistant_usage_events WHERE session_id = l.session_id), 0) ${CR} AS credits,
+        (SELECT COUNT(*) FROM main.assistant_usage_events WHERE session_id = l.session_id) AS calls,
         l.reasoning_effort AS effort, l.model AS model, l.input_tokens AS contextTokens
-      FROM l LEFT JOIN ses s ON s.id = l.session_id`,
-      historyPath
-    ),
-  ]);
-  const t = totalsRows[0] || {};
-  return {
-    monthCredits: Number(t.monthCredits || 0),
-    weekCredits: Number(t.weekCredits || 0),
-    dayCredits: Number(t.dayCredits || 0),
-    hourCredits: Number(t.hourCredits || 0),
-    monthCalls: Number(t.monthCalls || 0),
-    dayCalls: Number(t.dayCalls || 0),
-    lastSession: lastRows[0] ? /** @type {LastSession} */ (lastRows[0]) : null,
-  };
+      FROM l LEFT JOIN ses s ON s.id = l.session_id`).get();
+    return {
+      monthCredits: Number(t.monthCredits || 0),
+      weekCredits: Number(t.weekCredits || 0),
+      dayCredits: Number(t.dayCredits || 0),
+      hourCredits: Number(t.hourCredits || 0),
+      monthCalls: Number(t.monthCalls || 0),
+      dayCalls: Number(t.dayCalls || 0),
+      lastSession: l
+        ? /** @type {LastSession} */ ({ ...l, credits: Number(l.credits || 0), calls: Number(l.calls || 0), contextTokens: Number(l.contextTokens || 0) })
+        : null,
+    };
+  });
+}
+
+/**
+ * Totals for the status bar: day, last hour, week, month, plus the most recently active session.
+ * @param {string} dbPath Absolute path to session-store.db.
+ * @param {string} [historyPath] The extension's history database ('' when none).
+ * @param {QueryOptions} [opts]
+ * @returns {Promise<Summary>}
+ */
+function getSummary(dbPath, historyPath = '', opts = {}) {
+  return db.runTask('summary', { dbPath, historyPath, opts: { ...opts } });
 }
 
 /**
@@ -197,7 +347,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
  * @property {Array<Record<string, any>>} byEffort
  * @property {Array<Record<string, any>>} byModel
  * @property {Array<Record<string, any>>} byFinish Finish reasons.
- * @property {Array<Record<string, any>>} byContext Calls bucketed by context size.
+ * @property {Array<Record<string, any>>} byContext Calls bucketed by context size (0 = unknown).
  * @property {Array<Record<string, any>>} byRepo
  * @property {Array<Record<string, any>>} topSessions
  * @property {Array<Record<string, any>>} topPrompts Most expensive user prompts (turns).
@@ -210,28 +360,140 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
  * @property {Array<Record<string, any>>} monthly Per calendar month.
  * @property {{ totals: Record<string, any>, byModel: Array<Record<string, any>>, daily: Array<Record<string, any>>, byWorkspace: Array<Record<string, any>> }} vscode
  *   VS Code Chat (tokens only, no cost).
+ * @property {string[]} errors Breakdowns that could not be computed, with the reason; the others are still returned.
  */
 
 /**
- * Every breakdown for the details view, scoped to a period.
- * @param {string} dbPath Absolute path to session-store.db.
- * @param {Period} period
- * @param {string} [historyPath] The extension's history database ('' when none).
- * @param {QueryOptions} [opts]
- * @returns {Promise<Details>}
+ * SQL for the reasoning effort of a session's latest call (all time). Store sessions use the
+ * store's (session_id, id) index; the views take history rows only for sessions the store lacks.
+ * @param {string} idExpr
+ * @param {boolean} hasHistory
  */
-async function getDetails(dbPath, period, historyPath = '', opts = {}) {
-  const P = `p AS (SELECT ${sinceExpr(period, opts.cycleStartDay)} AS s)`;
-  const TOP = Math.min(200, Math.max(1, Math.floor(Number(opts.topN) || 15)));
-  const E = `ev e, p WHERE e.created_at >= p.s`;
-  const q = (/** @type {string} */ sql) => runQuery(dbPath, sql, historyPath);
+function latestEffortSql(idExpr, hasHistory) {
+  const store = `(SELECT x.reasoning_effort FROM main.assistant_usage_events x WHERE x.session_id = ${idExpr} ORDER BY x.id DESC LIMIT 1)`;
+  if (!hasHistory) return store;
+  return `CASE WHEN EXISTS (SELECT 1 FROM main.assistant_usage_events m WHERE m.session_id = ${idExpr}) THEN ${store}
+    ELSE (SELECT x.reasoning_effort FROM h.extra_usage x WHERE x.session_id = ${idExpr} ORDER BY x.created_at DESC LIMIT 1) END`;
+}
 
-  const [
-    totals, percentiles, byTokenType, byInitiator, byEffort, byModel, byFinish, byContext,
-    byRepo, topSessions, topPrompts, hourly, weekday, daily, weekly, files, refs, prompts,
-    monthly, vscTotals, vscByModel, vscDaily, vscByWorkspace,
-  ] = await Promise.all([
-    q(`WITH ${P} SELECT
+/**
+ * A number from a dynamically typed value: numeric text counts, anything else is 0.
+ * @param {unknown} v
+ */
+function num(v) {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * The value at offset floor(n * q) of the ascending values, or null when there are none.
+ * @param {Float64Array} sorted
+ * @param {number} q
+ */
+function quantile(sorted, q) {
+  return sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : null;
+}
+
+/**
+ * p50/p95 of latency and context size over the period table pe, in one scan.
+ * @param {any} conn
+ */
+function periodPercentiles(conn) {
+  /** @type {number[]} */ const d = [];
+  /** @type {number[]} */ const t = [];
+  /** @type {number[]} */ const i = [];
+  for (const r of conn.prepare('SELECT duration_ms AS d, time_to_first_token_ms AS t, input_tokens AS i FROM pe').iterate()) {
+    if (typeof r.d === 'number') d.push(r.d);
+    if (typeof r.t === 'number') t.push(r.t);
+    if (typeof r.i === 'number') i.push(r.i);
+  }
+  const sd = Float64Array.from(d).sort();
+  const st = Float64Array.from(t).sort();
+  const si = Float64Array.from(i).sort();
+  return {
+    durationP50: quantile(sd, 0.5), durationP95: quantile(sd, 0.95), ttftP95: quantile(st, 0.95),
+    contextP50: quantile(si, 0.5), contextP95: quantile(si, 0.95),
+  };
+}
+
+/**
+ * Cost split by token type from token_details_json: an array of
+ * { tokenType, tokenCount, costPerBatch, batchSize } with prices in nano-AIU per batch. Values of
+ * any other shape are skipped (QA-13).
+ * @param {any} conn
+ * @param {string} since SQL expression for the period start.
+ * @returns {Array<{ tokenType: string, tokens: number, credits: number }>}
+ */
+function tokenTypeSplit(conn, since) {
+  /** @type {Map<string, { tokenType: string, tokens: number, nano: number }>} */
+  const acc = new Map();
+  const stmt = conn.prepare(`SELECT token_details_json AS j FROM ev WHERE created_at >= ${since} AND token_details_json IS NOT NULL`);
+  for (const r of stmt.iterate()) {
+    if (typeof r.j !== 'string') continue;
+    let items;
+    try {
+      items = JSON.parse(r.j);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(items)) continue;
+    for (const o of items) {
+      if (!o || typeof o !== 'object' || Array.isArray(o)) continue;
+      const type = o.tokenType === null || o.tokenType === undefined || o.tokenType === '' ? '(unknown)' : String(o.tokenType);
+      let e = acc.get(type);
+      if (!e) acc.set(type, (e = { tokenType: type, tokens: 0, nano: 0 }));
+      const count = num(o.tokenCount);
+      const batch = num(o.batchSize);
+      e.tokens += count;
+      if (batch !== 0) e.nano += (count * num(o.costPerBatch)) / batch;
+    }
+  }
+  return [...acc.values()]
+    .map((e) => ({ tokenType: e.tokenType, tokens: e.tokens, credits: e.nano / NANO_PER_CREDIT }))
+    .sort((a, b) => b.credits - a.credits);
+}
+
+/**
+ * getDetails on the calling thread (the worker's entry point).
+ * @param {string} dbPath
+ * @param {Period} period
+ * @param {string} [historyPath]
+ * @param {QueryOptions} [opts]
+ * @returns {Details}
+ */
+function detailsSync(dbPath, period, historyPath = '', opts = {}) {
+  if (!Object.prototype.hasOwnProperty.call(PERIOD_MODIFIERS, period)) throw new Error(`Unknown period: ${period}`);
+  const since = sinceExpr(period, opts.cycleStartDay);
+  const P = `p AS (SELECT ${since} AS s)`;
+  const TOP = Math.min(200, Math.max(1, Math.floor(Number(opts.topN) || 15)));
+
+  return withStore(dbPath, historyPath || '', (conn, hasHistory) => {
+    /** @type {string[]} */
+    const errors = [];
+    const missingOptional = missingSchema(conn, OPTIONAL_STORE_SCHEMA);
+    const has = (/** @type {string} */ table) => !missingOptional.some((m) => m === `table ${table}` || m.startsWith(`${table}.`));
+    if (missingOptional.length) errors.push(`The session store (schema version ${schemaVersion(conn)}) lacks ${missingOptional.join(', ')}; the breakdowns that use it are empty.`);
+
+    // The period's calls, without the large JSON column, scanned once; every breakdown reads this.
+    // lt is the local time, converted once instead of in every breakdown.
+    conn.exec(`CREATE TEMP TABLE pe AS SELECT ${PERIOD_COLUMNS}, datetime(created_at, 'localtime') AS lt FROM ev WHERE created_at >= ${since}`);
+
+    /**
+     * One breakdown. A failure costs only that breakdown, not the whole view (QA-13).
+     * @param {string} name
+     * @param {string | (() => Array<Record<string, any>>)} sql A statement, or a function computing the rows.
+     * @returns {Array<Record<string, any>>}
+     */
+    const q = (name, sql) => {
+      try {
+        return typeof sql === 'function' ? sql() : db.plain(conn.prepare(sql).all());
+      } catch (err) {
+        errors.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+        return [];
+      }
+    };
+
+    const totals = q('totals', `SELECT
         COUNT(*) AS calls,
         COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits,
         COALESCE(SUM(e.input_tokens), 0) AS inputTokens,
@@ -250,108 +512,112 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         COALESCE(SUM(CASE WHEN e.initiator = 'compaction' THEN 1 END), 0) AS compactions,
         COALESCE(SUM(e.content_filter_triggered), 0) AS contentFilterHits,
         MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
-      FROM ${E}`),
-    q(`WITH ${P},
-        f AS (SELECT e.duration_ms AS d, e.input_tokens AS i, e.time_to_first_token_ms AS t FROM ${E})
-      SELECT
-        (SELECT d FROM f WHERE d IS NOT NULL ORDER BY d LIMIT 1 OFFSET (SELECT COUNT(d) / 2 FROM f)) AS durationP50,
-        (SELECT d FROM f WHERE d IS NOT NULL ORDER BY d LIMIT 1 OFFSET (SELECT CAST(COUNT(d) * 0.95 AS INT) FROM f)) AS durationP95,
-        (SELECT t FROM f WHERE t IS NOT NULL ORDER BY t LIMIT 1 OFFSET (SELECT CAST(COUNT(t) * 0.95 AS INT) FROM f)) AS ttftP95,
-        (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT COUNT(i) / 2 FROM f)) AS contextP50,
-        (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT CAST(COUNT(i) * 0.95 AS INT) FROM f)) AS contextP95`),
-    q(`WITH ${P} SELECT json_extract(j.value, '$.tokenType') AS tokenType,
-        SUM(json_extract(j.value, '$.tokenCount')) AS tokens,
-        SUM(json_extract(j.value, '$.tokenCount') * json_extract(j.value, '$.costPerBatch') / json_extract(j.value, '$.batchSize')) ${CR} AS credits
-      FROM ev e JOIN p CROSS JOIN json_each(e.token_details_json) j
-      WHERE e.created_at >= p.s AND json_valid(e.token_details_json)
-      GROUP BY tokenType ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
-      FROM ${E} GROUP BY initiator ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(e.reasoning_effort, ''), '(none)') AS effort, COUNT(*) AS calls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext,
+      FROM pe e`);
+    const percentiles = q('percentiles', () => [periodPercentiles(conn)]);
+    // Parsed here rather than with json_extract per element, which is four times slower.
+    const byTokenType = q('byTokenType', () => tokenTypeSplit(conn, since));
+    const byInitiator = q('byInitiator', `SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
+        COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
+      FROM pe e GROUP BY 1 ORDER BY credits DESC`);
+    const byEffort = q('byEffort', `SELECT COALESCE(NULLIF(e.reasoning_effort, ''), '(none)') AS effort, COUNT(*) AS calls,
+        COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, AVG(e.input_tokens) AS avgContext,
         SUM(e.reasoning_tokens) AS reasoningTokens
-      FROM ${E} GROUP BY effort ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT e.model AS model, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+      FROM pe e GROUP BY 1 ORDER BY credits DESC`);
+    const byModel = q('byModel', `SELECT e.model AS model, COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits,
         SUM(e.input_tokens) AS inputTokens, SUM(e.cache_read_tokens) AS cacheReadTokens,
         SUM(e.output_tokens) AS outputTokens, SUM(e.reasoning_tokens) AS reasoningTokens,
         AVG(e.request_multiplier) AS multiplier, AVG(e.duration_ms) AS avgDurationMs
-      FROM ${E} GROUP BY e.model ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(e.finish_reason, ''), '(none)') AS finishReason, COUNT(*) AS calls,
-        SUM(e.total_nano_aiu) ${CR} AS credits
-      FROM ${E} GROUP BY finishReason ORDER BY calls DESC`),
-    q(`WITH ${P} SELECT
-        CASE WHEN e.input_tokens < 50000 THEN 1 WHEN e.input_tokens < 100000 THEN 2
+      FROM pe e GROUP BY e.model ORDER BY credits DESC`);
+    const byFinish = q('byFinish', `SELECT COALESCE(NULLIF(e.finish_reason, ''), '(none)') AS finishReason, COUNT(*) AS calls,
+        COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits
+      FROM pe e GROUP BY 1 ORDER BY calls DESC`);
+    // Bucket 0: no context size recorded, so it is not counted as "> 400K" (QA-14).
+    const byContext = q('byContext', `SELECT
+        CASE WHEN e.input_tokens IS NULL THEN 0 WHEN e.input_tokens < 50000 THEN 1 WHEN e.input_tokens < 100000 THEN 2
              WHEN e.input_tokens < 200000 THEN 3 WHEN e.input_tokens < 400000 THEN 4 ELSE 5 END AS bucket,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.total_nano_aiu) ${CR} AS avgCredits
-      FROM ${E} GROUP BY bucket ORDER BY bucket`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo,
-        COUNT(DISTINCT e.session_id) AS sessions, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
-      FROM ev e JOIN p LEFT JOIN ses s ON s.id = e.session_id
-      WHERE e.created_at >= p.s GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
-    q(`WITH ${P}, top AS (
-        SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, AVG(e.total_nano_aiu) ${CR} AS avgCredits
+      FROM pe e GROUP BY bucket ORDER BY bucket`);
+    const byRepo = q('byRepo', `SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo,
+        COUNT(DISTINCT e.session_id) AS sessions, COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits
+      FROM pe e LEFT JOIN ses s ON s.id = e.session_id
+      GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`);
+    const topSessions = q('topSessions', `WITH top AS (
+        SELECT e.session_id AS id, COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits,
                MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt, MAX(e.input_tokens) AS maxContext
-        FROM ${E} GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
+        FROM pe e GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, s.summary AS summary, s.cwd AS cwd, s.branch AS branch,
         (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> '') AS prompts,
-        (SELECT COUNT(*) FROM session_files f WHERE f.session_id = top.id) AS files,
-        (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id ORDER BY x.created_at DESC LIMIT 1) AS effort
-      FROM top LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`),
-    q(`WITH ${P}, top AS (
-        SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        ${has('session_files') ? '(SELECT COUNT(*) FROM main.session_files f WHERE f.session_id = top.id)' : '0'} AS files,
+        ${latestEffortSql('top.id', hasHistory)} AS effort
+      FROM top LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`);
+    const topPrompts = q('topPrompts', `WITH top AS (
+        SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits,
                MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
-        FROM ${E} AND e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
-      SELECT top.*, substr(t.user_message, 1, 160) AS prompt, s.cwd AS cwd
-      FROM top LEFT JOIN trn t ON t.session_id = top.sid AND t.turn_index = top.turn
-      LEFT JOIN ses s ON s.id = top.sid ORDER BY top.credits DESC`),
-    q(`WITH ${P} SELECT CAST(strftime('%H', e.created_at, 'localtime') AS INT) AS hour, COUNT(*) AS calls,
-        SUM(e.total_nano_aiu) ${CR} AS credits
-      FROM ${E} GROUP BY hour ORDER BY hour`),
-    q(`WITH ${P} SELECT CAST(strftime('%w', e.created_at, 'localtime') AS INT) AS weekday, COUNT(*) AS calls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT date(e.created_at, 'localtime')) AS days
-      FROM ${E} GROUP BY weekday ORDER BY weekday`),
-    q(`WITH ${P} SELECT date(e.created_at, 'localtime') AS day, COUNT(*) AS calls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
+        FROM pe e WHERE e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
+      SELECT top.*,
+        (SELECT substr(t.user_message, 1, 160) FROM trn t WHERE t.session_id = top.sid AND t.turn_index = top.turn LIMIT 1) AS prompt,
+        (SELECT s.cwd FROM ses s WHERE s.id = top.sid LIMIT 1) AS cwd
+      FROM top ORDER BY top.credits DESC`);
+    const hourly = q('hourly', `SELECT CAST(strftime('%H', e.lt) AS INT) AS hour, COUNT(*) AS calls,
+        COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits
+      FROM pe e GROUP BY hour ORDER BY hour`);
+    const weekday = q('weekday', `SELECT CAST(strftime('%w', e.lt) AS INT) AS weekday, COUNT(*) AS calls,
+        COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, COUNT(DISTINCT date(e.lt)) AS days
+      FROM pe e GROUP BY weekday ORDER BY weekday`);
+    const daily = q('daily', `SELECT date(e.lt) AS day, COUNT(*) AS calls,
+        COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
         SUM(e.output_tokens) AS outputTokens, COUNT(DISTINCT e.session_id) AS sessions
-      FROM ${E} GROUP BY day ORDER BY day DESC LIMIT 3700`),
-    q(`WITH ${P} SELECT strftime('%Y-W%W', e.created_at, 'localtime') AS week, MIN(date(e.created_at, 'localtime')) AS fromDay,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
-      FROM ${E} GROUP BY week ORDER BY week DESC LIMIT 520`),
-    q(`WITH ${P} SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
-      FROM session_files f, p WHERE replace(f.first_seen_at, ' ', 'T') >= p.s GROUP BY tool ORDER BY files DESC`),
-    q(`WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count
-      FROM session_refs r, p WHERE replace(r.created_at, ' ', 'T') >= p.s GROUP BY refType ORDER BY count DESC`),
-    q(`WITH ${P} SELECT COUNT(*) AS prompts
-      FROM trn t, p WHERE replace(t.timestamp, ' ', 'T') >= p.s AND t.user_message <> ''`),
-    q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT e.session_id) AS sessions,
-        COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
-      FROM ${E} GROUP BY month ORDER BY month DESC`),
-    q(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
+      FROM pe e GROUP BY day ORDER BY day DESC LIMIT 3700`);
+    const weekly = q('weekly', `SELECT strftime('%Y-W%W', e.lt) AS week, MIN(date(e.lt)) AS fromDay,
+        COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits
+      FROM pe e GROUP BY week ORDER BY week DESC LIMIT 520`);
+    const files = has('session_files') ? q('files', `WITH ${P} SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
+      FROM main.session_files f, p WHERE replace(f.first_seen_at, ' ', 'T') >= p.s GROUP BY tool ORDER BY files DESC`) : [];
+    const refs = has('session_refs') ? q('refs', `WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count
+      FROM main.session_refs r, p WHERE replace(r.created_at, ' ', 'T') >= p.s GROUP BY refType ORDER BY count DESC`) : [];
+    const prompts = q('prompts', `WITH ${P} SELECT COUNT(*) AS prompts
+      FROM trn t, p WHERE replace(t.timestamp, ' ', 'T') >= p.s AND t.user_message <> ''`);
+    const monthly = q('monthly', `SELECT strftime('%Y-%m', e.lt) AS month, COUNT(*) AS calls,
+        COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, COUNT(DISTINCT e.session_id) AS sessions,
+        COUNT(DISTINCT date(e.lt)) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
+      FROM pe e GROUP BY month ORDER BY month DESC`);
+    const vscTotals = q('vscode.totals', `WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, MIN(v.created_at) AS firstAt, MAX(v.created_at) AS lastAt
-      FROM vsc v, p WHERE v.created_at >= p.s`),
-    q(`WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
+      FROM vsc v, p WHERE v.created_at >= p.s`);
+    const vscByModel = q('vscode.byModel', `WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests
-      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC`),
-    q(`WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
+      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC`);
+    const vscDaily = q('vscode.daily', `WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens
-      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY day ORDER BY day DESC LIMIT 3700`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(v.workspace, ''), '(unknown)') AS workspace, COUNT(*) AS requests,
+      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY day ORDER BY day DESC LIMIT 3700`);
+    const vscByWorkspace = q('vscode.byWorkspace', `WITH ${P} SELECT COALESCE(NULLIF(v.workspace, ''), '(unknown)') AS workspace, COUNT(*) AS requests,
         COUNT(DISTINCT v.session_id) AS sessions, SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens
-      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`),
-  ]);
+      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`);
 
-  return {
-    period,
-    totals: { ...(totals[0] || {}), prompts: Number(prompts[0]?.prompts || 0) },
-    percentiles: percentiles[0] || {},
-    byTokenType, byInitiator, byEffort, byModel, byFinish, byContext, byRepo,
-    topSessions, topPrompts, hourly, weekday, daily, weekly, files, refs, monthly,
-    vscode: { totals: vscTotals[0] || {}, byModel: vscByModel, daily: vscDaily, byWorkspace: vscByWorkspace },
-  };
+    return {
+      period,
+      totals: { ...(totals[0] || {}), prompts: Number(prompts[0]?.prompts || 0) },
+      percentiles: percentiles[0] || {},
+      byTokenType, byInitiator, byEffort, byModel, byFinish, byContext, byRepo,
+      topSessions, topPrompts, hourly, weekday, daily, weekly, files, refs, monthly,
+      vscode: { totals: vscTotals[0] || {}, byModel: vscByModel, daily: vscDaily, byWorkspace: vscByWorkspace },
+      errors,
+    };
+  });
+}
+
+/**
+ * Every breakdown for the details view, scoped to a period.
+ * @param {string} dbPath Absolute path to session-store.db.
+ * @param {Period} period
+ * @param {string} [historyPath] The extension's history database ('' when none).
+ * @param {QueryOptions} [opts]
+ * @returns {Promise<Details>}
+ */
+function getDetails(dbPath, period, historyPath = '', opts = {}) {
+  return db.runTask('details', { dbPath, period, historyPath, opts: { ...opts } });
 }
 
 /**
@@ -360,115 +626,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
  * @property {number} [topN] Rows in the "top" tables.
  */
 
-/**
- * @typedef {Object} Budget
- * @property {number} monthlyBudget Included AI credits per month.
- * @property {number} workdays Working days used to derive the daily budget.
- * @property {number} [cycleStartDay] Billing cycle start day (1-28).
- * @property {'month'|'day'|'off'} [colorBy] Which budget drives the warning level.
- * @property {number} [warningAtPercent]
- * @property {number} [errorAtPercent]
- */
-
-/**
- * @typedef {Object} Status
- * @property {number} dayBudget
- * @property {number} dayPct
- * @property {number} monthPct
- * @property {number} forecastCredits Linear projection of this month's spend to month end.
- * @property {number} overBudgetCredits Credits above the monthly budget (0 when within).
- * @property {'ok'|'warning'|'error'} level
- */
-
-/**
- * Compares spend with the budget.
- * @param {Summary} summary
- * @param {Budget} budget
- * @param {Date} [now]
- * @returns {Status}
- */
-function computeStatus(summary, budget, now = new Date()) {
-  const dayBudget = budget.monthlyBudget / budget.workdays;
-  const dayPct = dayBudget > 0 ? (summary.dayCredits / dayBudget) * 100 : 0;
-  const monthPct = budget.monthlyBudget > 0 ? (summary.monthCredits / budget.monthlyBudget) * 100 : 0;
-  const cycle = billingCycle(budget.cycleStartDay, now);
-  const DAY_MS = 86400000;
-  const daysElapsed = Math.max(1, Math.ceil((now.getTime() - cycle.start.getTime()) / DAY_MS));
-  const daysInCycle = Math.max(1, Math.round((cycle.end.getTime() - cycle.start.getTime()) / DAY_MS));
-  const forecastCredits = (summary.monthCredits / daysElapsed) * daysInCycle;
-  const overBudgetCredits = Math.max(0, summary.monthCredits - budget.monthlyBudget);
-
-  /** @type {'ok'|'warning'|'error'} */
-  let level = 'ok';
-  const colorBy = budget.colorBy || 'month';
-  if (colorBy !== 'off') {
-    const pct = colorBy === 'day' ? dayPct : monthPct;
-    if (pct >= (budget.errorAtPercent ?? 100)) {
-      level = 'error';
-    } else if (pct >= (budget.warningAtPercent ?? 75)) {
-      level = 'warning';
-    }
-  }
-  return { dayBudget, dayPct, monthPct, forecastCredits, overBudgetCredits, level };
-}
-
-/**
- * The budget computeStatus needs, from the extension's settings (whose key for the cycle start
- * is billingCycleStartDay, not cycleStartDay).
- * @param {Record<string, any>} cfg
- * @returns {Budget}
- */
-function toBudget(cfg) {
-  return {
-    monthlyBudget: cfg.monthlyBudget,
-    workdays: cfg.workdays,
-    cycleStartDay: cfg.billingCycleStartDay,
-    colorBy: cfg.colorBy,
-    warningAtPercent: cfg.warningAtPercent,
-    errorAtPercent: cfg.errorAtPercent,
-  };
-}
-
-/**
- * Plain-language observations about what drives the cost, for the details view.
- * @param {Details} d
- * @returns {string[]}
- */
-function insights(d) {
-  const total = Number(d.totals.credits || 0);
-  if (total <= 0) return [];
-  const out = [];
-  /** @param {number} c */
-  const pct = (c) => Math.round((c / total) * 100);
-
-  const max = d.byEffort.find((r) => r.effort === 'max');
-  if (max && pct(max.credits) >= 30) {
-    out.push(`Reasoning effort "max" accounts for ${pct(max.credits)}% of the cost. Using High or Auto for routine work cuts this the most.`);
-  }
-  const sub = d.byInitiator.find((r) => r.initiator === 'sub-agent');
-  if (sub && pct(sub.credits) >= 30) {
-    out.push(`Sub-agents account for ${pct(sub.credits)}% of the cost (${Math.round(sub.calls).toLocaleString('en-US')} calls). Each sub-agent call resends its own context; fewer or narrower sub-agents save the most here.`);
-  }
-  const write = d.byTokenType.find((r) => r.tokenType === 'cache_write');
-  if (write && pct(write.credits) >= 25) {
-    out.push(`Cache writes are ${pct(write.credits)}% of the cost: the context keeps changing, so the prompt cache is rebuilt often. Stable instructions and fewer context switches help.`);
-  }
-  const avgCtx = Number(d.totals.avgContext || 0);
-  if (avgCtx >= 150000) {
-    out.push(`The average call sends ${Math.round(avgCtx / 1000)}K tokens of context. Starting new sessions for new tasks, or /compact, keeps every later call cheaper.`);
-  }
-  const prompts = Number(d.totals.prompts || 0);
-  if (prompts > 0) {
-    const callsPerPrompt = Number(d.totals.calls || 0) / prompts;
-    if (callsPerPrompt >= 20) {
-      out.push(`Each prompt triggers ${Math.round(callsPerPrompt)} model calls on average. Long autonomous runs are where the cost accumulates.`);
-    }
-  }
-  const big = d.byContext.find((r) => r.bucket === 5);
-  if (big && pct(big.credits) >= 30) {
-    out.push(`Calls with more than 400K tokens of context are ${pct(big.credits)}% of the cost.`);
-  }
-  return out;
-}
-
-module.exports = { SQLITE3, runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+module.exports = {
+  runQuery, getSummary, getDetails, querySync, summarySync, detailsSync, checkSchema, STORE_SCHEMA,
+  computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT,
+};

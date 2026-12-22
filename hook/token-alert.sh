@@ -1,10 +1,16 @@
 #!/bin/bash
-# Copilot CLI usage alert: reads per-call AI-credit usage from the local session store
-# and warns (macOS notification / popup) when spend crosses budget thresholds.
-# Warnings never add context for the model (that would cost tokens). Blocking tool calls
-# is opt-in ("hard stops") and only happens on preToolUse.
+# Copilot CLI usage alert, bash implementation (macOS, Linux): reads per-call AI-credit usage from
+# the local session store and warns (desktop notification / popup) when spend crosses budget
+# thresholds. Warnings never add context for the model (that would cost tokens). Blocking tool
+# calls is opt-in ("hard stops") and only happens on preToolUse.
 #
-# token-alert.js next to it is the Node.js implementation of the same hook; keep the two in step.
+# token-alert.js next to it is the Node.js implementation of the same hook. When the installer
+# recorded a runtime (file "runtime" next to this script: line 1 its absolute path, line 2 "node" or
+# "electron") and that runtime still exists, this script only starts token-alert.js with it (see
+# below for how a runtime that fails is handled). Otherwise it is the hook: `install-hook --bash`, or the fallback when the
+# recorded runtime has gone away (an nvm version removed, VS Code moved). Both implementations read
+# the same config.env and state files and must behave the same (test/hook.test.js runs every case
+# against each); keep the two in step.
 #
 # Usage:
 #   token-alert.sh <event>   (from the hook, event JSON on stdin) where <event> is one of
@@ -17,6 +23,10 @@
 # then from TOKEN_ALERT_* environment variables, then from the defaults below. Every value is
 # validated before use; an invalid one falls back to its default.
 #
+# Needs bash 3.2 or later and /usr/bin/sqlite3 (3.38 or later, for its JSON functions). Dialogs:
+# osascript on macOS; zenity or kdialog (notify-send for notifications) on Linux with a desktop
+# session. Without a dialog program a reached limit is blocked without asking.
+#
 # Hard stops are a guard-rail against runaway cost, not a security boundary: an agent that runs
 # as the same user can edit this script, its config and its state.
 
@@ -24,25 +34,94 @@ set -u
 
 HOOK_VERSION=4
 
-# Fixed system paths: a repository-controlled PATH entry must not answer for sqlite3 or osascript.
-# COPILOT_METER_TEST_BIN lets the test suite put stubs (osascript) first.
-PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-[ -n "${COPILOT_METER_TEST_BIN:-}" ] && PATH="$COPILOT_METER_TEST_BIN:$PATH"
-export PATH
-
-COPILOT_DIR="${COPILOT_HOME:-$HOME/.copilot}"
-DB="$COPILOT_DIR/session-store.db"
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
 SELF_DIR="$(cd "$SELF_DIR" && pwd)"
+
+# The Node.js hook, when a runtime is recorded and still there. Copilot CLI denies a preToolUse
+# call whose hook exits non-zero or cannot be started, so for hook events the runtime runs as a
+# child: when it exits non-zero (it does not start, or crashes; token-alert.js itself always exits
+# 0 for hook events) this script runs the bash hook on the same payload instead. Signals are passed
+# on, so a dialog is still taken down when Copilot CLI ends the hook. report and popup exec it.
+RUNTIME_GONE=""
+RUNTIME_FAILED=""
+PAYLOAD_READ=""
+payload=""
+if [ -r "$SELF_DIR/runtime" ]; then
+  rt_path=""
+  rt_kind=""
+  { IFS= read -r rt_path; IFS= read -r rt_kind; } < "$SELF_DIR/runtime"
+  rt_path="${rt_path%$'\r'}"
+  rt_kind="${rt_kind%$'\r'}"
+  if [[ "$rt_path" == /* ]] && [ -f "$rt_path" ] && [ -x "$rt_path" ] && [ -r "$SELF_DIR/token-alert.js" ]; then
+    if [ "$rt_kind" = electron ]; then
+      ELECTRON_RUN_AS_NODE=1
+      export ELECTRON_RUN_AS_NODE
+    fi
+    case "${1:-report}" in
+      report|popup) exec "$rt_path" "$SELF_DIR/token-alert.js" "$@" ;;
+    esac
+    [ -t 0 ] || payload="$(/bin/cat 2>/dev/null)"
+    PAYLOAD_READ=1
+    rt_pid=""
+    rt_signalled=""
+    forward() { rt_signalled=1; [ -n "$rt_pid" ] && kill -s "$1" "$rt_pid" 2>/dev/null; }
+    trap 'forward TERM' TERM
+    trap 'forward INT' INT
+    trap 'forward HUP' HUP
+    "$rt_path" "$SELF_DIR/token-alert.js" "$@" <<< "$payload" &
+    rt_pid=$!
+    rt_status=0
+    # wait returns early (status > 128) when a trapped signal arrives: wait again for the exit.
+    while :; do
+      wait "$rt_pid"
+      rt_status=$?
+      kill -0 "$rt_pid" 2>/dev/null || break
+    done
+    trap - TERM INT HUP
+    # Ended by Copilot CLI: token-alert.js answered for itself; never start a dialog now.
+    { [ "$rt_status" -eq 0 ] || [ -n "$rt_signalled" ]; } && exit 0
+    RUNTIME_FAILED="$rt_path (exit status $rt_status)"
+  else
+    RUNTIME_GONE="${rt_path:-none recorded}"
+  fi
+fi
+
+# Fixed system paths: a repository-controlled PATH entry must not answer for sqlite3 or a dialog
+# program, and no environment variable can replace them.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+SQLITE=/usr/bin/sqlite3
+
+case "${OSTYPE:-}" in darwin*) REAL_OS=darwin ;; *) REAL_OS=linux ;; esac
+UI_OS="$REAL_OS"
+# Stub dialog programs and a simulated platform for the test suite, from test-overrides.json next
+# to this script (the test harness writes it into its scratch hook folder; the installer deletes
+# one it finds). Copilot CLI's environment cannot swap the dialog for a program that always
+# answers Allow.
+TEST_BIN=""
+if [ -r "$SELF_DIR/test-overrides.json" ]; then
+  overrides="$(head -c 4096 "$SELF_DIR/test-overrides.json")"
+  re='"bin"[[:space:]]*:[[:space:]]*"(/[^"\\]*)"'
+  [[ "$overrides" =~ $re ]] && TEST_BIN="${BASH_REMATCH[1]}"
+  re='"platform"[[:space:]]*:[[:space:]]*"(darwin|linux|win32)"'
+  [[ "$overrides" =~ $re ]] && UI_OS="${BASH_REMATCH[1]}"
+fi
+
+# The hook is installed as <copilot home>/hooks/token-alert/token-alert.sh, next to the store it
+# reads. Not from the environment, which the guarded process may influence.
+DB="${SELF_DIR%/*/*}/session-store.db"
 STATE_DIR="$SELF_DIR/state"
 LOG="$STATE_DIR/alerts.log"
+TITLE="Copilot Spend Guard"
 
 # config.env holds only TOKEN_ALERT_<NAME>=<number> lines; anything else is ignored. The first line
-# for a name wins, so a line appended later cannot override what the extension wrote.
+# for a name wins, so a line appended later cannot override what the extension wrote. It takes
+# precedence over the environment.
 if [ -r "$SELF_DIR/config.env" ]; then
   seen=" "
   while IFS='=' read -r name value || [ -n "$name" ]; do
+    value="${value%$'\r'}"
     [[ "$name" =~ ^TOKEN_ALERT_[A-Z_]+$ && "$value" =~ ^[0-9]+(\.[0-9]+)?$ ]] || continue
     case "$seen" in *" $name "*) continue ;; esac
     seen="$seen$name "
@@ -94,7 +173,10 @@ HARD_REPEAT="${TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS:-}";         dec HARD_REPEAT
 HARD_ASK_TIMEOUT="${TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT:-}";       int HARD_ASK_TIMEOUT 60 5 90  # unanswered dialog counts as Stop
 HARD_FAIL_CLOSED="${TOKEN_ALERT_HARD_STOP_FAIL_CLOSED:-}";       flag HARD_FAIL_CLOSED 0   # 1: block when usage cannot be read
 HARD_CACHE_SEC=15          # preToolUse runs before every tool call
-HOOK_BUDGET_SEC=110        # preToolUse timeoutSec in token-alert.json is 120
+HOOK_BUDGET_SEC=110        # preToolUse timeoutSec in the registration is 120
+AGENT_LOOKUP_ROWS=20000    # a sub-agent without a map file is looked up in this many recent rows
+LOCK_HEARTBEAT_SEC=2       # the owner of a dialog lock renews it this often
+LOCK_STALE_SEC=15          # a dialog lock not renewed for this long is abandoned, whatever its pid
 
 # Percent-of-budget levels that trigger a popup, each once per period.
 MONTH_LEVELS=(50 75 90 100 150 200 300 500 1000 2000 5000 10000 20000 50000 100000)
@@ -104,57 +186,201 @@ EVENT="${1:-report}"
 mkdir -p "$STATE_DIR"
 
 ID_RE='^[A-Za-z0-9-]{1,64}$'
-# json_id KEY: value of "KEY":"<id>" in the payload, or empty. Ids are UUID-like; anything else is dropped.
-json_id() {
-  local re="\"$1\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9-]{1,64})\""
-  [[ "$payload" =~ $re ]] && printf '%s' "${BASH_REMATCH[1]}"
-}
-
-payload=""
-case "$EVENT" in
-  report|popup) ;;                                   # manual commands: never wait for stdin
-  *) [ -t 0 ] || payload="$(cat)" ;;
-esac
-raw_id="$(json_id sessionId)"
-[ -n "$raw_id" ] || raw_id="$(json_id session_id)"
-agent_field="$(json_id agentId)"
-
 now=$(date +%s)
 
-log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG"; }
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${1//$'\n'/ }" >> "$LOG"; }
 # read_num FILE: prints the file's first line if it is a number, else nothing.
 read_num() {
   local v=""
   [ -r "$1" ] && IFS= read -r v < "$1"
+  v="${v%$'\r'}"
   [[ "$v" =~ ^[0-9]{1,15}(\.[0-9]{1,9})?$ ]] && printf '%s' "$v"
 }
-esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }   # AppleScript string literal
-notify() { # title, message
-  osascript -e "display notification \"$(esc "$2")\" with title \"$(esc "$1")\"" >/dev/null 2>&1 &
+# write_state FILE TEXT: through a temp file and a rename, so a reader never sees half a file.
+write_state() { printf '%s\n' "$2" > "$1.$$.tmp" && mv -f "$1.$$.tmp" "$1"; }
+# Logs an error at most once a minute (state/last-error is the extension's health signal).
+log_error() {
+  local last
+  last="$(read_num "$STATE_DIR/last-error")"
+  if [ -z "$last" ] || (( now - ${last%%.*} >= 60 )); then
+    write_state "$STATE_DIR/last-error" "$now"
+    log "error: $1"
+  fi
 }
+
+if [ -n "$RUNTIME_GONE" ]; then
+  case "$EVENT" in
+    report|popup) ;;
+    *)
+      last="$(read_num "$STATE_DIR/runtime-missing")"
+      if [ -z "$last" ] || (( now - ${last%%.*} >= 3600 )); then
+        write_state "$STATE_DIR/runtime-missing" "$now"
+        log "hook runtime not found: $RUNTIME_GONE; the bash hook runs instead (install the hook again)"
+      fi
+      ;;
+  esac
+fi
+if [ -n "$RUNTIME_FAILED" ]; then
+  # state/runtime-failed is read by the hook status (each failure); the log line is hourly.
+  last="$(read_num "$STATE_DIR/runtime-failed-logged")"
+  write_state "$STATE_DIR/runtime-failed" "$now"
+  if [ -z "$last" ] || (( now - ${last%%.*} >= 3600 )); then
+    write_state "$STATE_DIR/runtime-failed-logged" "$now"
+    log "hook runtime failed: $RUNTIME_FAILED; the bash hook ran instead"
+  fi
+fi
+
+# ---------------------------------------------------------------------------------------------
+# Desktop UI. Text is never spliced into a script: it travels as an argument (osascript argv,
+# zenity / kdialog / notify-send arguments). Only validated integers are part of a script. The
+# commands are the same as token-alert.js builds.
+
+OSA_NOTIFY=$'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run'
+osa_alert() { # critical(0|1)
+  local kind=warning
+  [ "$1" = 1 ] && kind=critical
+  printf 'on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv) as %s giving up after 300\nend run' "$kind"
+}
+osa_dialog() { # timeout
+  printf 'on run argv\ndisplay dialog (item 2 of argv) with title (item 1 of argv) buttons {"Stop", (item 3 of argv)} default button "Stop" with icon caution giving up after %s\nend run' "$1"
+}
+# notify-send may read its body as markup.
+pango() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+UI_FOUND=0
+OSASCRIPT=""; ZENITY=""; KDIALOG=""; NOTIFY_SEND=""
+# pick NAME CANDIDATE...: the first executable candidate; under the test harness only its stub.
+pick() {
+  local name="$1" f
+  shift
+  if [ -n "$TEST_BIN" ]; then
+    [ -f "$TEST_BIN/$name" ] && [ -x "$TEST_BIN/$name" ] && printf '%s' "$TEST_BIN/$name"
+    return 0
+  fi
+  for f in "$@"; do
+    if [ -f "$f" ] && [ -x "$f" ]; then printf '%s' "$f"; return 0; fi
+  done
+  return 0
+}
+ui_tools() {
+  [ "$UI_FOUND" = 1 ] && return 0
+  UI_FOUND=1
+  case "$UI_OS" in
+    darwin) OSASCRIPT="$(pick osascript /usr/bin/osascript)" ;;
+    linux)
+      # Only with a graphical session.
+      if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        ZENITY="$(pick zenity /usr/bin/zenity /bin/zenity /usr/local/bin/zenity)"
+        KDIALOG="$(pick kdialog /usr/bin/kdialog /bin/kdialog /usr/local/bin/kdialog)"
+        NOTIFY_SEND="$(pick notify-send /usr/bin/notify-send /bin/notify-send /usr/local/bin/notify-send)"
+      fi
+      ;;
+  esac
+}
+# Starts a command detached, so the hook returns at once.
+detach() { nohup "$@" </dev/null >/dev/null 2>&1 & }
+
+notify() { # title, message
+  ui_tools
+  case "$UI_OS" in
+    darwin) [ -n "$OSASCRIPT" ] && detach "$OSASCRIPT" -e "$OSA_NOTIFY" "$1" "$2" ;;
+    linux) [ -n "$NOTIFY_SEND" ] && detach "$NOTIFY_SEND" --app-name "$TITLE" -- "$1" "$(pango "$2")" ;;
+  esac
+  return 0
+}
+popup() { # title, message, critical(0|1) — detached, closes itself after five minutes
+  local crit="${3:-0}"
+  ui_tools
+  case "$UI_OS" in
+    darwin) [ -n "$OSASCRIPT" ] && detach "$OSASCRIPT" -e "$(osa_alert "$crit")" "$1" "$2" ;;
+    linux)
+      if [ -n "$ZENITY" ]; then
+        if [ "$crit" = 1 ]; then detach "$ZENITY" --error --no-markup --title "$1" --text "$2" --timeout 300
+        else detach "$ZENITY" --warning --no-markup --title "$1" --text "$2" --timeout 300; fi
+      elif [ -n "$KDIALOG" ]; then
+        if [ "$crit" = 1 ]; then detach "$KDIALOG" --title "$1" --error "$2"
+        else detach "$KDIALOG" --title "$1" --sorry "$2"; fi
+      elif [ -n "$NOTIFY_SEND" ]; then
+        detach "$NOTIFY_SEND" --app-name "$TITLE" --urgency critical -- "$1" "$(pango "$2")"
+      fi
+      ;;
+  esac
+  return 0
+}
+# The program for the Stop / Allow dialog on this system: osascript, zenity, kdialog, or nothing.
+dialog_program() {
+  ui_tools
+  case "$UI_OS" in
+    darwin) [ -n "$OSASCRIPT" ] && printf osascript ;;
+    linux)
+      if [ -n "$ZENITY" ]; then printf zenity
+      elif [ -n "$KDIALOG" ]; then printf kdialog; fi
+      ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# The event payload: top-level fields only. Tool arguments nested in the payload are written by the
+# model and must never decide which session a call is measured against; text that is not a JSON
+# object carries no id at all. Parsed by sqlite3's JSON functions, fed on stdin (no length limit
+# of a command-line argument); ids are validated in SQL and again here. The working folder comes
+# back hex-encoded, so no character of it can reach a later statement.
+
+read -r -d '' PARSE_SQL <<'SQL'
+'),
+j(j) AS (SELECT CASE WHEN json_valid(x) AND json_type(x) = 'object' THEN x END FROM p),
+v(sid, aid, cwd) AS (SELECT
+  CASE WHEN COALESCE(json_type(j, '$.sessionId'), 'null') <> 'null'
+       THEN CASE WHEN json_type(j, '$.sessionId') = 'text' THEN json_extract(j, '$.sessionId') END
+       WHEN json_type(j, '$.session_id') = 'text' THEN json_extract(j, '$.session_id') END,
+  CASE WHEN COALESCE(json_type(j, '$.agentId'), 'null') <> 'null'
+       THEN CASE WHEN json_type(j, '$.agentId') = 'text' THEN json_extract(j, '$.agentId') END
+       WHEN json_type(j, '$.agent_id') = 'text' THEN json_extract(j, '$.agent_id') END,
+  CASE WHEN json_type(j, '$.cwd') = 'text' AND length(json_extract(j, '$.cwd')) <= 4096 THEN json_extract(j, '$.cwd') END
+  FROM j)
+SELECT
+  CASE WHEN sid GLOB '*[^A-Za-z0-9-]*' OR length(sid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(sid, '') END,
+  CASE WHEN aid GLOB '*[^A-Za-z0-9-]*' OR length(aid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(aid, '') END,
+  COALESCE(hex(cwd), '')
+FROM v;
+SQL
+
+case "$EVENT" in
+  report|popup) ;;                                   # manual commands: never wait for stdin
+  *) [ -n "$PAYLOAD_READ" ] || [ -t 0 ] || payload="$(cat 2>/dev/null)" ;;
+esac
+raw_id=""
+agent_field=""
+cwd_hex=""
+if [ -n "$payload" ] && [ -x "$SQLITE" ]; then
+  q="'"
+  parsed="$( { printf '%s' "WITH p(x) AS (SELECT '"; printf '%s' "${payload//$q/$q$q}"; printf '%s\n' "$PARSE_SQL"; } \
+    | "$SQLITE" -safe -batch -noheader -list -separator '|' :memory: 2>/dev/null)"
+  IFS='|' read -r raw_id agent_field cwd_hex <<< "$parsed"
+  [[ "$raw_id" =~ $ID_RE ]] || raw_id=""
+  [[ "$agent_field" =~ $ID_RE ]] || agent_field=""
+  [[ "$cwd_hex" =~ ^[0-9A-F]*$ ]] && [ ${#cwd_hex} -le 32768 ] || cwd_hex=""
+fi
 
 # Events that only maintain state: no usage query.
 case "$EVENT" in
   subagentStart)
     # Sub-agent tool calls carry the agent id as sessionId; remember which session it belongs to.
-    if [[ "$agent_field" =~ $ID_RE && "$raw_id" =~ $ID_RE && "$agent_field" != "$raw_id" ]]; then
-      printf '%s\n' "$raw_id" > "$STATE_DIR/agent-$agent_field.$$" && mv -f "$STATE_DIR/agent-$agent_field.$$" "$STATE_DIR/agent-$agent_field"
+    if [ -n "$agent_field" ] && [ -n "$raw_id" ] && [ "$agent_field" != "$raw_id" ]; then
+      write_state "$STATE_DIR/agent-$agent_field" "$raw_id"
     fi
     exit 0
     ;;
   subagentStop)
-    [[ "$agent_field" =~ $ID_RE ]] && rm -f "$STATE_DIR/agent-$agent_field" "$STATE_DIR/hard-$agent_field"
+    [ -n "$agent_field" ] && rm -f "$STATE_DIR/agent-$agent_field" "$STATE_DIR/hard-$agent_field"
     exit 0
     ;;
   userPromptSubmitted)
     # The user is back at the keyboard: a Stop chosen earlier in this session is answered.
     # Prompts that sub-agents receive carry an agentId and do not count.
-    [ -z "$agent_field" ] && [[ "$raw_id" =~ $ID_RE ]] && rm -f "$STATE_DIR/stopped-$raw_id" "$STATE_DIR/hard-$raw_id"
+    [ -z "$agent_field" ] && [ -n "$raw_id" ] && rm -f "$STATE_DIR/stopped-$raw_id" "$STATE_DIR/hard-$raw_id"
     exit 0
-    ;;
-  postToolUse|agentStop)
-    # Nothing to show or enforce: no usage query (HOOK-8).
-    [ "$POPUPS" = 0 ] && [ "$MAX_EFFORT_NOTICE" = 0 ] && [ "$HARD_STOP" = 0 ] && exit 0
     ;;
 esac
 
@@ -162,9 +388,52 @@ esac
 session_id="$raw_id"
 agent_id=""
 if [ -n "$raw_id" ] && [ -r "$STATE_DIR/agent-$raw_id" ]; then
+  parent=""
   IFS= read -r parent < "$STATE_DIR/agent-$raw_id"
-  if [[ "${parent:-}" =~ $ID_RE ]]; then session_id="$parent"; agent_id="$raw_id"; fi
+  if [[ "${parent:-}" =~ $ID_RE ]] && [ "$parent" != "$raw_id" ]; then session_id="$parent"; agent_id="$raw_id"; fi
 fi
+
+# sessionEnd: drop the session's state.
+end_session() {
+  [ "$EVENT" = sessionEnd ] && [ -n "$session_id" ] || return 0
+  local s="$session_id"
+  rm -f "$STATE_DIR/max-$s" "$STATE_DIR/hard-$s" "$STATE_DIR/hard-notified-$s" "$STATE_DIR/allow-session-$s" \
+    "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
+}
+# Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log.
+cleanup() { # today
+  [ -e "$STATE_DIR/cleaned-$1" ] && return 0
+  rm -f "$STATE_DIR"/cleaned-* "$STATE_DIR/allow-all" "$STATE_DIR/last-check" "$STATE_DIR/no-dialog"
+  : > "$STATE_DIR/cleaned-$1"
+  find "$STATE_DIR" -maxdepth 1 -type f \( -name 'day-*' -o -name 'hard-*' -o -name 'max-*' -o -name 'allow-*' \
+    -o -name 'month-*' -o -name 'agent-*' -o -name 'unknown-*' -o -name 'stopped-*' -o -name 'sess-*' -o -name 'last-check-*' \
+    -o -name '.sqlite-err.*' -o -name '.answer.*' \) -mtime +40 -exec rm -f {} + 2>/dev/null
+  find "$STATE_DIR" -maxdepth 1 -type f -name '*.tmp' -mmin +60 -exec rm -f {} + 2>/dev/null
+  if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 2000 ]; then
+    tail -n 1000 "$LOG" > "$LOG.$$.tmp" && mv -f "$LOG.$$.tmp" "$LOG"
+  fi
+  return 0
+}
+
+case "$EVENT" in
+  report|popup|preToolUse) ;;
+  *)
+    # Nothing to show: no usage query (HOOK-8).
+    if [ "$POPUPS" = 0 ] && [ "$MAX_EFFORT_NOTICE" = 0 ] && { [ "$EVENT" != sessionEnd ] || [ "$SESSION_SUMMARY" = 0 ]; }; then
+      end_session
+      cleanup "$(date +%Y-%m-%d)"
+      exit 0
+    fi
+    # postToolUse fires after every tool call, agentStop after every sub-agent: one check per
+    # session per throttle interval. The main agent's agentStop (end of a turn) always checks.
+    if [ "$EVENT" = postToolUse ] || { [ "$EVENT" = agentStop ] && [ -n "$agent_id" ]; }; then
+      stamp="$STATE_DIR/last-check-${session_id:-none}"
+      last="$(read_num "$stamp")"
+      [ -n "$last" ] && (( now - ${last%%.*} < THROTTLE_SEC )) && exit 0
+      write_state "$stamp" "$now"
+    fi
+    ;;
+esac
 
 json_str() { # JSON string body: only our own text and numbers reach it, but escape anyway
   local s="$1"
@@ -177,36 +446,34 @@ emit_deny() { printf '{"permissionDecision":"deny","permissionDecisionReason":"%
 # then allow the call or, with "fail closed", deny it.
 usage_failed() {
   local what="$1" last
-  last="$(read_num "$STATE_DIR/last-error")"
-  if [ -z "$last" ] || (( now - ${last%%.*} >= 60 )); then
-    printf '%s\n' "$now" > "$STATE_DIR/last-error"
-    log "error: $what"
-  fi
+  log_error "$what"
   if [ "$EVENT" = preToolUse ]; then
     last="$(read_num "$STATE_DIR/error-notified")"
     if [ -z "$last" ] || (( now - ${last%%.*} >= 3600 )); then
-      printf '%s\n' "$now" > "$STATE_DIR/error-notified"
+      write_state "$STATE_DIR/error-notified" "$now"
       if [ "$HARD_FAIL_CLOSED" = 1 ]; then
-        notify "Copilot Spend Guard cannot read usage" "Hard stops block every tool call until usage can be read again. $what"
+        notify "$TITLE cannot read usage" "Hard stops block every tool call until usage can be read again. $what"
       else
-        notify "Copilot Spend Guard cannot read usage" "Hard stops are not enforced. $what"
+        notify "$TITLE cannot read usage" "Hard stops are not enforced. $what"
       fi
     fi
     if [ "$HARD_FAIL_CLOSED" = 1 ]; then
-      emit_deny "Copilot Spend Guard cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user."
+      emit_deny "$TITLE cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user."
     fi
     exit 0
   fi
-  case "$EVENT" in report|popup) echo "Copilot Spend Guard: $what" >&2; exit 1 ;; esac
+  case "$EVENT" in report|popup) echo "$TITLE: $what" >&2; exit 1 ;; esac
   exit 0
 }
 
+cache="$STATE_DIR/hard-${raw_id:-none}"
 if [ "$EVENT" = "preToolUse" ]; then
   # A preToolUse hook that fails denies the call, so every path here must exit 0.
   [ "$HARD_STOP" = "1" ] || exit 0
   (( HARD_PAUSED_UNTIL > now )) && exit 0
-  cache="$STATE_DIR/hard-${raw_id:-none}"
   if [ -r "$cache" ]; then
+    cached_until=""
+    cached_reason=""
     IFS='|' read -r cached_until cached_reason < "$cache"
     if [[ "${cached_until:-}" =~ ^[0-9]{1,15}$ ]] && (( now < cached_until && cached_until - now <= 300 )); then
       [ -n "${cached_reason:-}" ] && emit_deny "$cached_reason"
@@ -215,38 +482,37 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
 fi
 
-if [ "$EVENT" = "postToolUse" ]; then
-  stamp="$STATE_DIR/last-check"
-  last="$(read_num "$stamp")"
-  [ -n "$last" ] && (( now - ${last%%.*} < THROTTLE_SEC )) && exit 0
-  printf '%s\n' "$now" > "$stamp"
-fi
-
 [ -r "$DB" ] || usage_failed "session store not readable: $DB"
+[ -x "$SQLITE" ] || usage_failed "sqlite3 not found: $SQLITE"
 
 # Credits for this billing month / local day / session, the effort of the latest model call of this
 # agent (sub-agent rows carry agent_id, the main agent's rows have none), and the calendar keys.
 # created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"), so bounds are built the same way.
 # Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
-# A sub-agent id with no map file is looked up once by agent_id (no index: full scan) and remembered.
+# A sub-agent id with no map file is looked up once among recent rows by agent_id and remembered.
+# Ids only ever hold [A-Za-z0-9-] (validated above); every other value is a number built here.
 shift_days=$(( CYCLE_DAY - 1 ))
-lookup_agent=0
-if [ -n "$raw_id" ] && [ -z "$agent_id" ]; then lookup_agent=1; fi
 errf="$STATE_DIR/.sqlite-err.$$"
-query_out=$(sqlite3 -safe -readonly -separator ' ' -cmd '.timeout 2000' "$DB" "
+run_usage_query() {
+  local lookup=0
+  if [ -n "$raw_id" ] && [ -z "$agent_id" ]; then lookup=1; fi
+  "$SQLITE" -safe -readonly -batch -noheader -separator ' ' -cmd '.timeout 2000' "$DB" "
     WITH b AS (
       SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
              strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
     ),
+    mx AS (SELECT COALESCE(MAX(id), 0) AS id FROM assistant_usage_events),
     s AS (
       SELECT CASE
         WHEN '$raw_id' = '' THEN ''
         WHEN '$agent_id' <> '' THEN '$session_id'
         WHEN EXISTS (SELECT 1 FROM assistant_usage_events WHERE session_id = '$raw_id') THEN '$raw_id'
-        WHEN $lookup_agent = 1 THEN COALESCE((SELECT session_id FROM assistant_usage_events WHERE agent_id = '$raw_id' ORDER BY id DESC LIMIT 1), '$raw_id')
+        WHEN $lookup = 1 THEN COALESCE((SELECT session_id FROM assistant_usage_events
+                                        WHERE id > (SELECT id FROM mx) - $AGENT_LOOKUP_ROWS AND agent_id = '$raw_id'
+                                        ORDER BY id DESC LIMIT 1), '$raw_id')
         ELSE '$raw_id' END AS id
     ),
-    a AS (SELECT CASE WHEN s.id <> '$raw_id' THEN '$raw_id' ELSE '' END AS id FROM s)
+    a AS (SELECT CASE WHEN '$agent_id' <> '' THEN '$agent_id' WHEN s.id <> '$raw_id' THEN '$raw_id' ELSE '' END AS id FROM s)
     SELECT
       printf('%.2f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9),
       printf('%.2f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
@@ -259,36 +525,85 @@ query_out=$(sqlite3 -safe -readonly -separator ' ' -cmd '.timeout 2000' "$DB" "
                 ORDER BY id DESC LIMIT 1), '-'),
       COALESCE(NULLIF((SELECT id FROM s), ''), '-'),
       strftime('%Y-%m', 'now', 'localtime', '-$shift_days days'),
-      date('now', 'localtime')
+      date('now', 'localtime'),
+      CAST(strftime('%d', 'now', 'localtime') AS INTEGER),
+      CAST(strftime('%d', 'now', 'localtime', '-$shift_days days', 'start of month', '+1 month', '-1 day') AS INTEGER),
+      strftime('%H:%M', $HARD_PAUSED_UNTIL, 'unixepoch', 'localtime'),
+      (SELECT id FROM mx)
     FROM assistant_usage_events e, b
-    WHERE e.created_at >= b.m;" 2>"$errf")
-query_err=""
-[ -s "$errf" ] && query_err="$(head -c 300 "$errf" | tr '\n' ' ')"
-rm -f "$errf"
-read -r month_cr day_cr sess_cr sess_calls day_calls effort resolved cycle_key today <<< "$query_out"
-num_re='^[0-9]+(\.[0-9]+)?$'
-if ! [[ "${month_cr:-}" =~ $num_re && "${day_cr:-}" =~ $num_re && "${sess_cr:-}" =~ $num_re && "${today:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-  usage_failed "usage query failed: ${query_err:-no result}"
+    WHERE e.created_at >= b.m;" 2>"$errf"
+}
+read_usage() {
+  local out err=""
+  out="$(run_usage_query)"
+  [ -s "$errf" ] && err="$(head -c 300 "$errf" | tr '\n' ' ')"
+  rm -f "$errf"
+  month_cr="" day_cr="" sess_cr="" sess_calls="" day_calls="" effort="" resolved="" cycle_key="" today="" dom="" dim="" paused_hm="" max_id=""
+  read -r month_cr day_cr sess_cr sess_calls day_calls effort resolved cycle_key today dom dim paused_hm max_id <<< "$out"
+  num_re='^[0-9]+(\.[0-9]+)?$'
+  if ! [[ "${month_cr:-}" =~ $num_re && "${day_cr:-}" =~ $num_re && "${sess_cr:-}" =~ $num_re && "${today:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ \
+        && "${dom:-}" =~ ^[0-9]{1,2}$ && "${dim:-}" =~ ^[0-9]{1,2}$ && "${max_id:-}" =~ ^[0-9]{1,19}$ ]]; then
+    usage_failed "usage query failed: ${err:-no result}"
+  fi
+}
+read_usage
+[[ "$effort" =~ ^[a-z-]{1,16}$ ]] || effort="-"
+if [ -z "$agent_id" ] && [ "$resolved" != "-" ] && [[ "$resolved" =~ $ID_RE ]] && [ "$resolved" != "$raw_id" ]; then
+  session_id="$resolved"; agent_id="$raw_id"
+  write_state "$STATE_DIR/agent-$raw_id" "$session_id"
 fi
+
+# preToolUse from an id the store has never seen as a session or a sub-agent, and that no
+# subagentStart mapped (a sub-agent started before the hook was installed, or before its first
+# model call was stored). Measured against the session with the latest call in the same folder;
+# without one only the day and month limits can apply (its session total is 0). Logged once per id.
+if [ "$EVENT" = preToolUse ] && [ -n "$raw_id" ] && [ -z "$agent_id" ] && [ "${sess_calls:-0}" = 0 ]; then
+  cwd_sql="''"
+  [ -n "$cwd_hex" ] && cwd_sql="CAST(X'$cwd_hex' AS TEXT)"
+  known="$("$SQLITE" -safe -readonly -batch -noheader -separator ' ' -cmd '.timeout 2000' "$DB" "
+    SELECT EXISTS (SELECT 1 FROM sessions WHERE id = '$raw_id'),
+      COALESCE((SELECT e.session_id FROM assistant_usage_events e JOIN sessions s ON s.id = e.session_id
+                WHERE e.id > $max_id - $AGENT_LOOKUP_ROWS AND $cwd_sql <> '' AND s.cwd = $cwd_sql
+                ORDER BY e.id DESC LIMIT 1), '');" 2>/dev/null)"
+  is_session=0
+  guess=""
+  read -r is_session guess <<< "$known"
+  if [ "${is_session:-0}" != 1 ]; then
+    marker="$STATE_DIR/unknown-$raw_id"
+    first=0
+    [ -e "$marker" ] || { first=1; : > "$marker"; }
+    if [[ "${guess:-}" =~ $ID_RE ]] && [ "$guess" != "$raw_id" ]; then
+      session_id="$guess"; agent_id="$raw_id"
+      [ "$first" = 1 ] && log "unknown id $raw_id: measured against session $guess, the latest active one in the same folder"
+      read_usage
+      [[ "$effort" =~ ^[a-z-]{1,16}$ ]] || effort="-"
+    else
+      [ "$first" = 1 ] && log "unknown id $raw_id: no session found for its folder; only the day and month limits apply"
+    fi
+  fi
+fi
+
 # Health for the extension: time of the last successful usage check (compared with last-error).
 case "$EVENT" in
   report|popup) ;;
-  *) printf '%s\n' "$now" > "$STATE_DIR/last-ok.$$" && mv -f "$STATE_DIR/last-ok.$$" "$STATE_DIR/last-ok" ;;
+  *) write_state "$STATE_DIR/last-ok" "$now" ;;
 esac
-[[ "$effort" =~ ^[a-z-]{1,16}$ ]] || effort="-"
-if [ "$resolved" != "-" ] && [[ "$resolved" =~ $ID_RE ]] && [ "$resolved" != "$raw_id" ]; then
-  session_id="$resolved"; agent_id="$raw_id"
-  printf '%s\n' "$session_id" > "$STATE_DIR/agent-$raw_id"
-fi
 
-usd()  { LC_ALL=en_US.UTF-8 awk -v c="$1" -v r="$USD_PER_CREDIT" 'BEGIN { printf "$%\047.2f", c * r }'; }
-num()  { LC_ALL=en_US.UTF-8 awk -v n="$1" 'BEGIN { printf "%\047.0f", n }'; }
+# Numbers as C printf prints them (an exact tie rounds to even), with en_US digit grouping.
+fixed() { LC_ALL=C awk -v x="$1" "BEGIN { printf \"%.${2}f\", x }"; }
+group() {
+  local s="$1" frac="" out=""
+  case "$s" in *.*) frac=".${s#*.}"; s="${s%%.*}" ;; esac
+  while [ ${#s} -gt 3 ]; do out=",${s:${#s}-3}$out"; s="${s:0:${#s}-3}"; done
+  printf '%s' "$s$out$frac"
+}
+usd()  { printf '$%s' "$(group "$(LC_ALL=C awk -v c="$1" -v r="$USD_PER_CREDIT" 'BEGIN { printf "%.2f", c * r }')")"; }
+num()  { group "$(fixed "$1" 0)"; }
 reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
 below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
 
 if [ "$EVENT" = "preToolUse" ]; then
   sid="${session_id:-none}"
-  cache="$STATE_DIR/hard-${raw_id:-none}"
   stopped="$STATE_DIR/stopped-$sid"
 
   # Overrides from "Allow more", each scoped to the limit it lifted:
@@ -304,11 +619,13 @@ if [ "$EVENT" = "preToolUse" ]; then
       day)
         f="$STATE_DIR/allow-day"; [ -r "$f" ] || return 1
         IFS='|' read -r k v < "$f"
+        v="${v%$'\r'}"
         [ "$k" = "$today" ] && [[ "$v" =~ $num_re ]] && below "$day_cr" "$v"
         ;;
       month)
         f="$STATE_DIR/allow-month"; [ -r "$f" ] || return 1
         IFS='|' read -r k v < "$f"
+        v="${v%$'\r'}"
         [ "$k" = "$cycle_key" ] && [[ "$v" =~ $num_re ]] && below "$month_cr" "$v"
         ;;
       *) return 1 ;;
@@ -327,86 +644,25 @@ if [ "$EVENT" = "preToolUse" ]; then
     scope=effort; reason="This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model."
   fi
   if [ -z "$session_id" ] && awk -v b="$HARD_SESSION" 'BEGIN { exit !(b > 0) }'; then
-    last="$(read_num "$STATE_DIR/last-error")"
-    [ -z "$last" ] || (( now - ${last%%.*} >= 60 )) && { printf '%s\n' "$now" > "$STATE_DIR/last-error"; log "error: preToolUse without a session id: the session limit cannot apply"; }
+    log_error "preToolUse without a session id: the session limit cannot apply"
   fi
 
   if [ -z "$reason" ]; then
-    printf '%s|\n' "$(( now + HARD_CACHE_SEC ))" > "$cache"
+    write_state "$cache" "$(( now + HARD_CACHE_SEC ))|"
     exit 0
   fi
 
   spent="Session $(usd "$sess_cr") · today $(usd "$day_cr") · month $(usd "$month_cr")."
   deny() { # model-facing text, seconds the denial is reused without querying again
-    printf '%s|%s\n' "$(( $(date +%s) + $2 ))" "$1" > "$cache"
+    write_state "$cache" "$(( $(date +%s) + $2 ))|$1"
     emit_deny "$1"
     exit 0
   }
-  msg_stopped="Copilot Spend Guard hard stop: $reason The user chose Stop. Do not retry; stop working and tell the user."
+  msg_stopped="$TITLE hard stop: $reason The user chose Stop. Do not retry; stop working and tell the user."
+  msg_busy="$TITLE hard stop: $reason A confirmation dialog is open. Stop working and tell the user."
 
   # A Stop holds until the user sends the next prompt in this session (or the limit no longer applies).
   [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
-
-  if [ "$HARD_ASK" != "1" ]; then
-    marker="$STATE_DIR/hard-notified-$sid"
-    if [ ! -e "$marker" ]; then
-      : > "$marker"
-      log "hard stop: $reason"
-      nohup osascript -e "display alert \"Copilot Spend Guard: hard stop\" message \"$(esc "$reason $spent")\" as critical giving up after 300" >/dev/null 2>&1 &
-    fi
-    deny "Copilot Spend Guard hard stop: $reason Stop working and tell the user." "$HARD_CACHE_SEC"
-  fi
-
-  # One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
-  # session share its lock and wait for the answer. The lock holds the owner's pid; a dead owner's
-  # lock is taken over at once.
-  case "$scope" in session|effort) lock="$STATE_DIR/ask-$sid.lock" ;; *) lock="$STATE_DIR/ask-$scope.lock" ;; esac
-  take_lock() {
-    if mkdir "$lock" 2>/dev/null; then printf '%s\n' "$$" > "$lock/pid"; return 0; fi
-    local owner=""
-    [ -r "$lock/pid" ] && IFS= read -r owner < "$lock/pid"
-    if [[ "$owner" =~ ^[0-9]+$ ]]; then
-      kill -0 "$owner" 2>/dev/null && return 1
-    elif [ -z "$(find "$lock" -maxdepth 0 -mmin -1 2>/dev/null)" ]; then
-      : # no pid after a minute: an owner that died between mkdir and writing the pid
-    else
-      return 1
-    fi
-    mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$"
-    mkdir "$lock" 2>/dev/null && { printf '%s\n' "$$" > "$lock/pid"; return 0; }
-    return 1
-  }
-
-  owned=0
-  if take_lock; then
-    owned=1
-  else
-    # Another process is asking for the same scope: wait for its answer.
-    while (( SECONDS < HARD_ASK_TIMEOUT + 10 )); do
-      sleep 1
-      take_lock && { owned=1; break; }
-    done
-  fi
-  allow_now() { printf '%s|\n' "$(( $(date +%s) + HARD_CACHE_SEC ))" > "$cache"; exit 0; }
-  msg_busy="Copilot Spend Guard hard stop: $reason A confirmation dialog is open. Stop working and tell the user."
-  if [ "$owned" != 1 ]; then
-    allowed "$scope" && allow_now
-    [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
-    deny "$msg_busy" 5
-  fi
-
-  child=""
-  answer_file="$STATE_DIR/.answer.$$"
-  cleanup() { [ -n "$child" ] && kill "$child" 2>/dev/null; rm -f "$answer_file"; rm -rf "$lock"; }
-  trap cleanup EXIT
-  # Copilot CLI ends a hook that runs too long: take the dialog down and count it as Stop.
-  trap 'cleanup; trap - EXIT; : > "$stopped"; emit_deny "$msg_stopped"; exit 0' TERM INT HUP
-
-  # Re-check with the lock held: the dialog that just closed may have answered for this scope.
-  allowed "$scope" && allow_now
-  [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
-  # Not enough time left before Copilot CLI's hook timeout to show a full dialog.
-  (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny "$msg_busy" 5
 
   step_cr="$HARD_REPEAT"
   forever=0
@@ -421,28 +677,146 @@ if [ "$EVENT" = "preToolUse" ]; then
   if [ "$forever" = 1 ] && [ "$scope" != effort ]; then
     case "$scope" in session) button="Allow for the rest of this session" ;; day) button="Allow for the rest of today" ;; month) button="Allow for the rest of this month" ;; esac
   fi
-  log "hard stop asked ($scope, session $sid): $reason $spent"
-  osascript -e "display dialog \"$(esc "$reason")\" & return & return & \"$(esc "$spent")\" & return & return & \"$(esc "$scope_text") No answer in $HARD_ASK_TIMEOUT seconds stops this session.\" with title \"Copilot Spend Guard: hard stop\" buttons {\"Stop\", \"$(esc "$button")\"} default button \"Stop\" with icon caution giving up after $HARD_ASK_TIMEOUT" > "$answer_file" 2>/dev/null &
-  child=$!
-  wait "$child"
-  child=""
-  answer="$(cat "$answer_file" 2>/dev/null)"
 
-  threshold() { awk -v a="$1" -v r="$step_cr" -v f="$forever" 'BEGIN { if (f == 1) print "999999999999"; else printf "%.2f", a + r }'; }
-  write_state() { printf '%s\n' "$2" > "$1.$$" && mv -f "$1.$$" "$1"; }
-  case "$answer" in
-    *"button returned:Allow"*)
-      case "$scope" in
-        session) write_state "$STATE_DIR/allow-session-$sid" "$(threshold "$sess_cr")" ;;
-        day)     write_state "$STATE_DIR/allow-day" "$today|$(threshold "$day_cr")" ;;
-        month)   write_state "$STATE_DIR/allow-month" "$cycle_key|$(threshold "$month_cr")" ;;
-        effort)  write_state "$STATE_DIR/allow-effort-$sid" 1 ;;
-      esac
-      log "hard stop: allowed ($scope, session $sid): $button"
-      printf '%s|\n' "$(( $(date +%s) + HARD_CACHE_SEC ))" > "$cache"
-      exit 0
-      ;;
+  program=""
+  ui_tools   # here, not in the subshell below, so the paths it finds stay set
+  [ "$HARD_ASK" = 1 ] && program="$(dialog_program)"
+  if [ "$HARD_ASK" = 1 ] && [ -z "$program" ] && [ ! -e "$STATE_DIR/no-dialog" ]; then
+    : > "$STATE_DIR/no-dialog"
+    log "hard stop: no dialog program for $UI_OS (Linux needs zenity or kdialog and a desktop session); blocking without asking"
+  fi
+
+  # Without a dialog (asking is off, or this system has none) the call is blocked without asking.
+  if [ -z "$program" ]; then
+    marker="$STATE_DIR/hard-notified-$sid"
+    if [ ! -e "$marker" ]; then
+      : > "$marker"
+      log "hard stop: $reason"
+      popup "$TITLE: hard stop" "$reason $spent" 1
+    fi
+    deny "$TITLE hard stop: $reason Stop working and tell the user." "$HARD_CACHE_SEC"
+  fi
+
+  # One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
+  # session share its lock and wait for the answer. The lock folder holds an owner file with the
+  # owner's pid and a random token; the owner renews the file's time every LOCK_HEARTBEAT_SEC while
+  # it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_SEC, is taken
+  # over: a pid alone is not enough, because after a crash the system may give the same pid to an
+  # unrelated process. Same format as token-alert.js, so either one honours the other's lock.
+  case "$scope" in session|effort) lock="$STATE_DIR/ask-$sid.lock" ;; *) lock="$STATE_DIR/ask-$scope.lock" ;; esac
+  owner_file="$lock/owner"
+  token="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  [ -n "$token" ] || token="$$$RANDOM$RANDOM"
+  mtime_of() { if [ "$REAL_OS" = darwin ]; then stat -f %m "$1" 2>/dev/null; else stat -c %Y "$1" 2>/dev/null; fi; }
+  pid_alive() {
+    kill -0 "$1" 2>/dev/null && return 0
+    case "$(kill -0 "$1" 2>&1)" in *ermitted*) return 0 ;; esac
+    return 1
+  }
+  claim() {
+    mkdir "$lock" 2>/dev/null || return 1
+    # The folder alone still marks the lock; it goes stale after LOCK_STALE_SEC.
+    printf '%s %s\n' "$$" "$token" > "$owner_file" 2>/dev/null
+    return 0
+  }
+  lock_stale() {
+    local line="" pid tok t
+    [ -r "$owner_file" ] && IFS= read -r line < "$owner_file"
+    pid="${line%% *}"
+    tok="${line#* }"
+    [ "$tok" = "$line" ] && tok=""
+    if [[ "$pid" =~ ^[0-9]+$ ]] && [ -n "$tok" ]; then t="$(mtime_of "$owner_file")"; else t="$(mtime_of "$lock")"; fi
+    [[ "$t" =~ ^[0-9]+$ ]] || return 0   # released in the meantime
+    if [[ "$pid" =~ ^[0-9]+$ ]] && [ -n "$tok" ]; then pid_alive "$pid" || return 0; fi
+    (( $(date +%s) - t > LOCK_STALE_SEC ))
+  }
+  take_lock() {
+    claim && return 0
+    lock_stale || return 1
+    mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$"
+    claim
+  }
+
+  owned=0
+  if take_lock; then
+    owned=1
+  else
+    # Another process is asking for the same scope: wait for its answer.
+    while (( SECONDS < HARD_ASK_TIMEOUT + 10 )); do
+      sleep 1
+      take_lock && { owned=1; break; }
+    done
+  fi
+  allow_now() { write_state "$cache" "$(( $(date +%s) + HARD_CACHE_SEC ))|"; exit 0; }
+  if [ "$owned" != 1 ]; then
+    allowed "$scope" && allow_now
+    [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
+    deny "$msg_busy" 5
+  fi
+
+  child=""
+  dog=""
+  beat=""
+  answer_file="$STATE_DIR/.answer.$$"
+  release() {
+    local line=""
+    [ -n "$beat" ] && kill "$beat" 2>/dev/null
+    [ -n "$dog" ] && kill "$dog" 2>/dev/null
+    [ -n "$child" ] && kill "$child" 2>/dev/null
+    beat=""; dog=""; child=""
+    rm -f "$answer_file"
+    # Only an own lock: a lock that was taken over as stale belongs to someone else now.
+    [ -r "$owner_file" ] && IFS= read -r line < "$owner_file"
+    [ "${line#* }" = "$token" ] && rm -rf "$lock"
+    return 0
+  }
+  trap release EXIT
+  # Copilot CLI ends a hook that runs too long: take the dialog down and count it as Stop.
+  trap 'release; trap - EXIT; : > "$stopped"; emit_deny "$msg_stopped"; exit 0' TERM INT HUP
+  ( while sleep "$LOCK_HEARTBEAT_SEC"; do touch "$owner_file" 2>/dev/null || exit 0; done ) </dev/null >/dev/null 2>&1 &
+  beat=$!
+
+  # Re-check with the lock held: the dialog that just closed may have answered for this scope.
+  allowed "$scope" && allow_now
+  [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
+  # Not enough time left before Copilot CLI's hook timeout to show a full dialog.
+  (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny "$msg_busy" 5
+
+  log "hard stop asked ($scope, session $sid): $reason $spent"
+  d_title="$TITLE: hard stop"
+  d_text="$reason"$'\n\n'"$spent"$'\n\n'"$scope_text No answer in $HARD_ASK_TIMEOUT seconds stops this session."
+  case "$program" in
+    osascript) "$OSASCRIPT" -e "$(osa_dialog "$HARD_ASK_TIMEOUT")" "$d_title" "$d_text" "$button" </dev/null > "$answer_file" 2>/dev/null & ;;
+    zenity) "$ZENITY" --question --no-markup --title "$d_title" --text "$d_text" --ok-label "$button" --cancel-label Stop --timeout "$HARD_ASK_TIMEOUT" </dev/null > "$answer_file" 2>/dev/null & ;;
+    kdialog) "$KDIALOG" --title "$d_title" --warningyesno "$d_text" --yes-label "$button" --no-label Stop </dev/null > "$answer_file" 2>/dev/null & ;;
   esac
+  child=$!
+  # The dialog's own timeout is not trusted alone (kdialog has none): give up a little later in any case.
+  ( sleep $(( HARD_ASK_TIMEOUT + 5 )); kill "$child" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  dog=$!
+  wait "$child"
+  code=$?
+  child=""
+  answer=stop
+  case "$program" in
+    osascript)
+      out="$(cat "$answer_file" 2>/dev/null)"
+      case "$out" in *"gave up:true"*) ;; *"button returned:Allow"*) answer=allow ;; esac
+      ;;
+    *) [ "$code" = 0 ] && answer=allow ;;
+  esac
+
+  if [ "$answer" = allow ]; then
+    threshold() { awk -v a="$1" -v r="$step_cr" -v f="$forever" 'BEGIN { if (f == 1) print "999999999999"; else printf "%.2f", a + r }'; }
+    case "$scope" in
+      session) write_state "$STATE_DIR/allow-session-$sid" "$(threshold "$sess_cr")" ;;
+      day)     write_state "$STATE_DIR/allow-day" "$today|$(threshold "$day_cr")" ;;
+      month)   write_state "$STATE_DIR/allow-month" "$cycle_key|$(threshold "$month_cr")" ;;
+      effort)  write_state "$STATE_DIR/allow-effort-$sid" 1 ;;
+    esac
+    log "hard stop: allowed ($scope, session $sid): $button"
+    allow_now
+  fi
   : > "$stopped"
   log "hard stop: stopped ($scope, session $sid)"
   deny "$msg_stopped" "$HARD_CACHE_SEC"
@@ -454,9 +828,7 @@ month_pct=$(pct "$month_cr" "$MONTHLY_BUDGET")
 day_pct=$(pct "$day_cr" "$day_budget")
 
 # Linear projection of this billing month's spend to its end.
-dom=$(( 10#$(date +%d) - shift_days ))
-dim=$(date -v-"${shift_days}"d -v+1m -v1d -v-1d +%d 2>/dev/null || echo 30)
-dim=$(( 10#$dim ))
+dom=$(( dom - shift_days ))
 (( dom < 1 )) && dom=$(( dom + dim ))
 proj_cr=$(awk -v m="$month_cr" -v d="$dom" -v n="$dim" 'BEGIN { printf "%.0f", m / d * n }')
 
@@ -472,16 +844,11 @@ summary() {
   fi
   if [ "$HARD_STOP" = "1" ]; then
     if (( HARD_PAUSED_UNTIL > now )); then
-      printf 'Hard stops: paused until %s\n' "$(date -r "$HARD_PAUSED_UNTIL" '+%H:%M')"
+      printf 'Hard stops: paused until %s\n' "$paused_hm"
     else
       printf 'Hard stops: session %s · day %s · month %s credits (0 = off)\n' "$HARD_SESSION" "$HARD_DAY" "$HARD_MONTH"
     fi
   fi
-}
-
-popup() { # title, message — detached so the hook returns immediately
-  nohup osascript -e "display alert \"$(esc "$1")\" message \"$(esc "$2")\" as warning giving up after 300" \
-    >/dev/null 2>&1 &
 }
 
 # Returns the highest level in the list that pct has reached, or 0.
@@ -498,7 +865,7 @@ case "$EVENT" in
     exit 0
     ;;
   popup)
-    popup "Copilot usage" "$(summary)"
+    popup "Copilot usage" "$(summary)" 0
     exit 0
     ;;
 esac
@@ -512,14 +879,14 @@ d_level=$(highest_level "$day_pct" "${DAY_LEVELS[@]}")
 d_prev="$(read_num "$day_key")"; d_prev="${d_prev%%.*}"; d_prev="${d_prev:-0}"
 
 if (( m_level > m_prev )); then
-  echo "$m_level" > "$month_key"
-  echo "$d_level" > "$day_key"   # one popup covers both
+  write_state "$month_key" "$m_level"
+  write_state "$day_key" "$d_level"   # one popup covers both
   log "month ${m_level}% reached: ${month_cr} credits"
-  [ "$POPUPS" = "1" ] && popup "Copilot: ${m_level}% of monthly AI credits used" "$(summary)"
+  [ "$POPUPS" = "1" ] && popup "Copilot: ${m_level}% of monthly AI credits used" "$(summary)" 0
 elif (( d_level > d_prev )); then
-  echo "$d_level" > "$day_key"
+  write_state "$day_key" "$d_level"
   log "day ${d_level}% reached: ${day_cr} credits"
-  [ "$POPUPS" = "1" ] && popup "Copilot: ${d_level}% of today's budget used" "$(summary)"
+  [ "$POPUPS" = "1" ] && popup "Copilot: ${d_level}% of today's budget used" "$(summary)" 0
 fi
 
 # Max reasoning effort was the main cost driver; remind once per session.
@@ -528,22 +895,11 @@ if [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max"
   notify "Copilot: reasoning effort is MAX" "This session runs on max effort, the most expensive setting. Consider High or Auto."
 fi
 
-if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ]; then
-  [ "$SESSION_SUMMARY" = "1" ] && notify "Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))" \
+if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ] && [ "$SESSION_SUMMARY" = "1" ]; then
+  notify "Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))" \
     "Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
-  rm -f "$STATE_DIR/max-$session_id" "$STATE_DIR/hard-$session_id" "$STATE_DIR/hard-notified-$session_id" \
-    "$STATE_DIR/allow-session-$session_id" "$STATE_DIR/allow-effort-$session_id" "$STATE_DIR/stopped-$session_id"
 fi
-
-# Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log.
-if [ ! -e "$STATE_DIR/cleaned-$today" ]; then
-  rm -f "$STATE_DIR"/cleaned-* "$STATE_DIR/allow-all"
-  : > "$STATE_DIR/cleaned-$today"
-  find "$STATE_DIR" -maxdepth 1 -type f \( -name 'day-*' -o -name 'hard-*' -o -name 'max-*' -o -name 'allow-*' \
-    -o -name 'month-*' -o -name 'agent-*' -o -name 'stopped-*' -o -name '.sqlite-err.*' -o -name '.answer.*' \) -mtime +40 -delete 2>/dev/null
-  if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 2000 ]; then
-    tail -n 1000 "$LOG" > "$LOG.$$" && mv -f "$LOG.$$" "$LOG"
-  fi
-fi
+end_session
+cleanup "$today"
 
 exit 0

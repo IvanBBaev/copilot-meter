@@ -180,7 +180,8 @@ function hookProblem(hook, otherHomes, copilotHome) {
     return { level: 'error', text: `${hook.reason}${elsewhere}`, fix: 'install' };
   }
   if (hook.state === 'outdated') return { level: 'warning', text: hook.reason, fix: 'update' };
-  if (hook.state === 'failing') return { level: 'error', text: hook.reason, fix: '' };
+  // A registration that cannot start makes Copilot CLI deny every tool call: installing again fixes it.
+  if (hook.state === 'failing') return { level: 'error', text: hook.reason, fix: hook.blocking ? 'install' : '' };
   if (otherHomes.length) {
     return { level: 'warning', text: `The hook is also installed in ${otherHomes.join(', ')}, which gets no settings from VS Code (they are written to ${copilotHome}). Copilot CLI sessions that use that folder run on the hook's defaults.`, fix: '' };
   }

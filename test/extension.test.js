@@ -2,7 +2,7 @@
 
 // Wiring of extension.js against a stub of the `vscode` module and stubbed queries.
 
-const test = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('module');
 const fs = require('fs');
@@ -24,6 +24,8 @@ const commands = {};
 const items = [];
 /** @type {string[]} */
 const logged = [];
+/** @type {Array<{ m: string, choices: any[] }>} */
+const warnings = [];
 /** @type {any} */
 let panel = null;
 /** @type {Function} */
@@ -42,7 +44,7 @@ const vscode = {
       return it;
     },
     createOutputChannel: () => ({ info: (/** @type {string} */ m) => logged.push(`info ${m}`), error: (/** @type {string} */ m) => logged.push(`error ${m}`), show() {}, dispose() {} }),
-    showWarningMessage: async () => undefined,
+    showWarningMessage: async (/** @type {string} */ m, /** @type {any[]} */ ...choices) => { warnings.push({ m, choices }); return undefined; },
     showInformationMessage: async () => undefined,
     showErrorMessage: async () => undefined,
     onDidChangeWindowState: () => ({ dispose() {} }),
@@ -90,7 +92,9 @@ usage.getDetails = async (/** @type {string} */ _db, /** @type {any} */ period, 
   detailCalls.push({ period, history: historyPath });
   return /** @type {any} */ (new Proxy({ period, totals: { calls: 1, credits: 1 }, percentiles: {}, vscode: { totals: {}, byModel: [], byWorkspace: [], daily: [] } }, { get: (t, k) => (k in t ? /** @type {any} */ (t)[k] : []) }));
 };
-historyModule.buildHistory = async () => ({ cliSessions: 0, cliCalls: 0, vscodeSessions: 0, vscodeRequests: 0, skipped: 0, builtAt: new Date().toISOString() });
+/** @type {any[]} */
+const historyCalls = [];
+historyModule.buildHistory = async (/** @type {any} */ opts) => { historyCalls.push(opts); return { cliSessions: 0, cliCalls: 0, vscodeSessions: 0, vscodeRequests: 0, skipped: 0, builtAt: new Date().toISOString() }; };
 
 const ext = require('../extension');
 const state = new Map();
@@ -236,6 +240,27 @@ test('extension wiring', { skip: SKIP }, async (t) => {
     assert.ok(logged.some((l) => l.includes(`Session store is now ${path.join(other, 'session-store.db')}`)));
     await setSettings({ dbPath: '' });
     assert.equal(item().text, '$9.50');
+  });
+
+  await t.test('EXT-9: rebuildHistory reads VS Code chats from the user folder of globalStorageUri', async () => {
+    historyCalls.length = 0;
+    await commands['copilotMeter.rebuildHistory']();
+    await tick();
+    assert.ok(historyCalls.length > 0, 'buildHistory was called');
+    assert.equal(historyCalls.at(-1).vscodeUserDir, require('../paths').userDirFromGlobalStorage(storage));
+  });
+
+  await t.test('a hook registration that cannot start is offered for reinstall, even with hard stops off', async () => {
+    await setSettings({ hardStopEnabled: false });
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin', requiredBins: [] }).ok, true);
+    fs.rmSync(lifecycle.hookPaths(home).script);
+    warnings.length = 0;
+    await commands['copilotMeter.refresh']();
+    const w = warnings.find((x) => /cannot start/.test(x.m));
+    assert.ok(w, 'a warning is shown');
+    assert.match(w.m, /blocks every tool call/);
+    assert.deepEqual(w.choices, ['Install hook again', 'Remove hook', 'Later']);
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin', requiredBins: [] }).ok, true);
   });
 
   for (const s of context.subscriptions) s.dispose();

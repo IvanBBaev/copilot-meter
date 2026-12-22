@@ -1,6 +1,6 @@
 'use strict';
 
-const test = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { SETTINGS } = require('../settings');
 const { computeStatus, toBudget } = require('../usage');

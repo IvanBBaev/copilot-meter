@@ -7,25 +7,69 @@ dates are those of the first commit.
 
 ## [Unreleased]
 
+Install the Copilot CLI hook again after updating: the registration now uses absolute paths and
+the Node.js hook.
+
 ### Added
 
-- `SECURITY.md`, `CONTRIBUTING.md`, issue templates and Dependabot configuration.
+- Windows and Linux support for the extension, the command line and the Copilot CLI hook. One
+  universal VSIX replaces the two macOS builds.
 - A Node.js implementation of the Copilot CLI hook (`hook/token-alert.js`) with the same behaviour,
-  settings and state files as the bash one. `copilot-meter install-hook` now installs it, run with
-  the absolute path of the current `node` and falling back to the bash script if that binary is
-  removed; `install-hook --bash` installs the bash hook. It reads usage with `node:sqlite` (Node.js
-  22.13+, bound parameters) or `/usr/bin/sqlite3 -safe -readonly`. The extension keeps installing
-  the bash hook, but its update keeps an existing Node.js install. Hook version 4.
+  settings and state files as the bash one (`hook/token-alert.sh`), which stays a complete hook on
+  macOS and Linux. The extension installs the Node.js hook run by VS Code's own runtime; the command
+  line runs it with the current `node` (or `--runtime <path>`); `install-hook --bash` installs the
+  bash hook. On macOS and Linux the registration starts `token-alert.sh`, which runs the Node.js
+  hook with the recorded runtime and runs itself as the hook when that runtime is gone or fails to
+  start, so a tool call is never denied only because the runtime went away. On Windows the runtime
+  runs `token-alert.js` directly. Hook version 4.
+- The hook shows its dialogs and notifications with the system's own tools: `osascript` on macOS,
+  a Windows PowerShell popup and balloon tip on Windows, `zenity` / `kdialog` / `notify-send` on
+  Linux.
+- `copilot-meter hook-status [--json]`: is the hook installed, current, and does it run. It reports
+  `failing` when the installed registration cannot start (its program or script is missing), as
+  Copilot CLI then blocks every tool call; the extension offers to install the hook again or remove
+  it, also with hard stops off. `copilot-meter install-hook --runtime <path>`, `--bash` and `--shell`.
+- The details view lists breakdowns that could not be computed, with the reason, instead of failing.
+- `SECURITY.md`, `CONTRIBUTING.md`, issue templates and Dependabot configuration.
 
 ### Changed
 
+- Requires VS Code 1.101 or later (Node.js 22 in the extension host) and, for the command line,
+  Node.js 22.13 or later (or 23.4 or later). The extension and the Node.js hook read SQLite with the
+  built-in `node:sqlite`, read-only; the bash hook uses `/usr/bin/sqlite3 -safe -readonly`.
+- The hook is registered with absolute paths instead of `$COPILOT_HOOK_DIR`, which some Copilot CLI
+  versions do not set. The installer checks the runtime and runs the hook once as a self-test.
+- The Node.js hook ends every hook event with exit status 0, also on an unexpected error or a
+  signal: Copilot CLI denies a tool call whose hook exits non-zero.
 - Extension: the hard-stop lamp shows limits lifted by "Allow" ("allowed until $X") and a session held by Stop; the hover follows `warnContextTokens`; `defaultDetailsPeriod`, `importHistory` (off deletes history.db) and `dbPath` changes apply at once; a failed refresh keeps the last amount and logs to the "Copilot Spend Guard" output channel; the details view updates in place, has a stricter CSP, empty and error states and screen-reader labels; status and view logic moved to testable modules.
 - The hook skips the usage query on `postToolUse` and `agentStop` when popups, the max-effort notice
   and hard stops are all off.
+- Forecast: projected from the spend per completed working day, with a low / high range and an
+  "insufficient data" flag in the first working days of the billing month. The daily budget is no
+  longer rounded before percentages are computed.
+- Insights state shares of the cost, not causes.
+- The VS Code Chat import reads the user folder of the VS Code build the extension runs in
+  (Insiders, VSCodium, portable installs) instead of always the stable build.
 - README rewritten for new users: requirements, install, what "budget" means, the status bar
   colours and lamps as they behave, hard stops, privacy, settings, command line and uninstall.
 - Landing page: install links point at GitHub Releases until the Marketplace and npm listings
   exist; the hard-stop description matches the current dialog; licence shown as GPL-3.0-only.
+
+### Fixed
+
+- Hard stops: the hook reads the session id only from the top-level `sessionId` / `session_id` of
+  the payload, never from tool arguments nested in it.
+- Hard stops: a sub-agent that no `subagentStart` mapped and that has no model calls yet (hook
+  installed mid-session) is measured against the latest active session in the same folder; when
+  there is none, the day and month limits still apply and it is logged.
+- Hard stops: no environment variable can replace the dialog programs any more (the 0.5.x test
+  switch `COPILOT_METER_TEST_BIN`).
+- Hard stops: a dialog lock left behind by a crashed hook is taken over even when its pid has been
+  reused by another process (the owner renews a heartbeat).
+- History import: session folders whose names differ only by a control character no longer make
+  the import fail or merge; they are skipped.
+- Sessions present in both the Copilot store and the imported history are counted once; credits
+  keep their fraction; a call without a recorded context size is no longer counted as "> 400K".
 
 ## [0.5.1] - 2026-12-22
 

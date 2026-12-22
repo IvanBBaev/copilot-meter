@@ -8,15 +8,17 @@
  *    (older sessions that were never written to session-store.db). These carry exact cost.
  *  - VS Code Copilot Chat sessions (workspaceStorage/<hash>/chatSessions). These carry
  *    prompt/output tokens per request but no cost.
- * The Copilot store is only read; everything is written to a separate file, rebuilt in full.
+ * The Copilot store is only read; everything is written to a separate file, rebuilt in full with
+ * node:sqlite prepared statements (every value is a bound parameter, so imported text can never
+ * change a statement: SEC-1). buildHistory runs on the database worker thread.
  */
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const readline = require('readline');
-const { spawn } = require('child_process');
-const { runQuery, SQLITE3 } = require('./usage');
+const crypto = require('crypto');
+const db = require('./db');
+const paths = require('./paths');
 
 const SCHEMA = `
 CREATE TABLE extra_usage (
@@ -28,8 +30,10 @@ CREATE TABLE extra_usage (
   token_details_json TEXT, agent_id TEXT, created_at TEXT
 );
 CREATE INDEX extra_usage_created ON extra_usage(created_at);
+CREATE INDEX extra_usage_session ON extra_usage(session_id);
 CREATE TABLE extra_sessions (id TEXT PRIMARY KEY, cwd TEXT, repository TEXT, branch TEXT, summary TEXT, created_at TEXT);
 CREATE TABLE extra_turns (session_id TEXT, turn_index INTEGER, user_message TEXT, timestamp TEXT);
+CREATE INDEX extra_turns_session ON extra_turns(session_id, turn_index);
 CREATE TABLE vscode_requests (
   session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL,
   prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER,
@@ -39,30 +43,32 @@ CREATE INDEX vscode_requests_created ON vscode_requests(created_at);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 `;
 
-// C0 control characters other than tab, line feed and carriage return. NUL in particular once let
-// imported text break out of a string literal in the sqlite3 shell (SEC-1).
+// C0 control characters other than tab, line feed and carriage return. Values are bound, so they
+// are no risk to the database; they are dropped because SQLite's text functions stop at NUL and
+// the details view has no use for them.
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
+/** @typedef {{ table: string, row: Record<string, unknown> }} Row */
+
 /**
- * Renders a value as an SQL literal. Strings become hex blobs cast to text, so no quote, newline,
- * NUL or leading dot in imported text can change how the sqlite3 shell reads the script.
+ * A value as it is stored: strings without control characters, numbers only when finite.
  * @param {unknown} v
  */
-function sql(v) {
-  if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) return 'NULL';
-  if (typeof v === 'number') return String(v);
-  if (typeof v === 'boolean') return v ? '1' : '0';
-  const text = String(v).replace(CONTROL_CHARS, '');
-  return text ? `CAST(X'${Buffer.from(text, 'utf8').toString('hex')}' AS TEXT)` : "''";
+function clean(v) {
+  if (typeof v === 'string') return v.replace(CONTROL_CHARS, '');
+  if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) return db.bindable(v);
+  // Imported JSON can hold anything where a scalar is expected; keep it as text.
+  return db.bindable(typeof v === 'object' ? v : String(v));
 }
 
 /**
  * @param {string} table
  * @param {Record<string, unknown>} row
+ * @returns {Row}
  */
 function insert(table, row) {
-  return `INSERT INTO ${table} (${Object.keys(row).join(', ')}) VALUES (${Object.values(row).map(sql).join(', ')});`;
+  return { table, row };
 }
 
 /** @param {string} file */
@@ -105,7 +111,7 @@ async function readJsonl(file, onObject) {
  * Usage of Copilot CLI sessions that are not in session-store.db.
  * @param {string} copilotDir
  * @param {Set<string>} knownSessions
- * @param {string[]} out SQL statements are appended here.
+ * @param {Row[]} out Rows are appended here.
  */
 async function importCliSessions(copilotDir, knownSessions, out) {
   const stateDir = path.join(copilotDir, 'session-state');
@@ -116,8 +122,14 @@ async function importCliSessions(copilotDir, knownSessions, out) {
   for (const id of fs.readdirSync(stateDir)) {
     const file = path.join(stateDir, id, 'events.jsonl');
     if (knownSessions.has(id) || !isFile(file)) continue;
+    // A folder name with control characters is no Copilot session id. clean() would strip them,
+    // so two such folders could collide on one id: leave them out instead.
+    if (id.replace(CONTROL_CHARS, '') !== id) {
+      skipped += 1;
+      continue;
+    }
     // One unreadable session must not cost the others their import (QA-7).
-    /** @type {string[]} */
+    /** @type {Row[]} */
     const own = [];
     try {
       let turn = -1;
@@ -247,8 +259,8 @@ async function loadChatSession(file) {
 
 /**
  * Token usage of VS Code Copilot Chat requests.
- * @param {string} vscodeUserDir e.g. ~/Library/Application Support/Code/User
- * @param {string[]} out SQL statements are appended here.
+ * @param {string} vscodeUserDir e.g. %APPDATA%\Code\User or ~/.config/Code/User
+ * @param {Row[]} out Rows are appended here.
  */
 async function importVscodeChat(vscodeUserDir, out) {
   /** @type {Array<{file: string, workspace: string}>} */
@@ -261,7 +273,7 @@ async function importVscodeChat(vscodeUserDir, out) {
       let workspace = '';
       try {
         const meta = JSON.parse(fs.readFileSync(path.join(wsRoot, hash, 'workspace.json'), 'utf8'));
-        workspace = decodeURIComponent(String(meta.folder || meta.workspace || '').replace(/^file:\/\//, ''));
+        workspace = paths.uriToPath(meta.folder || meta.workspace || '');
       } catch {
         // No workspace.json: leave the folder blank.
       }
@@ -322,19 +334,88 @@ async function importVscodeChat(vscodeUserDir, out) {
 }
 
 /**
- * @param {string} dbFile
- * @param {string} script
+ * Writes the rows to a new database file with prepared statements in one transaction. A row
+ * that SQLite refuses is left out and counted; it does not cost the others their import (QA-7).
+ * @param {string} file
+ * @param {Row[]} rows
+ * @param {(skipped: number) => Row} finalRow Written last, once the number of refused rows is known.
+ * @returns {number} Rows left out.
  */
-function execScript(dbFile, script) {
-  return new Promise((resolve, reject) => {
-    // -safe refuses .shell, .system, .load and file functions; -bail stops at the first error.
-    const p = spawn(SQLITE3, ['-safe', '-bail', dbFile], { stdio: ['pipe', 'ignore', 'pipe'] });
-    let err = '';
-    p.stderr.on('data', (c) => { err += c; });
-    p.on('error', reject);
-    p.on('close', (code) => (code === 0 && !err ? resolve(undefined) : reject(new Error(err || `sqlite3 exited ${code}`))));
-    p.stdin.end(script);
-  });
+function writeDatabase(file, rows, finalRow) {
+  const conn = db.openWritable(file);
+  try {
+    conn.exec('PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;');
+    conn.exec(SCHEMA);
+    /** @type {Map<string, any>} */
+    const statements = new Map();
+    /** @param {Row} r */
+    const run = (r) => {
+      const columns = Object.keys(r.row);
+      const key = `${r.table}(${columns.join(',')})`;
+      let stmt = statements.get(key);
+      if (!stmt) {
+        // Table and column names come from this file, never from imported data.
+        stmt = conn.prepare(`INSERT INTO ${r.table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
+        statements.set(key, stmt);
+      }
+      stmt.run(...columns.map((c) => clean(r.row[c])));
+    };
+    let skipped = 0;
+    conn.exec('BEGIN');
+    for (const r of rows) {
+      try {
+        run(r);
+      } catch {
+        skipped += 1;
+      }
+    }
+    run(finalRow(skipped));
+    conn.exec('COMMIT');
+    return skipped;
+  } finally {
+    conn.close();
+  }
+}
+
+/** @param {number} ms */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Moves the new file over the old one. On Windows a rename onto a file another process has open
+ * (a reader in a second VS Code window) fails for a moment; retry for a few seconds.
+ * @param {string} from
+ * @param {string} to
+ */
+async function replaceFile(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (err) {
+      const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+      if (attempt >= 15 || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw err;
+      await sleep(200);
+    }
+  }
+}
+
+/**
+ * Session ids that already have usage rows in the store.
+ * @param {string} dbPath
+ * @returns {Set<string>}
+ */
+function knownSessions(dbPath) {
+  if (!isFile(dbPath)) return new Set();
+  let conn;
+  try {
+    conn = db.openReadOnly(dbPath);
+    return new Set(conn.prepare('SELECT DISTINCT session_id AS id FROM assistant_usage_events').all().map((/** @type {any} */ r) => r.id));
+  } catch {
+    // An unreadable store: import everything; the views still prefer the store's rows (usage.js).
+    return new Set();
+  } finally {
+    if (conn) conn.close();
+  }
 }
 
 /**
@@ -372,34 +453,38 @@ function removeStaleTemps(outPath) {
  */
 
 /**
- * Rebuilds the history database in full and swaps it in atomically.
- * @param {{ dbPath: string, copilotDir: string, outPath: string, vscodeUserDir?: string }} opts
+ * @typedef {Object} HistoryOptions
+ * @property {string} dbPath The Copilot CLI session store.
+ * @property {string} copilotDir The Copilot CLI directory (holds session-state/).
+ * @property {string} outPath The history database to write.
+ * @property {string} [vscodeUserDir] The running VS Code product's User directory (paths.userDirFromGlobalStorage).
+ */
+
+/**
+ * buildHistory on the calling thread (the worker's entry point).
+ * @param {HistoryOptions} opts
  * @returns {Promise<HistoryStats>}
  */
-async function buildHistory(opts) {
-  const vscodeUserDir = opts.vscodeUserDir || path.join(os.homedir(), 'Library', 'Application Support', 'Code', 'User');
-  const known = new Set(
-    fs.existsSync(opts.dbPath)
-      ? (await runQuery(opts.dbPath, 'SELECT DISTINCT session_id AS id FROM assistant_usage_events')).map((r) => r.id)
-      : []
-  );
+async function buildHistoryInline(opts) {
+  const vscodeUserDir = opts.vscodeUserDir || paths.vscodeUserDir();
+  const known = knownSessions(opts.dbPath);
 
-  /** @type {string[]} */
-  const stmts = [];
-  const cli = await importCliSessions(opts.copilotDir, known, stmts);
-  const vsc = await importVscodeChat(vscodeUserDir, stmts);
-  const builtAt = new Date().toISOString();
+  /** @type {Row[]} */
+  const rows = [];
+  const cli = await importCliSessions(opts.copilotDir, known, rows);
+  const vsc = await importVscodeChat(vscodeUserDir, rows);
   /** @type {HistoryStats} */
-  const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, skipped: cli.skipped + vsc.skipped, builtAt };
-  stmts.push(insert('meta', { key: 'stats', value: JSON.stringify(stats) }));
+  const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, skipped: cli.skipped + vsc.skipped, builtAt: new Date().toISOString() };
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
   removeStaleTemps(opts.outPath);
-  const tmp = `${opts.outPath}.${process.pid}.tmp`;
-  fs.rmSync(tmp, { force: true });
+  const tmp = `${opts.outPath}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
-    await execScript(tmp, `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n${stmts.join('\n')}\nCOMMIT;\n`);
-    fs.renameSync(tmp, opts.outPath);
+    writeDatabase(tmp, rows, (refused) => {
+      stats.skipped += refused;
+      return insert('meta', { key: 'stats', value: JSON.stringify(stats) });
+    });
+    await replaceFile(tmp, opts.outPath);
   } catch (err) {
     fs.rmSync(tmp, { force: true });
     throw err;
@@ -407,4 +492,13 @@ async function buildHistory(opts) {
   return stats;
 }
 
-module.exports = { buildHistory, loadChatSession, sql };
+/**
+ * Rebuilds the history database in full and swaps it in atomically, on the database worker thread.
+ * @param {HistoryOptions} opts
+ * @returns {Promise<HistoryStats>}
+ */
+function buildHistory(opts) {
+  return db.runTask('history', { ...opts });
+}
+
+module.exports = { buildHistory, buildHistoryInline, loadChatSession };

@@ -1,35 +1,27 @@
 'use strict';
 
-// Node.js-specific parts of hook/token-alert.js. The shared behaviour runs against both
+// Implementation-specific parts of the two hooks. The shared behaviour runs against both
 // implementations in hook.test.js.
 
-const nodeTest = require('node:test');
+const { test: nodeTest } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { ROOT, hookHome, decision } = require('./helpers');
+const { spawn } = require('child_process');
+const { BASH_OK, waitFor, assertScratch } = require('./hook-helpers');
 const { scriptVersion } = require('../hook-lifecycle');
 
-const SKIP = process.platform === 'darwin' ? false : 'the token-alert hook runs on macOS only';
-/** @param {string} name @param {() => unknown} fn */
-const test = (name, fn) => nodeTest(name, { skip: SKIP }, fn);
-
-const HAS_NODE_SQLITE = (() => {
-  try {
-    const name = 'node:sqlite';
-    require(name);
-    return true;
-  } catch {
-    return false;
-  }
-})();
+/** @param {string} name @param {() => void | Promise<void>} fn */
+const test = (name, fn) => nodeTest(name, fn);
+const bashOnly = { skip: BASH_OK ? false : 'the bash hook needs /bin/bash and /usr/bin/sqlite3' };
 const SESSION = 'sess-node-1';
 
-/** A Node.js hook home whose sqlite3 is a stub that records each call and runs the real one. */
-function withSqliteStub() {
-  const h = hookHome({ impl: 'node' });
+/** A hook home whose bin/ holds a sqlite3 stub that records each call (it is never on the hook's PATH). */
+function withSqliteStub(/** @type {'node' | 'bash'} */ impl = 'node') {
+  const h = hookHome({ impl });
   const calls = path.join(h.home, 'sqlite3-calls');
-  fs.writeFileSync(path.join(h.home, 'bin', 'sqlite3'), `#!/bin/bash\necho call >> "${calls}"\nexec /usr/bin/sqlite3 "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(h.home, 'bin', 'sqlite3'), `#!/bin/sh\necho call >> "${calls}"\nexec /usr/bin/sqlite3 "$@"\n`, { mode: 0o755 });
   const count = () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).length : 0);
   return { h, count };
 }
@@ -41,58 +33,132 @@ test('both implementations declare the same HOOK_VERSION', () => {
   assert.equal(js, sh);
 });
 
-test(`usage is read with ${HAS_NODE_SQLITE ? 'node:sqlite (no sqlite3 process)' : 'the sqlite3 fallback, as this Node.js has no node:sqlite'}`, () => {
+test('the Node.js hook reads usage with node:sqlite (no sqlite3 process, no noise on stderr)', () => {
   const { h, count } = withSqliteStub();
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
   const r = h.run('preToolUse', { sessionId: SESSION });
   assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
-  assert.equal(count(), HAS_NODE_SQLITE ? 0 : 1);
+  assert.equal(count(), 0);
   assert.equal(r.stderr, '', 'no ExperimentalWarning or other noise on stderr');
 });
 
-test('the sqlite3 fallback gives the same results as node:sqlite', () => {
-  const { h, count } = withSqliteStub();
-  h.addUsage(SESSION, 1234.5, { effort: 'max' });
-  h.addUsage('sess-other', 10);
-  const viaDefault = h.run('report', { sessionId: SESSION });
-  const viaCli = h.run('report', { sessionId: SESSION }, { COPILOT_METER_TEST_SQLITE: 'cli' });
-  assert.equal(viaCli.status, 0, viaCli.stderr);
-  assert.ok(count() >= 1, 'the fallback ran sqlite3');
-  assert.equal(viaCli.stdout, viaDefault.stdout);
-  // 1,244.50 credits: printf rounds an exact tie to even, as awk does in the bash hook.
-  assert.match(viaCli.stdout, /Month: {3}1,244 \/ 1,900 credits \(\$12\.45\)/);
+nodeTest('the bash hook gives the same report as the Node.js hook; 1,244.50 credits round to even', { ...bashOnly }, () => {
+  const out = /** @type {Record<string, string>} */ ({});
+  for (const impl of /** @type {const} */ (['node', 'bash'])) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 1234.5, { effort: 'max' });
+    h.addUsage('sess-other', 10);
+    const r = h.run('report', { sessionId: SESSION });
+    assert.equal(r.status, 0, r.stderr);
+    out[impl] = r.stdout;
+  }
+  assert.equal(out.bash, out.node);
+  // printf rounds an exact tie to even, as awk does in the bash hook.
+  assert.match(out.node, /Month: {3}1,244 \/ 1,900 credits \(\$12\.45\)/);
 });
 
-test('the sqlite3 fallback opens the database read-only and in safe mode', () => {
-  const { h } = withSqliteStub();
-  const args = path.join(h.home, 'sqlite3-args');
-  fs.writeFileSync(path.join(h.home, 'bin', 'sqlite3'), `#!/bin/bash\nprintf '%s\\n' "$@" > "${args}"\nexec /usr/bin/sqlite3 "$@"\n`, { mode: 0o755 });
-  h.addUsage(SESSION, 5);
-  assert.equal(h.run('report', {}, { COPILOT_METER_TEST_SQLITE: 'cli' }).status, 0);
-  const argv = fs.readFileSync(args, 'utf8').split('\n');
-  assert.ok(argv.includes('-safe') && argv.includes('-readonly'));
-  assert.ok(argv.includes('.timeout 2000'));
+nodeTest('the bash hook opens the database read-only and in safe mode, with a busy timeout', { ...bashOnly }, () => {
+  const text = fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.sh'), 'utf8');
+  const calls = text.split('\n').filter((l) => /"\$SQLITE" .*"\$DB"/.test(l));
+  assert.ok(calls.length >= 2, 'usage and session lookups');
+  for (const l of calls) {
+    assert.match(l, /-safe -readonly/);
+    assert.match(l, /-cmd '\.timeout 2000'/);
+  }
+  // The payload parser has no database at all.
+  assert.match(text, /"\$SQLITE" -safe -batch -noheader -list -separator '\|' :memory:/);
 });
 
-test('a corrupt database fails open on both query paths and is logged', () => {
-  for (const mode of ['', 'cli']) {
-    const h = hookHome({ impl: 'node' });
+test('a corrupt database fails open in both implementations and is logged', () => {
+  for (const impl of BASH_OK ? /** @type {const} */ (['node', 'bash']) : /** @type {const} */ (['node'])) {
+    const h = hookHome({ impl });
     fs.writeFileSync(h.db, 'not a database');
     h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1 });
-    const r = h.run('preToolUse', { sessionId: SESSION }, mode ? { COPILOT_METER_TEST_SQLITE: mode } : {});
+    const r = h.run('preToolUse', { sessionId: SESSION });
     assert.equal(r.status, 0);
-    assert.equal(r.stdout, '', `allowed (${mode || 'default'})`);
+    assert.equal(r.stdout, '', `allowed (${impl})`);
     assert.match(h.log(), /error: usage query failed: .*not a database/);
   }
 });
 
-test('the database is not modified by the hook', () => {
+test('the database is not modified by either hook', () => {
+  for (const impl of BASH_OK ? /** @type {const} */ (['node', 'bash']) : /** @type {const} */ (['node'])) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 5);
+    const before = fs.readFileSync(h.db);
+    h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 1, HARD_STOP_ASK: 0 });
+    h.run('preToolUse', { sessionId: SESSION });
+    h.run('postToolUse', { sessionId: SESSION });
+    assert.deepEqual(fs.readFileSync(h.db), before, impl);
+  }
+});
+
+// Copilot CLI denies a preToolUse call whose hook exits non-zero, so token-alert.js ends every
+// hook event with 0, whatever happens.
+
+/**
+ * Runs token-alert.js directly (not through token-alert.sh) with `preload` loaded first.
+ * @param {ReturnType<typeof hookHome>} h @param {string} event @param {string} [preload] @param {Record<string, string>} [env]
+ */
+function startNode(h, event, preload = '', env = {}) {
+  const fullEnv = h.env(env);
+  assertScratch(h.home, h.hookDir, fullEnv);
+  const args = [...(preload ? ['-r', preload] : []), h.paths.nodeScript, event];
+  const child = spawn(process.execPath, args, { env: fullEnv });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (c) => { stdout += c; });
+  child.stderr.on('data', (c) => { stderr += c; });
+  /** @type {Promise<{ status: number|null, signal: string|null, stdout: string, stderr: string }>} */
+  const done = new Promise((resolve) => child.on('close', (status, signal) => resolve({ status, signal, stdout: stdout.trim(), stderr })));
+  return { child, done };
+}
+
+for (const kind of ['uncaughtException', 'unhandledRejection']) {
+  nodeTest(`preToolUse: an ${kind} while the dialog is open exits 0: allowed, or denied when hard stops fail closed`, async () => {
+    for (const failClosed of [0, 1]) {
+      const h = hookHome({ impl: 'node' });
+      const preload = path.join(h.home, 'boom.js');
+      fs.writeFileSync(preload, kind === 'uncaughtException'
+        ? "setTimeout(() => { throw new Error('boom'); }, 300);\n"
+        : "setTimeout(() => { Promise.reject(new Error('boom')); }, 300);\n");
+      h.addUsage(SESSION, 500);
+      h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_FAIL_CLOSED: failClosed });
+      const run = startNode(h, 'preToolUse', preload, { STUB_SLEEP: '20' });
+      run.child.stdin.end(JSON.stringify({ sessionId: SESSION, toolName: 'bash', toolArgs: {} }));
+      const r = await run.done;
+      assert.deepEqual([r.status, r.signal], [0, null], r.stderr);
+      if (failClosed) assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
+      else assert.equal(r.stdout, '');
+      assert.match(fs.readFileSync(path.join(h.state, 'alerts.log'), 'utf8'), /hook failed: boom/);
+    }
+  });
+}
+
+nodeTest('preToolUse: SIGTERM outside the dialog exits 0 with no decision', async () => {
   const h = hookHome({ impl: 'node' });
   h.addUsage(SESSION, 5);
-  const before = fs.readFileSync(h.db);
-  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 1, HARD_STOP_ASK: 0 });
-  h.run('preToolUse', { sessionId: SESSION });
-  h.run('postToolUse', { sessionId: SESSION }, { COPILOT_METER_TEST_SQLITE: 'cli' });
-  assert.deepEqual(fs.readFileSync(h.db), before);
+  const run = startNode(h, 'preToolUse');
+  // Still reading stdin: the signal is handled once the read returns.
+  await new Promise((r) => setTimeout(r, 300));
+  run.child.kill('SIGTERM');
+  run.child.stdin.end(JSON.stringify({ sessionId: SESSION }));
+  const r = await run.done;
+  assert.deepEqual([r.status, r.signal, r.stdout], [0, null, '']);
+});
+
+nodeTest('preToolUse through token-alert.sh: SIGTERM during the dialog is passed on and answered with Stop, exit 0', { skip: process.platform === 'win32' && 'POSIX launcher' }, async () => {
+  const h = hookHome({ impl: 'node' });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+  const run = h.start('preToolUse', { sessionId: SESSION }, { STUB_SLEEP: '20' });
+  await waitFor(() => h.dialogs() > 0, 'the dialog to open');
+  run.child.kill('SIGTERM');
+  const r = await run.done;
+  assert.equal(r.status, 0);
+  assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
+  assert.match(r.stdout, /The user chose Stop/);
+  assert.ok(fs.existsSync(path.join(h.state, `sess-${SESSION}.json`)), 'the Node.js hook answered, not the bash fallback');
+  assert.doesNotMatch(h.log(), /hook runtime failed/);
 });

@@ -10,5 +10,5 @@
     "types": ["node", "vscode"],
     "skipLibCheck": true
   },
-  "include": ["extension.js", "format.js", "status.js", "hook-state.js", "view.js", "usage.js", "history.js", "settings.js", "hook-lifecycle.js", "owner-lock.js", "bin/cli.js", "hook/token-alert.js", "scripts/*.js", "test/*.js"]
+  "include": ["extension.js", "format.js", "status.js", "hook-state.js", "view.js", "usage.js", "stats.js", "history.js", "db.js", "worker.js", "paths.js", "settings.js", "hook-lifecycle.js", "owner-lock.js", "hook/token-alert.js", "bin/cli.js", "scripts/*.js", "test/*.js"]
 }

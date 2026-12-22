@@ -1,210 +1,142 @@
 // @ts-check
 'use strict';
 
-/*
- * Copilot CLI usage alert, Node.js implementation. Behaves exactly like token-alert.sh (same events,
- * config.env, state files, dialogs and messages), so either one can be installed over the other and
- * keeps the state. Self-contained: no npm dependencies, Node.js 18 or later.
+/**
+ * Copilot CLI usage alert: reads per-call AI-credit usage from the local session store and warns
+ * (desktop notification / popup) when spend crosses budget thresholds. Warnings never add context
+ * for the model (that would cost tokens). Blocking tool calls is opt-in ("hard stops") and only
+ * happens on preToolUse.
+ *
+ * Runs on macOS, Windows and Linux under any runtime that has node:sqlite: Node >= 22.13, or VS
+ * Code's Electron started with ELECTRON_RUN_AS_NODE=1. No dependencies.
+ *
+ * token-alert.sh next to it is the bash implementation of the same hook (macOS, Linux): it starts
+ * this file with the recorded runtime, and runs the hook itself when that runtime is gone. Both
+ * read the same config.env and state files and must behave the same (test/hook.test.js runs every
+ * case against each); keep the two in step.
  *
  * Usage:
- *   node token-alert.js <event>   (from the hook, event JSON on stdin) where <event> is one of
- *                                 preToolUse postToolUse agentStop sessionEnd
- *                                 subagentStart subagentStop userPromptSubmitted
- *   node token-alert.js report    (print a cost summary to the terminal)
- *   node token-alert.js popup     (show the cost summary as a popup now)
+ *   <runtime> token-alert.js <event>   (from the hook, event JSON on stdin) where <event> is one of
+ *                                      preToolUse postToolUse agentStop sessionEnd
+ *                                      subagentStart subagentStop userPromptSubmitted
+ *   <runtime> token-alert.js report    print a cost summary to the terminal
+ *   <runtime> token-alert.js popup     show the cost summary as a popup now
  *
- * Usage is read with the built-in node:sqlite (Node.js 22.13 or later) and bound parameters; on older
- * Node.js it falls back to /usr/bin/sqlite3 -safe -readonly. Both open the database read-only with a
- * two-second busy timeout.
+ * Settings come from config.env next to this script (written by the Copilot Spend Guard extension),
+ * then from TOKEN_ALERT_* environment variables, then from the defaults below. Every value is
+ * validated before use; an invalid one falls back to its default.
  *
- * Dialogs and notifications go through `ui` below, the only platform-specific part. It is
- * implemented for macOS (osascript). Elsewhere notifications are skipped and a reached limit is
- * denied without asking (as with "ask to continue" off): a missing dialog never blocks on its own.
+ * Copilot CLI denies the tool call when a preToolUse hook exits non-zero, and allows it when the
+ * hook times out. So every preToolUse path exits 0, and a hard stop is a JSON deny on stdout.
  *
- * Hard stops are a guard-rail against runaway cost, not a security boundary: an agent that runs
- * as the same user can edit this script, its config and its state.
+ * Hard stops are a guard-rail against runaway cost, not a security boundary: an agent that runs as
+ * the same user can edit this script, its config and its state.
  */
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
 
 const HOOK_VERSION = 4;
 
-const STARTED = Date.now();
-
-// Fixed system paths: a repository-controlled PATH entry must not answer for sqlite3 or osascript.
-// COPILOT_METER_TEST_BIN lets the test suite put stubs (osascript) first.
-const BIN_DIRS = ['/usr/bin', '/bin', '/usr/sbin', '/sbin'];
-if (process.env.COPILOT_METER_TEST_BIN) BIN_DIRS.unshift(process.env.COPILOT_METER_TEST_BIN);
-process.env.PATH = BIN_DIRS.join(':');
-
-/** @param {string} name @returns {string} Absolute path of an executable on the fixed PATH, or ''. */
-function findBin(name) {
-  for (const dir of BIN_DIRS) {
-    const file = path.join(dir, name);
-    try {
-      fs.accessSync(file, fs.constants.X_OK);
-      if (fs.statSync(file).isFile()) return file;
-    } catch {
-      // Not here.
-    }
-  }
-  return '';
-}
-
-const COPILOT_DIR = process.env.COPILOT_HOME || path.join(process.env.HOME || os.homedir(), '.copilot');
-const DB = path.join(COPILOT_DIR, 'session-store.db');
-const SELF_DIR = __dirname;
-const STATE_DIR = path.join(SELF_DIR, 'state');
-const LOG = path.join(STATE_DIR, 'alerts.log');
-
-/**
- * Splits a line at the first separator the way bash `IFS=<sep> read -r a b` does: b is the rest of
- * the line, without one trailing separator.
- * @param {string} line @param {string} sep
- */
-function splitFirst(line, sep) {
-  const i = line.indexOf(sep);
-  if (i < 0) return [line, ''];
-  let rest = line.slice(i + 1);
-  if (rest.endsWith(sep) && !rest.endsWith(sep + sep)) rest = rest.slice(0, -1);
-  return [line.slice(0, i), rest];
-}
-
-/** @param {string} file @returns {string | null} The file's first line, or null when it cannot be read. */
-function firstLine(file) {
-  try {
-    return fs.readFileSync(file, 'utf8').split('\n')[0];
-  } catch {
-    return null;
-  }
-}
-
-// config.env holds only TOKEN_ALERT_<NAME>=<number> lines; anything else is ignored. The first line
-// for a name wins, so a line appended later cannot override what the extension wrote. It takes
-// precedence over the environment.
-/** @type {Record<string, string | undefined>} */
-const settings = { ...process.env };
-{
-  let text = null;
-  try {
-    text = fs.readFileSync(path.join(SELF_DIR, 'config.env'), 'utf8');
-  } catch {
-    // No config.env: environment and defaults.
-  }
-  if (text !== null) {
-    const lines = text.split('\n');
-    if (lines[lines.length - 1] === '') lines.pop();
-    const seen = new Set();
-    for (const line of lines) {
-      const [name, value] = splitFirst(line, '=');
-      if (!/^TOKEN_ALERT_[A-Z_]+$/.test(name) || !/^[0-9]+(\.[0-9]+)?$/.test(value)) continue;
-      if (seen.has(name)) continue;
-      seen.add(name);
-      settings[name] = value;
-    }
-  }
-}
-
-/** Whole number (a fraction is cut off), else def; below min gives def, above max gives max. */
-function int(/** @type {string} */ key, /** @type {number} */ def, min = -Infinity, max = Infinity) {
-  const raw = (settings[key] || '').split('.')[0];
-  let v = /^[0-9]{1,15}$/.test(raw) ? Number(raw) : def;
-  if (v < min) v = def;
-  if (v > max) v = max;
-  return v;
-}
-/** Non-negative decimal number, kept as text, else def. */
-function dec(/** @type {string} */ key, /** @type {string} */ def) {
-  const v = settings[key] || '';
-  return /^[0-9]{1,15}(\.[0-9]{1,9})?$/.test(v) ? v : def;
-}
-/** 1 or 0; empty or unset gives def. */
-function flag(/** @type {string} */ key, /** @type {number} */ def) {
-  return (settings[key] || String(def)) === '1' ? 1 : 0;
-}
-
-let MONTHLY_BUDGET = dec('TOKEN_ALERT_MONTHLY_BUDGET', '1900');  // included AI credits per month
-const USD_PER_CREDIT = dec('TOKEN_ALERT_USD_PER_CREDIT', '0.01');
-const WORKDAYS = int('TOKEN_ALERT_WORKDAYS', 21, 1, 31);          // used to derive a daily budget
-const CYCLE_DAY = int('TOKEN_ALERT_CYCLE_START_DAY', 1, 1, 28);   // day of month the billing month starts
-const THROTTLE_SEC = int('TOKEN_ALERT_THROTTLE_SEC', 60, 0, 86400); // postToolUse fires very often
-const POPUPS = flag('TOKEN_ALERT_POPUPS', 1);
-const MAX_EFFORT_NOTICE = flag('TOKEN_ALERT_MAX_EFFORT_NOTICE', 1);
-const SESSION_SUMMARY = flag('TOKEN_ALERT_SESSION_SUMMARY', 1);
-if (!(Number(MONTHLY_BUDGET) > 0)) MONTHLY_BUDGET = '1900';
-
-// Hard stops (all off by default). Limits are in AI credits; 0 disables a limit.
-const HARD_STOP = flag('TOKEN_ALERT_HARD_STOP', 0);
-const HARD_SESSION = dec('TOKEN_ALERT_HARD_STOP_SESSION', '0');
-const HARD_DAY = dec('TOKEN_ALERT_HARD_STOP_DAY', '0');
-const HARD_MONTH = dec('TOKEN_ALERT_HARD_STOP_MONTH', '0');
-const HARD_MAX_EFFORT = flag('TOKEN_ALERT_HARD_STOP_MAX_EFFORT', 0);
-const HARD_PAUSED_UNTIL = int('TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL', 0);   // epoch seconds
-const HARD_ASK = flag('TOKEN_ALERT_HARD_STOP_ASK', 1);                    // 1: offer to continue, 0: always block
-const HARD_REPEAT = dec('TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS', '2000');  // "Allow more" lifts a limit by this many credits (0 = for the rest of the period)
-const HARD_ASK_TIMEOUT = int('TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT', 60, 5, 90); // unanswered dialog counts as Stop
-const HARD_FAIL_CLOSED = flag('TOKEN_ALERT_HARD_STOP_FAIL_CLOSED', 0);    // 1: block when usage cannot be read
-const HARD_CACHE_SEC = 15;   // preToolUse runs before every tool call
-const HOOK_BUDGET_SEC = 110; // preToolUse timeoutSec in the registration is 120
-
-// Percent-of-budget levels that trigger a popup, each once per period.
+const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
+const HARD_CACHE_SEC = 15; // preToolUse runs before every tool call
+const HOOK_BUDGET_SEC = 110; // preToolUse timeoutSec in token-alert.json is 120
 const MONTH_LEVELS = [50, 75, 90, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
 const DAY_LEVELS = [100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000];
-
-const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
-const NUM_RE = /^[0-9]+(\.[0-9]+)?$/;
-
-const epoch = () => Math.floor(Date.now() / 1000);
-const elapsed = () => Math.floor((Date.now() - STARTED) / 1000);
-
-/** Ends the hook. 'exit' handlers (dialog lock) still run. @param {number} code @returns {never} */
-function exit(code) {
-  process.exit(code);
-}
-
-/** @param {string} text */
-function out(text) {
-  try {
-    fs.writeSync(1, text);
-  } catch {
-    // Nobody reads stdout.
-  }
-}
-
-/** @param {string} file @param {string} text */
-function writeFile(file, text) {
-  fs.writeFileSync(file, text);
-}
-/** Through a temp file and a rename, so a reader never sees a half-written file. */
-function writeAtomic(/** @type {string} */ file, /** @type {string} */ text) {
-  const tmp = `${file}.${process.pid}`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
-}
-const exists = (/** @type {string} */ file) => fs.existsSync(file);
-const rm = (/** @type {string[]} */ ...files) => { for (const f of files) fs.rmSync(f, { force: true }); };
-
-const pad = (/** @type {number} */ n) => String(n).padStart(2, '0');
-function localStamp() {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-function log(/** @type {string} */ msg) {
-  fs.appendFileSync(LOG, `${localStamp()} ${msg}\n`);
-}
-/** The file's first line if it is a number, else ''. @param {string} file */
-function readNum(file) {
-  const v = firstLine(file);
-  return v !== null && /^[0-9]{1,15}(\.[0-9]{1,9})?$/.test(v) ? v : '';
-}
+const AGENT_LOOKUP_ROWS = 20000; // a sub-agent without a map file is looked up in this many recent rows
+const LOCK_HEARTBEAT_MS = 2000; // the owner of a dialog lock renews it this often
+const LOCK_STALE_MS = 15000; // a dialog lock not renewed for this long is abandoned, whatever its pid
+// Written only by the test harness into its scratch hook folder; the installer removes it.
+const TEST_OVERRIDES = 'test-overrides.json';
+const TITLE = 'Copilot Spend Guard';
 
 // ---------------------------------------------------------------------------------------------
-// Number formatting, as C printf (awk) does it: exact ties round to even, en_US digit grouping.
+// Configuration
 
-/** printf("%.<digits>f", x) @param {number} x @param {number} digits */
+/**
+ * Parses config.env: only TOKEN_ALERT_<NAME>=<number> lines count, anything else is ignored. The
+ * first line for a name wins, so a line appended later cannot override what the extension wrote.
+ * @param {string} text
+ * @returns {Record<string, string>}
+ */
+function parseConfig(text) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const name = line.slice(0, eq);
+    const value = line.slice(eq + 1);
+    if (!/^TOKEN_ALERT_[A-Z_]+$/.test(name) || !/^[0-9]+(\.[0-9]+)?$/.test(value)) continue;
+    if (Object.prototype.hasOwnProperty.call(out, name)) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+/** A whole number (a fraction is cut off) within [min, max], else the default. */
+function int(/** @type {string|undefined} */ v, /** @type {number} */ def, min = -Infinity, max = Infinity) {
+  const s = String(v ?? '').split('.')[0];
+  let n = /^[0-9]{1,15}$/.test(s) ? Number(s) : def;
+  if (n < min) n = def;
+  if (n > max) n = max;
+  return n;
+}
+/** A non-negative decimal number, else the default. */
+function dec(/** @type {string|undefined} */ v, /** @type {number} */ def) {
+  return NUM_RE.test(String(v ?? '')) ? Number(v) : def;
+}
+/** 1 or 0; an empty value takes the default. */
+function flag(/** @type {string|undefined} */ v, /** @type {number} */ def) {
+  const s = v === undefined || v === '' ? String(def) : v;
+  return s === '1';
+}
+
+/**
+ * Validated settings. config.env values win over environment variables.
+ * @param {Record<string, string>} file
+ * @param {Record<string, string|undefined>} env
+ */
+function settings(file, env) {
+  const get = (/** @type {string} */ k) => (Object.prototype.hasOwnProperty.call(file, `TOKEN_ALERT_${k}`) ? file[`TOKEN_ALERT_${k}`] : env[`TOKEN_ALERT_${k}`]);
+  let monthlyBudget = dec(get('MONTHLY_BUDGET'), 1900); // included AI credits per month
+  if (!(monthlyBudget > 0)) monthlyBudget = 1900;
+  return {
+    monthlyBudget,
+    usdPerCredit: dec(get('USD_PER_CREDIT'), 0.01),
+    workdays: int(get('WORKDAYS'), 21, 1, 31), // used to derive a daily budget
+    cycleDay: int(get('CYCLE_START_DAY'), 1, 1, 28), // day of month the billing month starts
+    throttleSec: int(get('THROTTLE_SEC'), 60, 0, 86400), // postToolUse fires very often
+    popups: flag(get('POPUPS'), 1),
+    maxEffortNotice: flag(get('MAX_EFFORT_NOTICE'), 1),
+    sessionSummary: flag(get('SESSION_SUMMARY'), 1),
+    // Hard stops (all off by default). Limits are in AI credits; 0 disables a limit.
+    hardStop: flag(get('HARD_STOP'), 0),
+    hardSession: dec(get('HARD_STOP_SESSION'), 0),
+    hardDay: dec(get('HARD_STOP_DAY'), 0),
+    hardMonth: dec(get('HARD_STOP_MONTH'), 0),
+    hardMaxEffort: flag(get('HARD_STOP_MAX_EFFORT'), 0),
+    pausedUntil: int(get('HARD_STOP_PAUSED_UNTIL'), 0), // epoch seconds
+    ask: flag(get('HARD_STOP_ASK'), 1), // true: offer to continue, false: always block
+    repeat: dec(get('HARD_STOP_REPEAT_CREDITS'), 2000), // "Allow more" lifts a limit by this much (0 = rest of the period)
+    askTimeout: int(get('HARD_STOP_ASK_TIMEOUT'), 60, 5, 90), // an unanswered dialog counts as Stop
+    failClosed: flag(get('HARD_STOP_FAIL_CLOSED'), 0), // true: block when usage cannot be read
+  };
+}
+
+/** @typedef {ReturnType<typeof settings>} Settings */
+
+// ---------------------------------------------------------------------------------------------
+// Formatting and calendar
+
+/**
+ * printf("%.<digits>f", x) as C (and the bash hook's awk) does it: an exact tie rounds to even.
+ * @param {number} x @param {number} digits
+ */
 function cFixed(x, digits) {
   const s = x.toFixed(digits);
   const exact = x.toFixed(100);
@@ -216,304 +148,801 @@ function cFixed(x, digits) {
   }
   return s;
 }
-/** printf("%'.<digits>f", x) in en_US. */
-function grouped(/** @type {number} */ x, /** @type {number} */ digits) {
+/** A number with en_US thousands separators and `digits` decimals. */
+const grouped = (/** @type {number} */ x, /** @type {number} */ digits) => {
   const [i, f] = cFixed(x, digits).split('.');
   const g = i.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   return f === undefined ? g : `${g}.${f}`;
+};
+/** Whole number with thousands separators. */
+const num = (/** @type {number} */ n) => grouped(n, 0);
+/** printf("%.0f"), as a number. */
+const round0 = (/** @type {number} */ n) => Number(cFixed(n, 0));
+/** Credits as US dollars. */
+const usdOf = (/** @type {number} */ credits, /** @type {number} */ rate) => `$${grouped(credits * rate, 2)}`;
+const round2 = (/** @type {number} */ n) => Number(cFixed(n, 2));
+const pad = (/** @type {number} */ n) => String(n).padStart(2, '0');
+const localDate = (/** @type {Date} */ d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+/** UTC bound in the session store's created_at format (ISO-8601 without the fraction). */
+const isoBound = (/** @type {Date} */ d) => d.toISOString().slice(0, 19);
+
+/**
+ * Billing-cycle and day bounds. created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"),
+ * so bounds are local midnights converted to UTC in the same format.
+ * @param {Date} now
+ * @param {number} cycleDay
+ */
+function periods(now, cycleDay) {
+  const shift = cycleDay - 1;
+  const shifted = new Date(now.getFullYear(), now.getMonth(), now.getDate() - shift);
+  const cycleStart = new Date(shifted.getFullYear(), shifted.getMonth(), 1 + shift);
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const daysInMonth = new Date(shifted.getFullYear(), shifted.getMonth() + 1, 0).getDate();
+  let dayOfCycle = now.getDate() - shift;
+  if (dayOfCycle < 1) dayOfCycle += daysInMonth;
+  return {
+    monthStart: isoBound(cycleStart),
+    dayStart: isoBound(dayStart),
+    cycleKey: `${shifted.getFullYear()}-${pad(shifted.getMonth() + 1)}`,
+    today: localDate(now),
+    dayOfCycle,
+    daysInMonth,
+  };
 }
-const usd = (/** @type {string} */ c) => `$${grouped(Number(c) * Number(USD_PER_CREDIT), 2)}`;
-const num = (/** @type {string|number} */ n) => grouped(Number(n), 0);
-const reached = (/** @type {string} */ a, /** @type {string} */ b) => Number(b) > 0 && Number(a) >= Number(b);
-const below = (/** @type {string} */ a, /** @type {string} */ b) => Number(a) < Number(b);
 
 // ---------------------------------------------------------------------------------------------
-// Platform: dialogs and notifications. macOS only for now; add other systems here.
+// Desktop UI per platform. Text is never spliced into a script: it travels as an argument
+// (osascript argv, zenity / kdialog / notify-send arguments) or as an environment variable
+// (PowerShell). Only validated integers are part of a script.
 
-/** AppleScript string literal body. */
-const esc = (/** @type {string} */ s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+const OSA_NOTIFY = 'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run';
+const osaAlert = (/** @type {boolean} */ critical) =>
+  `on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv) as ${critical ? 'critical' : 'warning'} giving up after 300\nend run`;
+const osaDialog = (/** @type {number} */ timeout) =>
+  'on run argv\ndisplay dialog (item 2 of argv) with title (item 1 of argv) buttons {"Stop", (item 3 of argv)} ' +
+  `default button "Stop" with icon caution giving up after ${Math.floor(timeout)}\nend run`;
 
-const ui = (() => {
-  const osascript = process.platform === 'darwin' ? findBin('osascript') : '';
-  /** Runs an AppleScript in the background; it outlives the hook. */
-  const detached = (/** @type {string} */ script) => {
-    if (!osascript) return;
-    try {
-      spawn(osascript, ['-e', script], { stdio: 'ignore', detached: true }).unref();
-    } catch {
-      // Notifications are best effort.
-    }
-  };
+const PS_ARGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command'];
+// WScript.Shell.Popup flags: 4 Yes/No, 48 exclamation, 16 stop sign, 256 second button default,
+// 4096 system modal (stays on top). Returns 6 Yes, 7 No, -1 timed out.
+const PS_POPUP =
+  "$ErrorActionPreference = 'Stop'; $w = New-Object -ComObject WScript.Shell; " +
+  '$r = $w.Popup($env:SPEND_GUARD_TEXT, [int]$env:SPEND_GUARD_TIMEOUT, $env:SPEND_GUARD_TITLE, [int]$env:SPEND_GUARD_FLAGS); ' +
+  '[Console]::Out.Write([string]$r)';
+const PS_BALLOON =
+  "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms, System.Drawing; " +
+  '$n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; ' +
+  '$n.BalloonTipTitle = $env:SPEND_GUARD_TITLE; $n.BalloonTipText = $env:SPEND_GUARD_TEXT; $n.Visible = $true; ' +
+  '$n.ShowBalloonTip(10000); Start-Sleep -Seconds 10; $n.Dispose()';
+
+/** Escapes text for notify-send, whose body may be read as markup. */
+const pango = (/** @type {string} */ s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * @typedef {{ file: string, args: string[], env?: Record<string, string> }} Command
+ * @typedef {{ osascript?: string, powershell?: string, zenity?: string, kdialog?: string, notifySend?: string }} Tools
+ */
+
+/**
+ * The commands that show a notification, an alert and the hard-stop dialog. Pure: tests check
+ * them for every platform.
+ * @param {string} platform
+ * @param {Tools} tools
+ */
+function uiCommands(platform, tools) {
   return {
-    /** True when a blocking Stop / Allow dialog can be shown. */
-    canAsk: !!osascript,
-    /** A notification banner. */
+    /** @returns {Command|null} */
     notify(/** @type {string} */ title, /** @type {string} */ message) {
-      detached(`display notification "${esc(message)}" with title "${esc(title)}"`);
+      if (platform === 'darwin') return tools.osascript ? { file: tools.osascript, args: ['-e', OSA_NOTIFY, title, message] } : null;
+      if (platform === 'win32') {
+        return tools.powershell
+          ? { file: tools.powershell, args: [...PS_ARGS, PS_BALLOON], env: { SPEND_GUARD_KIND: 'notify', SPEND_GUARD_TITLE: title, SPEND_GUARD_TEXT: message || ' ' } }
+          : null;
+      }
+      if (tools.notifySend) return { file: tools.notifySend, args: ['--app-name', TITLE, '--', title, pango(message)] };
+      return null;
     },
-    /** A popup that closes itself after five minutes. @param {'warning'|'critical'} kind */
-    alert(/** @type {string} */ title, /** @type {string} */ message, kind) {
-      detached(`display alert "${esc(title)}" message "${esc(message)}" as ${kind} giving up after 300`);
+    /** @returns {Command|null} */
+    alert(/** @type {string} */ title, /** @type {string} */ message, critical = false) {
+      if (platform === 'darwin') return tools.osascript ? { file: tools.osascript, args: ['-e', osaAlert(critical), title, message] } : null;
+      if (platform === 'win32') {
+        return tools.powershell
+          ? {
+              file: tools.powershell,
+              args: [...PS_ARGS, PS_POPUP],
+              env: { SPEND_GUARD_KIND: 'alert', SPEND_GUARD_TITLE: title, SPEND_GUARD_TEXT: message, SPEND_GUARD_TIMEOUT: '300', SPEND_GUARD_FLAGS: String((critical ? 16 : 48) + 4096) },
+            }
+          : null;
+      }
+      if (tools.zenity) return { file: tools.zenity, args: [critical ? '--error' : '--warning', '--no-markup', '--title', title, '--text', message, '--timeout', '300'] };
+      if (tools.kdialog) return { file: tools.kdialog, args: ['--title', title, critical ? '--error' : '--sorry', message] };
+      if (tools.notifySend) return { file: tools.notifySend, args: ['--app-name', TITLE, '--urgency', 'critical', '--', title, pango(message)] };
+      return null;
     },
     /**
-     * The hard-stop dialog. Resolves with the chosen button's name ('' for no answer).
-     * @param {{ reason: string, spent: string, scopeText: string, button: string, timeout: number }} o
-     * @returns {{ answer: Promise<string>, cancel: () => void }}
+     * The hard-stop dialog: Stop (default) or Allow. `answer` maps the dialog's output to the choice;
+     * an unanswered dialog is Stop.
+     * @param {{ title: string, message: string, allowLabel: string, timeoutSec: number }} o
+     * @returns {(Command & { answer: (stdout: string, code: number|null) => 'allow'|'stop' })|null}
      */
-    ask(o) {
-      const script = `display dialog "${esc(o.reason)}" & return & return & "${esc(o.spent)}" & return & return & "${esc(o.scopeText)} No answer in ${o.timeout} seconds stops this session." with title "Copilot Spend Guard: hard stop" buttons {"Stop", "${esc(o.button)}"} default button "Stop" with icon caution giving up after ${o.timeout}`;
-      /** @type {import('child_process').ChildProcess | null} */
-      let child = null;
-      const answer = new Promise((resolve) => {
-        let text = '';
-        try {
-          child = spawn(osascript, ['-e', script], { stdio: ['ignore', 'pipe', 'ignore'] });
-        } catch {
-          resolve('');
-          return;
-        }
-        child.stdout?.on('data', (c) => { text += c; });
-        child.on('error', () => resolve(''));
-        child.on('close', () => resolve(/button returned:Allow/.test(text) ? 'Allow' : /button returned:Stop/.test(text) ? 'Stop' : ''));
-      });
-      return { answer, cancel: () => { if (child && child.exitCode === null) child.kill(); } };
+    dialog(o) {
+      const timeout = String(Math.floor(o.timeoutSec));
+      if (platform === 'darwin') {
+        if (!tools.osascript) return null;
+        return {
+          file: tools.osascript,
+          args: ['-e', osaDialog(o.timeoutSec), o.title, o.message, o.allowLabel],
+          answer: (out) => (/button returned:Allow/.test(out) && !/gave up:true/.test(out) ? 'allow' : 'stop'),
+        };
+      }
+      if (platform === 'win32') {
+        if (!tools.powershell) return null;
+        // Popup has fixed button labels: Yes allows, No (the default) stops.
+        const text = `${o.message}\n\nYes: ${o.allowLabel}\nNo: Stop`;
+        return {
+          file: tools.powershell,
+          args: [...PS_ARGS, PS_POPUP],
+          env: { SPEND_GUARD_KIND: 'dialog', SPEND_GUARD_TITLE: o.title, SPEND_GUARD_TEXT: text, SPEND_GUARD_TIMEOUT: timeout, SPEND_GUARD_FLAGS: String(4 + 48 + 256 + 4096) },
+          answer: (out) => (out.trim() === '6' ? 'allow' : 'stop'),
+        };
+      }
+      if (tools.zenity) {
+        return {
+          file: tools.zenity,
+          args: ['--question', '--no-markup', '--title', o.title, '--text', o.message, '--ok-label', o.allowLabel, '--cancel-label', 'Stop', '--timeout', timeout],
+          answer: (_out, code) => (code === 0 ? 'allow' : 'stop'),
+        };
+      }
+      if (tools.kdialog) {
+        return {
+          file: tools.kdialog,
+          args: ['--title', o.title, '--warningyesno', o.message, '--yes-label', o.allowLabel, '--no-label', 'Stop'],
+          answer: (_out, code) => (code === 0 ? 'allow' : 'stop'),
+        };
+      }
+      return null;
     },
   };
-})();
+}
+
+/**
+ * Finds the UI tools at fixed system paths: a repository-controlled PATH entry must not answer for
+ * them, and no environment variable can replace them. Only the test harness replaces every
+ * location with a stub directory (`testBin`, from test-overrides.json in the hook folder); a stub
+ * named <tool>.js runs under this runtime, so the same stubs work on every platform.
+ * @param {string} platform
+ * @param {Record<string, string|undefined>} env Only DISPLAY, WAYLAND_DISPLAY and SystemRoot are read.
+ * @param {string} [testBin]
+ * @returns {Tools}
+ */
+function findTools(platform, env, testBin) {
+  const exists = (/** @type {string} */ f) => {
+    try {
+      return fs.statSync(f).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const pick = (/** @type {string} */ name, /** @type {string[]} */ candidates) => {
+    if (testBin) {
+      for (const f of [path.join(testBin, `${name}.js`), path.join(testBin, name)]) if (exists(f)) return f;
+      return undefined;
+    }
+    return candidates.find(exists);
+  };
+  if (platform === 'darwin') return { osascript: pick('osascript', ['/usr/bin/osascript']) };
+  if (platform === 'win32') {
+    const root = env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows';
+    return { powershell: pick('powershell.exe', [path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')]) };
+  }
+  // Linux and other Unix: only with a graphical session.
+  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) return {};
+  const dirs = ['/usr/bin', '/bin', '/usr/local/bin'];
+  const at = (/** @type {string} */ n) => dirs.map((d) => path.posix.join(d, n));
+  return { zenity: pick('zenity', at('zenity')), kdialog: pick('kdialog', at('kdialog')), notifySend: pick('notify-send', at('notify-send')) };
+}
+
+/**
+ * Runs a UI command. A stub named *.js runs under this runtime (tests only).
+ * @param {Command} c
+ * @param {import('child_process').SpawnOptions} opts
+ */
+function spawnCommand(c, opts) {
+  const isStub = c.file.endsWith('.js');
+  const file = isStub ? process.execPath : c.file;
+  const args = isStub ? [c.file, ...c.args] : c.args;
+  return spawn(file, args, { windowsHide: true, ...opts, env: { ...process.env, ...(c.env || {}) } });
+}
+
+/** Starts a command detached, so the hook returns at once. */
+function detach(/** @type {Command|null} */ c) {
+  if (!c) return false;
+  try {
+    const p = spawnCommand(c, { detached: true, stdio: 'ignore' });
+    p.on('error', () => {});
+    p.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
-// Usage query.
+// State files
 
-// Credits for this billing month / local day / session, the effort of the latest model call of this
-// agent (sub-agent rows carry agent_id, the main agent's rows have none), and the calendar keys.
-// created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"), so bounds are built the same way.
-// Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
-// A sub-agent id with no map file is looked up once by agent_id (no index: full scan) and remembered.
-const USAGE_SQL = `
-    WITH b AS (
-      SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', :p_back, 'start of month', :p_fwd, 'utc') AS m,
-             strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
-    ),
-    s AS (
-      SELECT CASE
-        WHEN :p_raw = '' THEN ''
-        WHEN :p_agent <> '' THEN :p_session
-        WHEN EXISTS (SELECT 1 FROM assistant_usage_events WHERE session_id = :p_raw) THEN :p_raw
-        WHEN :p_lookup = 1 THEN COALESCE((SELECT session_id FROM assistant_usage_events WHERE agent_id = :p_raw ORDER BY id DESC LIMIT 1), :p_raw)
-        ELSE :p_raw END AS id
-    ),
-    a AS (SELECT CASE WHEN s.id <> :p_raw THEN :p_raw ELSE '' END AS id FROM s)
-    SELECT
-      printf('%.2f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9) AS month_cr,
-      printf('%.2f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9) AS day_cr,
-      printf('%.2f', COALESCE((SELECT SUM(total_nano_aiu) FROM assistant_usage_events WHERE session_id = (SELECT id FROM s)), 0) / 1e9) AS sess_cr,
-      (SELECT COUNT(*) FROM assistant_usage_events WHERE session_id = (SELECT id FROM s)) AS sess_calls,
-      COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0) AS day_calls,
-      COALESCE((SELECT NULLIF(reasoning_effort, '') FROM assistant_usage_events
-                WHERE session_id = (SELECT id FROM s)
-                  AND (CASE WHEN (SELECT id FROM a) = '' THEN agent_id IS NULL ELSE agent_id = (SELECT id FROM a) END)
-                ORDER BY id DESC LIMIT 1), '-') AS effort,
-      COALESCE(NULLIF((SELECT id FROM s), ''), '-') AS resolved,
-      strftime('%Y-%m', 'now', 'localtime', :p_back) AS cycle_key,
-      date('now', 'localtime') AS today
-    FROM assistant_usage_events e, b
-    WHERE e.created_at >= b.m;`;
-const COLUMNS = ['month_cr', 'day_cr', 'sess_cr', 'sess_calls', 'day_calls', 'effort', 'resolved', 'cycle_key', 'today'];
-
-/** node:sqlite, or null when this Node.js has none (before 22.13) or the tests ask for the fallback. */
-function loadSqlite() {
-  if (process.env.COPILOT_METER_TEST_SQLITE === 'cli') return null;
-  const emit = process.emitWarning;
-  // node:sqlite announces itself as experimental on stderr; that is noise in a hook.
-  process.emitWarning = /** @type {any} */ ((/** @type {any} */ w, /** @type {any[]} */ ...rest) => {
-    const type = typeof rest[0] === 'string' ? rest[0] : rest[0] && rest[0].type;
-    if (type === 'ExperimentalWarning' || (w && w.name === 'ExperimentalWarning')) return;
-    emit.call(process, w, ...rest);
-  });
+/** @param {string} file @returns {string} */
+function readText(file) {
   try {
-    const name = 'node:sqlite';
-    return require(name);
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+/** The file's first line if it is a number, else null. */
+function readNum(/** @type {string} */ file) {
+  const v = readText(file).split('\n')[0].replace(/\r$/, '');
+  return NUM_RE.test(v) ? Number(v) : null;
+}
+/** Writes through a temp name and a rename, so a reader never sees half a file. */
+function writeAtomic(/** @type {string} */ file, /** @type {string} */ text) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch {
+    // Windows refuses to replace a file another process holds open: write in place instead.
+    try {
+      fs.rmSync(tmp, { force: true });
+      fs.writeFileSync(file, text);
+    } catch {
+      // State is a cache; losing one write is harmless.
+    }
+  }
+}
+function touch(/** @type {string} */ file) {
+  try {
+    fs.writeFileSync(file, '');
+  } catch {
+    // ignore
+  }
+}
+function rm(/** @type {string[]} */ ...files) {
+  for (const f of files) {
+    try {
+      fs.rmSync(f, { force: true, recursive: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+const exists = (/** @type {string} */ f) => fs.existsSync(f);
+/** @param {string} file @returns {any} */
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return null;
+  }
+}
+/**
+ * Stub programs and a simulated platform for the test suite, from test-overrides.json next to the
+ * hook. No environment variable can enable them, so Copilot CLI's environment cannot swap the
+ * dialog for a program that always answers Allow. The installer never writes the file and deletes
+ * one it finds. Hard stops are still no security boundary (see the top of this file).
+ * @param {string} dir
+ * @returns {{ bin?: string, platform?: string }}
+ */
+function readTestOverrides(dir) {
+  const o = readJson(path.join(dir, TEST_OVERRIDES));
+  if (!o || typeof o !== 'object') return {};
+  return {
+    bin: typeof o.bin === 'string' && path.isAbsolute(o.bin) ? o.bin : undefined,
+    platform: ['darwin', 'win32', 'linux'].includes(o.platform) ? o.platform : undefined,
+  };
+}
+function pidAlive(/** @type {number} */ pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return /** @type {NodeJS.ErrnoException} */ (err).code === 'EPERM';
+  }
+}
+const sleep = (/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Reads stdin to its end. Retries EAGAIN (a non-blocking pipe) and treats EOF as the end (Windows). */
+function readStdin() {
+  /** @type {Buffer[]} */
+  const chunks = [];
+  const buf = Buffer.alloc(65536);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let spins = 0; ; ) {
+    let n = 0;
+    try {
+      n = fs.readSync(0, buf, 0, buf.length, null);
+    } catch (err) {
+      const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+      if (code === 'EAGAIN' && spins++ < 2000) {
+        Atomics.wait(pause, 0, 0, 5);
+        continue;
+      }
+      if (code === 'EOF' || code === 'EAGAIN') break;
+      throw err;
+    }
+    if (n === 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session store
+
+/** Loads node:sqlite without its experimental-feature warning on stderr. */
+function loadSqlite() {
+  const emit = process.emitWarning;
+  process.emitWarning = /** @type {any} */ (() => {});
+  try {
+    return require('node:sqlite');
   } finally {
     process.emitWarning = emit;
   }
 }
 
 /**
- * Runs the usage query read-only.
- * @param {Record<string, string | number>} params Ids are validated (ID_RE) before they get here.
- * @returns {{ fields: string[], error: string }}
+ * Totals for this billing month, today and one session, kept incrementally: the last row id and
+ * running sums live in the state dir, and only newer rows are read (a rowid range). The month and
+ * day are scanned in full only when their bounds change; session numbers come from the
+ * (session_id, id) index.
  */
-function queryUsage(params) {
-  const sqlite = loadSqlite();
-  if (sqlite) {
-    /** @type {any} */
-    let db = null;
+class Store {
+  /** @param {string} dbPath @param {string} stateDir */
+  constructor(dbPath, stateDir) {
+    const { DatabaseSync } = loadSqlite();
+    this.stateDir = stateDir;
+    this.db = new DatabaseSync(dbPath, { readOnly: true });
+    this.db.exec('PRAGMA busy_timeout = 2000; PRAGMA trusted_schema = OFF');
+    /** @type {Map<string, any>} */
+    this.stmts = new Map();
+  }
+  /** @param {string} sql */
+  q(sql) {
+    let s = this.stmts.get(sql);
+    if (!s) {
+      s = this.db.prepare(sql);
+      this.stmts.set(sql, s);
+    }
+    return s;
+  }
+  close() {
     try {
-      db = new sqlite.DatabaseSync(DB, { readOnly: true });
-      db.exec('PRAGMA busy_timeout = 2000; PRAGMA query_only = 1;');
-      const row = db.prepare(USAGE_SQL).get(params);
-      return { fields: row ? COLUMNS.map((c) => String(row[c])) : [], error: '' };
-    } catch (err) {
-      return { fields: [], error: String(err instanceof Error ? err.message : err).slice(0, 300).replace(/\n/g, ' ') };
-    } finally {
-      try {
-        if (db) db.close();
-      } catch {
-        // Already closed.
-      }
+      this.db.close();
+    } catch {
+      // ignore
     }
   }
-  // Fallback: the sqlite3 command line. Values are inlined as SQL literals; ids only ever hold
-  // [A-Za-z0-9-] and the rest are numbers we built.
-  const lit = (/** @type {string | number} */ v) => (typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''")}'`);
-  const sql = USAGE_SQL.replace(/:p_(\w+)/g, (_, k) => lit(params[`p_${k}`]));
-  const bin = findBin('sqlite3');
-  if (!bin) return { fields: [], error: 'sqlite3 not found' };
-  const r = spawnSync(bin, ['-safe', '-readonly', '-separator', ' ', '-cmd', '.timeout 2000', DB, sql], { encoding: 'utf8' });
-  const error = String(r.stderr || (r.error ? r.error.message : '')).slice(0, 300).replace(/\n/g, ' ');
-  const line = String(r.stdout || '').split('\n')[0].trim();
-  return { fields: line ? line.split(/\s+/) : [], error };
+  maxId() {
+    return Number(this.q('SELECT COALESCE(MAX(id), 0) AS m FROM assistant_usage_events').get().m);
+  }
+
+  /**
+   * @param {number} maxId
+   * @param {{ monthStart: string, dayStart: string }} p
+   * @returns {{ month: number, day: number, dayCalls: number }}
+   */
+  totals(maxId, p) {
+    const file = path.join(this.stateDir, 'totals.json');
+    const c = readJson(file);
+    const SUMS = `SELECT TOTAL(CASE WHEN created_at >= :m THEN total_nano_aiu END) AS month,
+                         TOTAL(CASE WHEN created_at >= :d THEN total_nano_aiu END) AS day,
+                         COALESCE(SUM(CASE WHEN created_at >= :d THEN 1 ELSE 0 END), 0) AS dayCalls
+                  FROM assistant_usage_events`;
+    const valid =
+      c && c.v === 1 && c.monthStart === p.monthStart && c.dayStart === p.dayStart &&
+      Number.isSafeInteger(c.lastId) && c.lastId <= maxId && [c.month, c.day, c.dayCalls].every(Number.isFinite);
+    let t;
+    if (valid && c.lastId === maxId) return c;
+    if (valid) {
+      const r = this.q(`${SUMS} WHERE id > :last AND id <= :max`).get({ m: p.monthStart, d: p.dayStart, last: c.lastId, max: maxId });
+      t = { ...c, lastId: maxId, month: c.month + r.month, day: c.day + r.day, dayCalls: c.dayCalls + Number(r.dayCalls) };
+    } else {
+      const r = this.q(`${SUMS} WHERE created_at >= :m AND id <= :max`).get({ m: p.monthStart, d: p.dayStart, max: maxId });
+      t = { v: 1, monthStart: p.monthStart, dayStart: p.dayStart, lastId: maxId, month: r.month, day: r.day, dayCalls: Number(r.dayCalls) };
+    }
+    writeAtomic(file, JSON.stringify(t));
+    return t;
+  }
+
+  /** @param {string} id */
+  hasSession(id) {
+    return !!this.q('SELECT 1 AS x FROM assistant_usage_events WHERE session_id = ? LIMIT 1').get(id);
+  }
+  /** Whether the store knows `id` as a session (a main agent that has not made a call yet). @param {string} id */
+  isSession(id) {
+    try {
+      return !!this.q('SELECT 1 AS x FROM sessions WHERE id = ? LIMIT 1').get(id);
+    } catch {
+      return false; // no sessions table in this store version
+    }
+  }
+  /**
+   * The session with the latest call among recent rows whose folder is `cwd`, or ''.
+   * @param {string} cwd @param {number} maxId
+   */
+  latestSessionIn(cwd, maxId) {
+    try {
+      const r = this.q(
+        'SELECT e.session_id AS s FROM assistant_usage_events e JOIN sessions s ON s.id = e.session_id WHERE e.id > ? AND s.cwd = ? ORDER BY e.id DESC LIMIT 1',
+      ).get(maxId - AGENT_LOOKUP_ROWS, cwd);
+      return r && typeof r.s === 'string' ? r.s : '';
+    } catch {
+      return '';
+    }
+  }
+  /** Session of a sub-agent id, from its own recent calls. @param {string} id @param {number} maxId */
+  sessionOfAgent(id, maxId) {
+    const r = this.q('SELECT session_id AS s FROM assistant_usage_events WHERE id > ? AND agent_id = ? ORDER BY id DESC LIMIT 1').get(maxId - AGENT_LOOKUP_ROWS, id);
+    return r && typeof r.s === 'string' ? r.s : '';
+  }
+
+  /**
+   * Credits, calls and the effort of the latest call of one agent of a session (agent '' is the
+   * main agent, whose rows have no agent_id).
+   * @param {string} sid @param {string} agent @param {number} maxId
+   */
+  session(sid, agent, maxId) {
+    const file = path.join(this.stateDir, `sess-${sid}.json`);
+    let c = readJson(file);
+    let dirty = false;
+    if (!c || c.v !== 1 || !Number.isSafeInteger(c.lastId) || c.lastId > maxId || !Number.isFinite(c.credits) || typeof c.efforts !== 'object' || !c.efforts) {
+      const r = this.q('SELECT TOTAL(total_nano_aiu) AS n, COUNT(*) AS k FROM assistant_usage_events WHERE session_id = ? AND id <= ?').get(sid, maxId);
+      c = { v: 1, lastId: maxId, credits: r.n, calls: Number(r.k), efforts: {} };
+      dirty = true;
+    } else if (c.lastId < maxId) {
+      const rows = this.q('SELECT agent_id AS a, total_nano_aiu AS n, reasoning_effort AS e FROM assistant_usage_events WHERE session_id = ? AND id > ? AND id <= ? ORDER BY id').all(sid, c.lastId, maxId);
+      for (const row of rows) {
+        c.credits += Number(row.n) || 0;
+        c.calls += 1;
+        const key = typeof row.a === 'string' ? row.a : '';
+        delete c.efforts[key];
+        c.efforts[key] = typeof row.e === 'string' && row.e ? row.e : '-';
+      }
+      c.lastId = maxId;
+      dirty = true;
+    }
+    if (!Object.prototype.hasOwnProperty.call(c.efforts, agent)) {
+      const r = this.q(
+        'SELECT NULLIF(reasoning_effort, \'\') AS e FROM assistant_usage_events WHERE session_id = ? AND agent_id IS ? AND id <= ? ORDER BY id DESC LIMIT 1',
+      ).get(sid, agent === '' ? null : agent, c.lastId);
+      c.efforts[agent] = r && typeof r.e === 'string' ? r.e : '-';
+      dirty = true;
+    }
+    const keys = Object.keys(c.efforts);
+    for (let i = 0; i < keys.length - 200; i++) delete c.efforts[keys[i]];
+    if (dirty) writeAtomic(file, JSON.stringify(c));
+    const effort = c.efforts[agent];
+    return { credits: c.credits, calls: c.calls, effort: /^[a-z-]{1,16}$/.test(effort) ? effort : '-' };
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
+// The hook
 
-async function main() {
-  const EVENT = process.argv[2] || 'report';
-  fs.mkdirSync(STATE_DIR, { recursive: true });
+class Hook {
+  /**
+   * @param {{ event: string, dir: string, env: Record<string, string|undefined>, platform?: string, now?: Date }} o
+   */
+  constructor(o) {
+    this.t0 = Date.now();
+    this.event = o.event;
+    this.dir = o.dir;
+    this.env = o.env;
+    this.overrides = readTestOverrides(o.dir);
+    this.platform = o.platform || this.overrides.platform || process.platform;
+    this.state = path.join(o.dir, 'state');
+    this.logFile = path.join(this.state, 'alerts.log');
+    // The hook is installed as <copilot home>/hooks/token-alert/token-alert.js, next to the store it
+    // reads. Not from the environment, which the guarded process may influence.
+    this.dbPath = path.join(o.dir, '..', '..', 'session-store.db');
+    this.cfg = settings(parseConfig(readText(path.join(o.dir, 'config.env'))), o.env);
+    this.nowDate = o.now || new Date();
+    this.now = Math.floor(this.nowDate.getTime() / 1000);
+    /** @type {Tools|null} */
+    this.toolsCache = null;
+    /** Output for Copilot CLI (stdout). */
+    this.out = '';
+    this.exitCode = 0;
+    /** sessionId of the payload: a session id, or a sub-agent's agent id. */
+    this.raw = '';
+    /** agentId of the payload (subagentStart / subagentStop / userPromptSubmitted). */
+    this.agentField = '';
+    /** cwd of the payload, used to place a sub-agent that has no mapping yet. */
+    this.cwd = '';
+    /** The session the call belongs to, and the sub-agent id when it comes from one. */
+    this.sessionId = '';
+    this.agentId = '';
+  }
 
-  let payload = '';
-  if (EVENT !== 'report' && EVENT !== 'popup' && !process.stdin.isTTY) {
-    // Manual commands never wait for stdin.
+  get ui() {
+    if (!this.toolsCache) this.toolsCache = findTools(this.platform, this.env, this.overrides.bin);
+    return uiCommands(this.platform, this.toolsCache);
+  }
+  elapsed() {
+    return (Date.now() - this.t0) / 1000;
+  }
+  /** @param {string} msg */
+  log(msg) {
+    const d = new Date();
+    const stamp = `${localDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     try {
-      payload = fs.readFileSync(0, 'utf8');
+      fs.appendFileSync(this.logFile, `${stamp} ${msg.replace(/[\r\n]+/g, ' ')}\n`);
     } catch {
-      payload = '';
+      // ignore
     }
   }
-  /** Value of "KEY":"<id>" in the payload, or ''. Ids are UUID-like; anything else is dropped. */
-  const jsonId = (/** @type {string} */ key) => {
-    const m = new RegExp(`"${key}"[ \\t\\n\\r\\f\\v]*:[ \\t\\n\\r\\f\\v]*"([A-Za-z0-9-]{1,64})"`).exec(payload);
-    return m ? m[1] : '';
-  };
-  const rawId = jsonId('sessionId') || jsonId('session_id');
-  const agentField = jsonId('agentId');
-  const now = epoch();
-
-  // Events that only maintain state: no usage query.
-  if (EVENT === 'subagentStart') {
-    // Sub-agent tool calls carry the agent id as sessionId; remember which session it belongs to.
-    if (ID_RE.test(agentField) && ID_RE.test(rawId) && agentField !== rawId) {
-      writeAtomic(path.join(STATE_DIR, `agent-${agentField}`), `${rawId}\n`);
-    }
-    exit(0);
-  }
-  if (EVENT === 'subagentStop') {
-    if (ID_RE.test(agentField)) rm(path.join(STATE_DIR, `agent-${agentField}`), path.join(STATE_DIR, `hard-${agentField}`));
-    exit(0);
-  }
-  if (EVENT === 'userPromptSubmitted') {
-    // The user is back at the keyboard: a Stop chosen earlier in this session is answered.
-    // Prompts that sub-agents receive carry an agentId and do not count.
-    if (!agentField && ID_RE.test(rawId)) rm(path.join(STATE_DIR, `stopped-${rawId}`), path.join(STATE_DIR, `hard-${rawId}`));
-    exit(0);
-  }
-  // Nothing to show or enforce: no usage query (HOOK-8).
-  if ((EVENT === 'postToolUse' || EVENT === 'agentStop') && !POPUPS && !MAX_EFFORT_NOTICE && !HARD_STOP) exit(0);
-
-  // Resolve a sub-agent id to its session from the map written on subagentStart.
-  let sessionId = rawId;
-  let agentId = '';
-  if (rawId) {
-    const parent = firstLine(path.join(STATE_DIR, `agent-${rawId}`));
-    if (parent !== null && ID_RE.test(parent)) {
-      sessionId = parent;
-      agentId = rawId;
+  /** Logs an error at most once a minute. @param {string} msg */
+  logError(msg) {
+    const f = path.join(this.state, 'last-error');
+    const last = readNum(f);
+    if (last === null || this.now - Math.floor(last) >= 60) {
+      writeAtomic(f, `${this.now}\n`);
+      this.log(`error: ${msg}`);
     }
   }
+  /** @param {string} title @param {string} message */
+  notify(title, message) {
+    return detach(this.ui.notify(title, message));
+  }
+  /** @param {string} title @param {string} message @param {boolean} [critical] */
+  popup(title, message, critical = false) {
+    return detach(this.ui.alert(title, message, critical));
+  }
+  /** @param {string} reason */
+  deny(reason) {
+    this.out = `${JSON.stringify({ permissionDecision: 'deny', permissionDecisionReason: reason.replace(/[\r\n\t]+/g, ' ') })}\n`;
+  }
+  usd(/** @type {number} */ c) {
+    return usdOf(c, this.cfg.usdPerCredit);
+  }
 
-  const jsonStr = (/** @type {string} */ s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\n\r\t]/g, ' ');
-  const emitDeny = (/** @type {string} */ reason) => out(`{"permissionDecision":"deny","permissionDecisionReason":"${jsonStr(reason)}"}\n`);
-
-  // Usage could not be read. Log (at most once a minute), notify once an hour while hard stops are on,
-  // then allow the call or, with "fail closed", deny it.
-  /** @param {string} what @returns {never} */
-  const usageFailed = (what) => {
-    let last = readNum(path.join(STATE_DIR, 'last-error'));
-    if (!last || now - Math.trunc(Number(last)) >= 60) {
-      writeFile(path.join(STATE_DIR, 'last-error'), `${now}\n`);
-      log(`error: ${what}`);
+  /** Reads the event payload; manual commands never wait for stdin. */
+  readPayload() {
+    this.raw = '';
+    this.agentField = '';
+    this.cwd = '';
+    if (this.event === 'report' || this.event === 'popup') return;
+    let text = '';
+    try {
+      if (!require('tty').isatty(0)) text = readStdin();
+    } catch {
+      text = '';
     }
-    if (EVENT === 'preToolUse') {
-      last = readNum(path.join(STATE_DIR, 'error-notified'));
-      if (!last || now - Math.trunc(Number(last)) >= 3600) {
-        writeFile(path.join(STATE_DIR, 'error-notified'), `${now}\n`);
-        if (HARD_FAIL_CLOSED) ui.notify('Copilot Spend Guard cannot read usage', `Hard stops block every tool call until usage can be read again. ${what}`);
-        else ui.notify('Copilot Spend Guard cannot read usage', `Hard stops are not enforced. ${what}`);
+    /** @type {any} */
+    let o = null;
+    try {
+      o = JSON.parse(text);
+    } catch {
+      o = null;
+    }
+    // Top-level fields only: tool arguments nested in the payload are written by the model and
+    // must never decide which session a call is measured against. Text that is not a JSON object
+    // carries no id at all.
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return;
+    const id = (/** @type {unknown} */ v) => (typeof v === 'string' && ID_RE.test(v) ? v : '');
+    this.raw = id(o.sessionId ?? o.session_id);
+    this.agentField = id(o.agentId ?? o.agent_id);
+    if (typeof o.cwd === 'string' && o.cwd.length <= 4096) this.cwd = o.cwd;
+  }
+
+  /** Events that only maintain state: no usage query. @returns {boolean} handled */
+  stateEvent() {
+    const { raw, agentField: agent, state } = this;
+    switch (this.event) {
+      case 'subagentStart':
+        // Sub-agent tool calls carry the agent id as sessionId; remember which session it belongs to.
+        if (agent && raw && agent !== raw) writeAtomic(path.join(state, `agent-${agent}`), `${raw}\n`);
+        return true;
+      case 'subagentStop':
+        if (agent) rm(path.join(state, `agent-${agent}`), path.join(state, `hard-${agent}`));
+        return true;
+      case 'userPromptSubmitted':
+        // The user is back at the keyboard: a Stop chosen earlier in this session is answered.
+        // Prompts that sub-agents receive carry an agentId and do not count.
+        if (!agent && raw) rm(path.join(state, `stopped-${raw}`), path.join(state, `hard-${raw}`));
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** Resolves a sub-agent id to its session from the map written on subagentStart. */
+  resolveFromMap() {
+    this.sessionId = this.raw;
+    this.agentId = '';
+    if (!this.raw) return;
+    const parent = readText(path.join(this.state, `agent-${this.raw}`)).split('\n')[0].trim();
+    if (ID_RE.test(parent) && parent !== this.raw) {
+      this.sessionId = parent;
+      this.agentId = this.raw;
+    }
+  }
+
+  /**
+   * preToolUse from an id the store has never seen as a session or a sub-agent, and that no
+   * subagentStart mapped (a sub-agent started before the hook was installed, or before its first
+   * model call was stored). Measures it against the session with the latest call in the same
+   * folder; without one only the day and month limits can apply. Logged once per id.
+   * @param {Store} store @param {number} maxId
+   * @returns {boolean} true when a session was found
+   */
+  placeUnknown(store, maxId) {
+    const guess = this.cwd ? store.latestSessionIn(this.cwd, maxId) : '';
+    const marker = path.join(this.state, `unknown-${this.raw}`);
+    const first = !exists(marker);
+    if (first) touch(marker);
+    if (ID_RE.test(guess) && guess !== this.raw) {
+      this.sessionId = guess;
+      this.agentId = this.raw;
+      if (first) this.log(`unknown id ${this.raw}: measured against session ${guess}, the latest active one in the same folder`);
+      return true;
+    }
+    if (first) this.log(`unknown id ${this.raw}: no session found for its folder; only the day and month limits apply`);
+    return false;
+  }
+
+  /**
+   * Usage could not be read. Log (at most once a minute), notify once an hour while hard stops are
+   * on, then allow the call or, with "fail closed", deny it.
+   * @param {string} what
+   */
+  usageFailed(what) {
+    this.logError(what);
+    if (this.event === 'preToolUse') {
+      if (!this.cfg.hardStop) return;
+      const f = path.join(this.state, 'error-notified');
+      const last = readNum(f);
+      if (last === null || this.now - Math.floor(last) >= 3600) {
+        writeAtomic(f, `${this.now}\n`);
+        this.notify(
+          `${TITLE} cannot read usage`,
+          this.cfg.failClosed ? `Hard stops block every tool call until usage can be read again. ${what}` : `Hard stops are not enforced. ${what}`,
+        );
       }
-      if (HARD_FAIL_CLOSED) emitDeny('Copilot Spend Guard cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user.');
-      exit(0);
+      if (this.cfg.failClosed) {
+        this.deny(`${TITLE} cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user.`);
+      }
+      return;
     }
-    if (EVENT === 'report' || EVENT === 'popup') {
-      process.stderr.write(`Copilot Spend Guard: ${what}\n`);
-      exit(1);
+    if (this.event === 'report' || this.event === 'popup') {
+      process.stderr.write(`${TITLE}: ${what}\n`);
+      this.exitCode = 1;
     }
-    exit(0);
-  };
+  }
 
-  if (EVENT === 'preToolUse') {
-    // A preToolUse hook that fails denies the call, so every path here must exit 0.
-    if (!HARD_STOP) exit(0);
-    if (HARD_PAUSED_UNTIL > now) exit(0);
-    const line = firstLine(path.join(STATE_DIR, `hard-${rawId || 'none'}`));
-    if (line !== null) {
-      const [until, reason] = splitFirst(line, '|');
-      if (/^[0-9]{1,15}$/.test(until) && now < Number(until) && Number(until) - now <= 300) {
-        if (reason) emitDeny(reason);
-        exit(0);
+  /**
+   * Reads every number the event needs. Returns null after usageFailed.
+   */
+  query() {
+    if (!exists(this.dbPath)) {
+      this.usageFailed(`session store not readable: ${this.dbPath}`);
+      return null;
+    }
+    const p = periods(this.nowDate, this.cfg.cycleDay);
+    /** @type {Store|null} */
+    let store = null;
+    /** An id that is neither a session nor a known sub-agent: no session total to measure. */
+    let unknown = false;
+    try {
+      try {
+        store = new Store(this.dbPath, this.state);
+      } catch (err) {
+        this.usageFailed(`session store cannot be opened: ${err instanceof Error ? err.message : err}`);
+        return null;
+      }
+      const maxId = store.maxId();
+      const t = store.totals(maxId, p);
+      // A sub-agent id with no map file is looked up once among recent rows and remembered.
+      if (this.raw && !this.agentId && !exists(path.join(this.state, `sess-${this.raw}.json`)) && !store.hasSession(this.raw)) {
+        const parent = store.sessionOfAgent(this.raw, maxId);
+        if (ID_RE.test(parent) && parent !== this.raw) {
+          this.sessionId = parent;
+          this.agentId = this.raw;
+          writeAtomic(path.join(this.state, `agent-${this.raw}`), `${parent}\n`);
+        } else if (this.event === 'preToolUse' && !store.isSession(this.raw)) {
+          unknown = !this.placeUnknown(store, maxId);
+        }
+      }
+      let sess = { credits: 0, calls: 0, effort: '-' };
+      if (this.sessionId && !unknown) sess = store.session(this.sessionId, this.agentId, maxId);
+      // Health for the extension: time of the last successful usage check (compared with last-error).
+      if (this.event !== 'report' && this.event !== 'popup') writeAtomic(path.join(this.state, 'last-ok'), `${this.now}\n`);
+      return {
+        month: round2(t.month / 1e9),
+        day: round2(t.day / 1e9),
+        dayCalls: t.dayCalls,
+        sess: round2(sess.credits / 1e9),
+        sessCalls: sess.calls,
+        effort: sess.effort,
+        ...p,
+      };
+    } catch (err) {
+      this.usageFailed(`usage query failed: ${err instanceof Error ? err.message : err}`.slice(0, 300));
+      return null;
+    } finally {
+      if (store) store.close();
+    }
+  }
+
+  async run() {
+    fs.mkdirSync(this.state, { recursive: true });
+    this.readPayload();
+    if (this.stateEvent()) return;
+    this.resolveFromMap();
+    const { cfg, event } = this;
+
+    if (event === 'preToolUse') {
+      // A preToolUse hook that fails denies the call, so every path here must end normally.
+      if (!cfg.hardStop) return;
+      if (cfg.pausedUntil > this.now) return;
+      const c = this.readCache();
+      if (c) {
+        if (c.reason) this.deny(c.reason);
+        return;
+      }
+      const u = this.query();
+      if (u) await this.hardStop(u);
+      return;
+    }
+
+    if (event !== 'report' && event !== 'popup') {
+      // Nothing to show: no usage query (HOOK-8).
+      const wantsQuery = cfg.popups || cfg.maxEffortNotice || (event === 'sessionEnd' && cfg.sessionSummary);
+      if (!wantsQuery) {
+        this.endSession();
+        this.cleanup(localDate(this.nowDate));
+        return;
+      }
+      const sid = this.sessionId || 'none';
+      // postToolUse fires after every tool call, agentStop after every sub-agent: one check per
+      // session per throttle interval. The main agent's agentStop (end of a turn) always checks.
+      if (event === 'postToolUse' || (event === 'agentStop' && this.agentId)) {
+        const stamp = path.join(this.state, `last-check-${sid}`);
+        const last = readNum(stamp);
+        if (last !== null && this.now - Math.floor(last) < cfg.throttleSec) return;
+        writeAtomic(stamp, `${this.now}\n`);
       }
     }
+
+    const u = this.query();
+    if (!u) return;
+    this.warnings(u);
   }
 
-  if (EVENT === 'postToolUse') {
-    const stamp = path.join(STATE_DIR, 'last-check');
-    const last = readNum(stamp);
-    if (last && now - Math.trunc(Number(last)) < THROTTLE_SEC) exit(0);
-    writeFile(stamp, `${now}\n`);
+  /** The 15-second decision cache for preToolUse, keyed by the payload id. */
+  cacheFile() {
+    return path.join(this.state, `hard-${this.raw || 'none'}`);
+  }
+  readCache() {
+    const text = readText(this.cacheFile()).split('\n')[0];
+    const bar = text.indexOf('|');
+    if (bar < 0) return null;
+    const until = text.slice(0, bar);
+    if (!/^[0-9]{1,15}$/.test(until)) return null;
+    const u = Number(until);
+    if (!(this.now < u && u - this.now <= 300)) return null;
+    return { reason: text.slice(bar + 1) };
+  }
+  /** @param {string} reason @param {number} seconds */
+  writeCache(reason, seconds) {
+    writeAtomic(this.cacheFile(), `${Math.floor(Date.now() / 1000) + seconds}|${reason.replace(/[\r\n]+/g, ' ')}\n`);
   }
 
-  try {
-    fs.accessSync(DB, fs.constants.R_OK);
-  } catch {
-    usageFailed(`session store not readable: ${DB}`);
-  }
-
-  const shiftDays = CYCLE_DAY - 1;
-  const lookupAgent = rawId && !agentId ? 1 : 0;
-  const q = queryUsage({
-    p_back: `-${shiftDays} days`, p_fwd: `+${shiftDays} days`,
-    p_raw: rawId, p_agent: agentId, p_session: sessionId, p_lookup: lookupAgent,
-  });
-  const [monthCr = '', dayCr = '', sessCr = '', sessCalls = '', dayCalls = '', effortRaw = '', resolved = '', cycleKey = '', today = ''] = q.fields;
-  if (!(NUM_RE.test(monthCr) && NUM_RE.test(dayCr) && NUM_RE.test(sessCr) && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(today))) {
-    usageFailed(`usage query failed: ${q.error || 'no result'}`);
-  }
-  // Health for the extension: time of the last successful usage check (compared with last-error).
-  if (EVENT !== 'report' && EVENT !== 'popup') writeAtomic(path.join(STATE_DIR, 'last-ok'), `${now}\n`);
-  const effort = /^[a-z-]{1,16}$/.test(effortRaw) ? effortRaw : '-';
-  if (resolved !== '-' && ID_RE.test(resolved) && resolved !== rawId) {
-    sessionId = resolved;
-    agentId = rawId;
-    writeFile(path.join(STATE_DIR, `agent-${rawId}`), `${sessionId}\n`);
-  }
-
-  if (EVENT === 'preToolUse') await preToolUse();
-
-  async function preToolUse() {
-    const sid = sessionId || 'none';
-    const cache = path.join(STATE_DIR, `hard-${rawId || 'none'}`);
-    const stopped = path.join(STATE_DIR, `stopped-${sid}`);
+  /** @param {NonNullable<ReturnType<Hook['query']>>} u */
+  async hardStop(u) {
+    const { cfg, state } = this;
+    const sid = this.sessionId || 'none';
+    const stopped = path.join(state, `stopped-${sid}`);
+    const reached = (/** @type {number} */ a, /** @type {number} */ b) => b > 0 && a >= b;
 
     // Overrides from "Allow more", each scoped to the limit it lifted:
     //   allow-session-<sid>  <credits>               session limit, while the session is below <credits>
@@ -522,15 +951,14 @@ async function main() {
     //   allow-effort-<sid>   1                       max-effort block, that session
     const allowed = (/** @type {string} */ scope) => {
       if (scope === 'session') {
-        const v = readNum(path.join(STATE_DIR, `allow-session-${sid}`));
-        return !!v && below(sessCr, v);
+        const v = readNum(path.join(state, `allow-session-${sid}`));
+        return v !== null && u.sess < v;
       }
-      if (scope === 'effort') return exists(path.join(STATE_DIR, `allow-effort-${sid}`));
+      if (scope === 'effort') return exists(path.join(state, `allow-effort-${sid}`));
       if (scope === 'day' || scope === 'month') {
-        const line = firstLine(path.join(STATE_DIR, `allow-${scope}`));
-        if (line === null) return false;
-        const [k, v] = splitFirst(line, '|');
-        return k === (scope === 'day' ? today : cycleKey) && NUM_RE.test(v) && below(scope === 'day' ? dayCr : monthCr, v);
+        const [k, v] = readText(path.join(state, `allow-${scope}`)).split('\n')[0].replace(/\r$/, '').split('|');
+        const key = scope === 'day' ? u.today : u.cycleKey;
+        return k === key && NUM_RE.test(v || '') && (scope === 'day' ? u.day : u.month) < Number(v);
       }
       return false;
     };
@@ -538,292 +966,398 @@ async function main() {
     // Every limit is checked on its own, so lifting one never hides another.
     let scope = '';
     let reason = '';
-    if (sessionId && reached(sessCr, HARD_SESSION) && !allowed('session')) {
-      scope = 'session'; reason = `This session has used ${num(sessCr)} AI credits (${usd(sessCr)}). Limit: ${num(HARD_SESSION)} (${usd(HARD_SESSION)}).`;
-    } else if (reached(dayCr, HARD_DAY) && !allowed('day')) {
-      scope = 'day'; reason = `Today's usage is ${num(dayCr)} AI credits (${usd(dayCr)}). Limit: ${num(HARD_DAY)} (${usd(HARD_DAY)}).`;
-    } else if (reached(monthCr, HARD_MONTH) && !allowed('month')) {
-      scope = 'month'; reason = `This month's usage is ${num(monthCr)} AI credits (${usd(monthCr)}). Limit: ${num(HARD_MONTH)} (${usd(HARD_MONTH)}).`;
-    } else if (HARD_MAX_EFFORT && effort === 'max' && !allowed('effort')) {
-      scope = 'effort'; reason = 'This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model.';
+    if (this.sessionId && reached(u.sess, cfg.hardSession) && !allowed('session')) {
+      scope = 'session';
+      reason = `This session has used ${num(u.sess)} AI credits (${this.usd(u.sess)}). Limit: ${num(cfg.hardSession)} (${this.usd(cfg.hardSession)}).`;
+    } else if (reached(u.day, cfg.hardDay) && !allowed('day')) {
+      scope = 'day';
+      reason = `Today's usage is ${num(u.day)} AI credits (${this.usd(u.day)}). Limit: ${num(cfg.hardDay)} (${this.usd(cfg.hardDay)}).`;
+    } else if (reached(u.month, cfg.hardMonth) && !allowed('month')) {
+      scope = 'month';
+      reason = `This month's usage is ${num(u.month)} AI credits (${this.usd(u.month)}). Limit: ${num(cfg.hardMonth)} (${this.usd(cfg.hardMonth)}).`;
+    } else if (cfg.hardMaxEffort && u.effort === 'max' && !allowed('effort')) {
+      scope = 'effort';
+      reason = 'This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model.';
     }
-    if (!sessionId && Number(HARD_SESSION) > 0) {
-      const last = readNum(path.join(STATE_DIR, 'last-error'));
-      if (!last || now - Math.trunc(Number(last)) >= 60) {
-        writeFile(path.join(STATE_DIR, 'last-error'), `${now}\n`);
-        log('error: preToolUse without a session id: the session limit cannot apply');
-      }
-    }
+    if (!this.sessionId && cfg.hardSession > 0) this.logError('preToolUse without a session id: the session limit cannot apply');
 
     if (!reason) {
-      writeFile(cache, `${now + HARD_CACHE_SEC}|\n`);
-      exit(0);
+      this.writeCache('', HARD_CACHE_SEC);
+      return;
     }
 
-    const spent = `Session ${usd(sessCr)} · today ${usd(dayCr)} · month ${usd(monthCr)}.`;
-    /** Model-facing text, and seconds the denial is reused without querying again. @returns {never} */
-    const deny = (/** @type {string} */ text, /** @type {number} */ secs) => {
-      writeFile(cache, `${epoch() + secs}|${text}\n`);
-      emitDeny(text);
-      exit(0);
+    const spent = `Session ${this.usd(u.sess)} · today ${this.usd(u.day)} · month ${this.usd(u.month)}.`;
+    const denyFor = (/** @type {string} */ text, /** @type {number} */ seconds) => {
+      this.writeCache(text, seconds);
+      this.deny(text);
     };
-    const msgStopped = `Copilot Spend Guard hard stop: ${reason} The user chose Stop. Do not retry; stop working and tell the user.`;
+    const msgStopped = `${TITLE} hard stop: ${reason} The user chose Stop. Do not retry; stop working and tell the user.`;
+    const msgBusy = `${TITLE} hard stop: ${reason} A confirmation dialog is open. Stop working and tell the user.`;
 
     // A Stop holds until the user sends the next prompt in this session (or the limit no longer applies).
-    if (exists(stopped)) deny(msgStopped, HARD_CACHE_SEC);
+    if (exists(stopped)) return denyFor(msgStopped, HARD_CACHE_SEC);
 
-    // Without a dialog (asking is off, or this system has none) the call is blocked without asking.
-    if (!HARD_ASK || !ui.canAsk) {
-      const marker = path.join(STATE_DIR, `hard-notified-${sid}`);
+    const stepCr = cfg.repeat;
+    const forever = !(stepCr > 0);
+    const more = `${this.usd(stepCr)} more`;
+    /** @type {Record<string, [string, string]>} */
+    const labels = {
+      session: [forever ? 'Allow for the rest of this session' : `Allow ${more} in this session`, 'Allowing applies to this session only.'],
+      day: [forever ? 'Allow for the rest of today' : `Allow ${more} today`, 'Allowing applies to every session, today only.'],
+      month: [forever ? 'Allow for the rest of this month' : `Allow ${more} this month`, 'Allowing applies to every session, this billing month only.'],
+      effort: ['Allow max effort in this session', 'Allowing applies to this session only.'],
+    };
+    const [button, scopeText] = labels[scope];
+    const dialog = cfg.ask
+      ? this.ui.dialog({
+          title: `${TITLE}: hard stop`,
+          message: `${reason}\n\n${spent}\n\n${scopeText} No answer in ${cfg.askTimeout} seconds stops this session.`,
+          allowLabel: button,
+          timeoutSec: cfg.askTimeout,
+        })
+      : null;
+    if (cfg.ask && !dialog) {
+      const marker = path.join(state, 'no-dialog');
       if (!exists(marker)) {
-        writeFile(marker, '');
-        log(`hard stop: ${reason}`);
-        ui.alert('Copilot Spend Guard: hard stop', `${reason} ${spent}`, 'critical');
+        touch(marker);
+        this.log(`hard stop: no dialog program for ${this.platform} (Linux needs zenity or kdialog and a desktop session); blocking without asking`);
       }
-      deny(`Copilot Spend Guard hard stop: ${reason} Stop working and tell the user.`, HARD_CACHE_SEC);
+    }
+
+    if (!dialog) {
+      const marker = path.join(state, `hard-notified-${sid}`);
+      if (!exists(marker)) {
+        touch(marker);
+        this.log(`hard stop: ${reason}`);
+        this.popup(`${TITLE}: hard stop`, `${reason} ${spent}`, true);
+      }
+      return denyFor(`${TITLE} hard stop: ${reason} Stop working and tell the user.`, HARD_CACHE_SEC);
     }
 
     // One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
-    // session share its lock and wait for the answer. The lock holds the owner's pid; a dead owner's
-    // lock is taken over at once.
-    const lock = path.join(STATE_DIR, scope === 'session' || scope === 'effort' ? `ask-${sid}.lock` : `ask-${scope}.lock`);
-    const takeLock = () => {
-      const make = () => {
-        try {
-          fs.mkdirSync(lock);
-        } catch {
-          return false;
-        }
-        writeFile(path.join(lock, 'pid'), `${process.pid}\n`);
-        return true;
-      };
-      if (make()) return true;
-      const owner = firstLine(path.join(lock, 'pid')) ?? '';
-      if (/^[0-9]+$/.test(owner)) {
-        try {
-          process.kill(Number(owner), 0);
-          return false;
-        } catch {
-          // Owner gone.
-        }
-      } else {
-        let fresh = false;
-        try {
-          fresh = Date.now() - fs.statSync(lock).mtimeMs < 60000;
-        } catch {
-          // Gone in between.
-        }
-        // No pid after a minute: an owner that died between mkdir and writing the pid.
-        if (fresh) return false;
+    // session share its lock and wait for the answer. The lock folder holds an owner file with the
+    // owner's pid and a random token; the owner renews the file's time every LOCK_HEARTBEAT_MS
+    // while it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_MS, is
+    // taken over: a pid alone is not enough, because after a crash the system may give the same
+    // pid to an unrelated process.
+    const lock = path.join(state, scope === 'session' || scope === 'effort' ? `ask-${sid}.lock` : `ask-${scope}.lock`);
+    const ownerFile = path.join(lock, 'owner');
+    const token = crypto.randomBytes(8).toString('hex');
+    const claim = () => {
+      try {
+        fs.mkdirSync(lock);
+      } catch {
+        return false;
       }
+      try {
+        fs.writeFileSync(ownerFile, `${process.pid} ${token}\n`);
+      } catch {
+        // The folder alone still marks the lock; it goes stale after LOCK_STALE_MS.
+      }
+      return true;
+    };
+    const isStale = () => {
+      const [pid, tok] = readText(ownerFile).trim().split(' ');
+      let age = Infinity;
+      try {
+        age = Date.now() - fs.statSync(/^[0-9]+$/.test(pid || '') && tok ? ownerFile : lock).mtimeMs;
+      } catch {
+        return true; // released in the meantime
+      }
+      if (/^[0-9]+$/.test(pid || '') && tok) return !pidAlive(Number(pid)) || age > LOCK_STALE_MS;
+      return age > LOCK_STALE_MS; // an owner between mkdir and writing its file, or a crash right there
+    };
+    const takeLock = () => {
+      if (claim()) return true;
+      if (!isStale()) return false;
       const stale = `${lock}.stale.${process.pid}`;
       try {
         fs.renameSync(lock, stale);
-        fs.rmSync(stale, { recursive: true, force: true });
+        rm(stale);
       } catch {
-        // Someone else took it over.
+        // someone else took it over
       }
-      return make();
+      return claim();
     };
+    /** @type {NodeJS.Timeout|null} */
+    let heartbeat = null;
 
     let owned = takeLock();
+    // Another process is asking for the same scope: wait for its answer.
+    while (!owned && this.elapsed() < cfg.askTimeout + 10) {
+      await sleep(1000);
+      owned = takeLock();
+    }
+    const allowNow = () => this.writeCache('', HARD_CACHE_SEC);
     if (!owned) {
-      // Another process is asking for the same scope: wait for its answer.
-      const tick = new Int32Array(new SharedArrayBuffer(4));
-      while (elapsed() < HARD_ASK_TIMEOUT + 10) {
-        Atomics.wait(tick, 0, 0, 1000);
-        if (takeLock()) {
-          owned = true;
-          break;
+      if (allowed(scope)) return allowNow();
+      if (exists(stopped)) return denyFor(msgStopped, HARD_CACHE_SEC);
+      return denyFor(msgBusy, 5);
+    }
+
+    /** @type {import('child_process').ChildProcess|null} */
+    let child = null;
+    const release = () => {
+      if (heartbeat) clearInterval(heartbeat);
+      heartbeat = null;
+      if (child) {
+        try {
+          child.kill();
+        } catch {
+          // ignore
         }
       }
-    }
-    /** @returns {never} */
-    const allowNow = () => {
-      writeFile(cache, `${epoch() + HARD_CACHE_SEC}|\n`);
-      exit(0);
+      // Only an own lock: a lock that was taken over as stale belongs to someone else now.
+      if (readText(ownerFile).trim().split(' ')[1] === token) rm(lock);
     };
-    const msgBusy = `Copilot Spend Guard hard stop: ${reason} A confirmation dialog is open. Stop working and tell the user.`;
-    if (!owned) {
-      if (allowed(scope)) allowNow();
-      if (exists(stopped)) deny(msgStopped, HARD_CACHE_SEC);
-      deny(msgBusy, 5);
-    }
-
-    /** @type {(() => void) | null} */
-    let cancelDialog = null;
-    const cleanup = () => {
-      if (cancelDialog) cancelDialog();
-      fs.rmSync(lock, { recursive: true, force: true });
-    };
-    process.on('exit', cleanup);
     // Copilot CLI ends a hook that runs too long: take the dialog down and count it as Stop.
     const onSignal = () => {
-      process.removeListener('exit', cleanup);
-      cleanup();
-      writeFile(stopped, '');
-      emitDeny(msgStopped);
-      exit(0);
+      release();
+      touch(stopped);
+      this.deny(msgStopped);
+      fs.writeSync(1, this.out);
+      process.exit(0);
     };
-    for (const sig of /** @type {const} */ (['SIGTERM', 'SIGINT', 'SIGHUP'])) process.on(sig, onSignal);
+    const signals = /** @type {NodeJS.Signals[]} */ (['SIGTERM', 'SIGINT', 'SIGHUP']);
+    for (const s of signals) process.on(s, onSignal);
+    heartbeat = setInterval(() => {
+      const t = new Date();
+      try {
+        fs.utimesSync(ownerFile, t, t);
+      } catch {
+        // gone: the next waiter takes the lock over
+      }
+    }, LOCK_HEARTBEAT_MS);
+    try {
+      // Re-check with the lock held: the dialog that just closed may have answered for this scope.
+      if (allowed(scope)) return allowNow();
+      if (exists(stopped)) return denyFor(msgStopped, HARD_CACHE_SEC);
+      // Not enough time left before Copilot CLI's hook timeout to show a full dialog.
+      if (!(HOOK_BUDGET_SEC - this.elapsed() > cfg.askTimeout)) return denyFor(msgBusy, 5);
 
-    // Re-check with the lock held: the dialog that just closed may have answered for this scope.
-    if (allowed(scope)) allowNow();
-    if (exists(stopped)) deny(msgStopped, HARD_CACHE_SEC);
-    // Not enough time left before Copilot CLI's hook timeout to show a full dialog.
-    if (!(HOOK_BUDGET_SEC - elapsed() > HARD_ASK_TIMEOUT)) deny(msgBusy, 5);
+      this.log(`hard stop asked (${scope}, session ${sid}): ${reason} ${spent}`);
+      const answer = await new Promise((resolve) => {
+        let out = '';
+        let done = false;
+        const finish = (/** @type {'allow'|'stop'} */ a) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(a);
+        };
+        // The dialog's own timeout is not trusted alone (WScript.Shell.Popup ignores it in some
+        // sessions, kdialog has none): give up a little later in any case.
+        const timer = setTimeout(() => {
+          try {
+            child?.kill();
+          } catch {
+            // ignore
+          }
+          finish('stop');
+        }, (cfg.askTimeout + 5) * 1000);
+        try {
+          child = spawnCommand(dialog, { stdio: ['ignore', 'pipe', 'ignore'] });
+        } catch {
+          finish('stop');
+          return;
+        }
+        child.stdout?.on('data', (/** @type {Buffer} */ c) => {
+          out += c;
+        });
+        child.on('error', () => finish('stop'));
+        child.on('close', (code) => {
+          child = null;
+          finish(dialog.answer(out, code));
+        });
+      });
 
-    const stepCr = HARD_REPEAT;
-    const forever = !(Number(stepCr) > 0);
-    const more = `${usd(stepCr)} more`;
-    /** @type {Record<string, [string, string]>} */
-    const texts = {
-      session: [`Allow ${more} in this session`, 'Allowing applies to this session only.'],
-      day: [`Allow ${more} today`, 'Allowing applies to every session, today only.'],
-      month: [`Allow ${more} this month`, 'Allowing applies to every session, this billing month only.'],
-      effort: ['Allow max effort in this session', 'Allowing applies to this session only.'],
-    };
-    let [button, scopeText] = texts[scope];
-    if (forever && scope !== 'effort') {
-      button = { session: 'Allow for the rest of this session', day: 'Allow for the rest of today', month: 'Allow for the rest of this month' }[scope] || button;
+      if (answer === 'allow') {
+        const threshold = (/** @type {number} */ a) => (forever ? '999999999999' : cFixed(a + stepCr, 2));
+        if (scope === 'session') writeAtomic(path.join(state, `allow-session-${sid}`), `${threshold(u.sess)}\n`);
+        else if (scope === 'day') writeAtomic(path.join(state, 'allow-day'), `${u.today}|${threshold(u.day)}\n`);
+        else if (scope === 'month') writeAtomic(path.join(state, 'allow-month'), `${u.cycleKey}|${threshold(u.month)}\n`);
+        else writeAtomic(path.join(state, `allow-effort-${sid}`), '1\n');
+        this.log(`hard stop: allowed (${scope}, session ${sid}): ${button}`);
+        return allowNow();
+      }
+      touch(stopped);
+      this.log(`hard stop: stopped (${scope}, session ${sid})`);
+      return denyFor(msgStopped, HARD_CACHE_SEC);
+    } finally {
+      for (const s of signals) process.removeListener(s, onSignal);
+      release();
     }
-    log(`hard stop asked (${scope}, session ${sid}): ${reason} ${spent}`);
-    const dialog = ui.ask({ reason, spent, scopeText, button, timeout: HARD_ASK_TIMEOUT });
-    cancelDialog = dialog.cancel;
-    const answer = await dialog.answer;
-    cancelDialog = null;
-
-    const threshold = (/** @type {string} */ a) => (forever ? '999999999999' : cFixed(Number(a) + Number(stepCr), 2));
-    if (answer === 'Allow') {
-      if (scope === 'session') writeAtomic(path.join(STATE_DIR, `allow-session-${sid}`), `${threshold(sessCr)}\n`);
-      else if (scope === 'day') writeAtomic(path.join(STATE_DIR, 'allow-day'), `${today}|${threshold(dayCr)}\n`);
-      else if (scope === 'month') writeAtomic(path.join(STATE_DIR, 'allow-month'), `${cycleKey}|${threshold(monthCr)}\n`);
-      else if (scope === 'effort') writeAtomic(path.join(STATE_DIR, `allow-effort-${sid}`), '1\n');
-      log(`hard stop: allowed (${scope}, session ${sid}): ${button}`);
-      writeFile(cache, `${epoch() + HARD_CACHE_SEC}|\n`);
-      exit(0);
-    }
-    writeFile(stopped, '');
-    log(`hard stop: stopped (${scope}, session ${sid})`);
-    deny(msgStopped, HARD_CACHE_SEC);
   }
 
-  const pct = (/** @type {string|number} */ a, /** @type {string|number} */ b) => cFixed(Number(b) > 0 ? Number(a) * 100 / Number(b) : 0, 0);
-  const dayBudget = cFixed(Number(MONTHLY_BUDGET) / WORKDAYS, 0);
-  const monthPct = pct(monthCr, MONTHLY_BUDGET);
-  const dayPct = pct(dayCr, dayBudget);
-
-  // Linear projection of this billing month's spend to its end.
-  const d = new Date();
-  let dom = d.getDate() - shiftDays;
-  const back = new Date(d.getFullYear(), d.getMonth(), d.getDate() - shiftDays);
-  const dim = new Date(back.getFullYear(), back.getMonth() + 1, 0).getDate();
-  if (dom < 1) dom += dim;
-  const projCr = cFixed(Number(monthCr) / dom * dim, 0);
-
-  const summary = () => {
+  /** @param {NonNullable<ReturnType<Hook['query']>>} u */
+  summary(u) {
+    const { cfg } = this;
+    const dayBudget = round0(cfg.monthlyBudget / cfg.workdays);
+    const pct = (/** @type {number} */ a, /** @type {number} */ b) => (b > 0 ? round0((a * 100) / b) : 0);
+    const proj = round0((u.month / u.dayOfCycle) * u.daysInMonth);
     const lines = [
-      `Today:   ${num(dayCr)} credits (${usd(dayCr)}) — ${dayPct}% of daily budget ${dayBudget}, ${num(dayCalls)} calls`,
-      `Month:   ${num(monthCr)} / ${num(MONTHLY_BUDGET)} credits (${usd(monthCr)}) — ${monthPct}%`,
-      `Forecast: ~${num(projCr)} credits (${usd(projCr)}) by month end`,
+      `Today:   ${num(u.day)} credits (${this.usd(u.day)}) — ${pct(u.day, dayBudget)}% of daily budget ${dayBudget}, ${num(u.dayCalls)} calls`,
+      `Month:   ${num(u.month)} / ${num(cfg.monthlyBudget)} credits (${this.usd(u.month)}) — ${pct(u.month, cfg.monthlyBudget)}%`,
+      `Forecast: ~${num(proj)} credits (${this.usd(proj)}) by month end`,
     ];
-    if (sessionId) lines.push(`Session: ${num(sessCr)} credits (${usd(sessCr)}), ${sessCalls} calls, effort ${effort}`);
-    if (HARD_STOP) {
-      if (HARD_PAUSED_UNTIL > now) {
-        const p = new Date(HARD_PAUSED_UNTIL * 1000);
-        lines.push(`Hard stops: paused until ${pad(p.getHours())}:${pad(p.getMinutes())}`);
+    if (this.sessionId) lines.push(`Session: ${num(u.sess)} credits (${this.usd(u.sess)}), ${u.sessCalls} calls, effort ${u.effort}`);
+    if (cfg.hardStop) {
+      if (cfg.pausedUntil > this.now) {
+        const d = new Date(cfg.pausedUntil * 1000);
+        lines.push(`Hard stops: paused until ${pad(d.getHours())}:${pad(d.getMinutes())}`);
       } else {
-        lines.push(`Hard stops: session ${HARD_SESSION} · day ${HARD_DAY} · month ${HARD_MONTH} credits (0 = off)`);
+        lines.push(`Hard stops: session ${cfg.hardSession} · day ${cfg.hardDay} · month ${cfg.hardMonth} credits (0 = off)`);
       }
     }
     return lines.join('\n');
-  };
-
-  /** The highest level in the list that p has reached, or 0. */
-  const highestLevel = (/** @type {number} */ p, /** @type {number[]} */ levels) => levels.reduce((hit, l) => (p >= l ? l : hit), 0);
-
-  if (EVENT === 'report') {
-    out(`${summary()}\n`);
-    exit(0);
-  }
-  if (EVENT === 'popup') {
-    ui.alert('Copilot usage', summary(), 'warning');
-    exit(0);
   }
 
-  const monthKey = path.join(STATE_DIR, `month-${cycleKey}`);
-  const dayKey = path.join(STATE_DIR, `day-${today}`);
-  const mLevel = highestLevel(Number(monthPct), MONTH_LEVELS);
-  const mPrev = Number(readNum(monthKey).split('.')[0] || 0);
-  const dLevel = highestLevel(Number(dayPct), DAY_LEVELS);
-  const dPrev = Number(readNum(dayKey).split('.')[0] || 0);
-
-  if (mLevel > mPrev) {
-    writeFile(monthKey, `${mLevel}\n`);
-    writeFile(dayKey, `${dLevel}\n`); // one popup covers both
-    log(`month ${mLevel}% reached: ${monthCr} credits`);
-    if (POPUPS) ui.alert(`Copilot: ${mLevel}% of monthly AI credits used`, summary(), 'warning');
-  } else if (dLevel > dPrev) {
-    writeFile(dayKey, `${dLevel}\n`);
-    log(`day ${dLevel}% reached: ${dayCr} credits`);
-    if (POPUPS) ui.alert(`Copilot: ${dLevel}% of today's budget used`, summary(), 'warning');
-  }
-
-  // Max reasoning effort was the main cost driver; remind once per session.
-  if (MAX_EFFORT_NOTICE && sessionId && effort === 'max' && !exists(path.join(STATE_DIR, `max-${sessionId}`))) {
-    writeFile(path.join(STATE_DIR, `max-${sessionId}`), '');
-    ui.notify('Copilot: reasoning effort is MAX', 'This session runs on max effort, the most expensive setting. Consider High or Auto.');
-  }
-
-  if (EVENT === 'sessionEnd' && sessionId) {
-    if (SESSION_SUMMARY) {
-      ui.notify(`Copilot session cost: ${num(sessCr)} credits (${usd(sessCr)})`,
-        `Today ${num(dayCr)} cr (${usd(dayCr)}) · Month ${num(monthCr)}/${num(MONTHLY_BUDGET)} (${usd(monthCr)})`);
+  /** Threshold popups, the max-effort notice and the session summary. @param {NonNullable<ReturnType<Hook['query']>>} u */
+  warnings(u) {
+    const { cfg, state, event } = this;
+    if (event === 'report') {
+      process.stdout.write(`${this.summary(u)}\n`);
+      return;
     }
-    rm(...['max', 'hard', 'hard-notified', 'allow-session', 'allow-effort', 'stopped'].map((p) => path.join(STATE_DIR, `${p}-${sessionId}`)));
+    if (event === 'popup') {
+      this.popup('Copilot usage', this.summary(u));
+      return;
+    }
+    const dayBudget = round0(cfg.monthlyBudget / cfg.workdays);
+    const monthPct = round0((u.month * 100) / cfg.monthlyBudget);
+    const dayPct = dayBudget > 0 ? round0((u.day * 100) / dayBudget) : 0;
+    const highest = (/** @type {number} */ p, /** @type {number[]} */ levels) => levels.reduce((hit, l) => (p >= l ? l : hit), 0);
+    const monthKey = path.join(state, `month-${u.cycleKey}`);
+    const dayKey = path.join(state, `day-${u.today}`);
+    const mLevel = highest(monthPct, MONTH_LEVELS);
+    const mPrev = Math.floor(readNum(monthKey) || 0);
+    const dLevel = highest(dayPct, DAY_LEVELS);
+    const dPrev = Math.floor(readNum(dayKey) || 0);
+
+    if (mLevel > mPrev) {
+      writeAtomic(monthKey, `${mLevel}\n`);
+      writeAtomic(dayKey, `${dLevel}\n`); // one popup covers both
+      this.log(`month ${mLevel}% reached: ${u.month.toFixed(2)} credits`);
+      if (cfg.popups) this.popup(`Copilot: ${mLevel}% of monthly AI credits used`, this.summary(u));
+    } else if (dLevel > dPrev) {
+      writeAtomic(dayKey, `${dLevel}\n`);
+      this.log(`day ${dLevel}% reached: ${u.day.toFixed(2)} credits`);
+      if (cfg.popups) this.popup(`Copilot: ${dLevel}% of today's budget used`, this.summary(u));
+    }
+
+    // Max reasoning effort was the main cost driver; remind once per session.
+    if (cfg.maxEffortNotice && this.sessionId && u.effort === 'max' && !exists(path.join(state, `max-${this.sessionId}`))) {
+      touch(path.join(state, `max-${this.sessionId}`));
+      this.notify('Copilot: reasoning effort is MAX', 'This session runs on max effort, the most expensive setting. Consider High or Auto.');
+    }
+
+    if (event === 'sessionEnd' && this.sessionId && cfg.sessionSummary) {
+      this.notify(
+        `Copilot session cost: ${num(u.sess)} credits (${this.usd(u.sess)})`,
+        `Today ${num(u.day)} cr (${this.usd(u.day)}) · Month ${num(u.month)}/${num(cfg.monthlyBudget)} (${this.usd(u.month)})`,
+      );
+    }
+    this.endSession();
+    this.cleanup(u.today);
   }
 
-  // Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log.
-  if (!exists(path.join(STATE_DIR, `cleaned-${today}`))) {
-    const names = fs.readdirSync(STATE_DIR);
-    rm(...names.filter((n) => n.startsWith('cleaned-')).map((n) => path.join(STATE_DIR, n)), path.join(STATE_DIR, 'allow-all'));
-    writeFile(path.join(STATE_DIR, `cleaned-${today}`), '');
-    const prefixes = ['day-', 'hard-', 'max-', 'allow-', 'month-', 'agent-', 'stopped-', '.sqlite-err.', '.answer.'];
-    for (const n of names) {
-      if (!prefixes.some((p) => n.startsWith(p))) continue;
-      const file = path.join(STATE_DIR, n);
-      try {
-        const st = fs.lstatSync(file);
-        // find -mtime +40: more than 40 whole days old.
-        if (st.isFile() && Math.floor((Date.now() - st.mtimeMs) / 86400000) > 40) fs.rmSync(file, { force: true });
-      } catch {
-        // Gone in between.
-      }
-    }
+  /** sessionEnd: drop the session's state. */
+  endSession() {
+    if (this.event !== 'sessionEnd' || !this.sessionId) return;
+    const s = this.sessionId;
+    const f = (/** @type {string} */ n) => path.join(this.state, n);
+    rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
+  }
+
+  /** Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log. */
+  cleanup(/** @type {string} */ today) {
+    const marker = path.join(this.state, `cleaned-${today}`);
+    if (exists(marker)) return;
+    let names = [];
     try {
-      const text = fs.readFileSync(LOG, 'utf8');
-      const count = (text.match(/\n/g) || []).length;
-      if (count > 2000) {
-        const lines = text.split('\n');
-        const trailing = text.endsWith('\n');
-        if (trailing) lines.pop();
-        writeAtomic(LOG, lines.slice(-1000).join('\n') + (trailing ? '\n' : ''));
-      }
+      names = fs.readdirSync(this.state);
     } catch {
-      // No log yet.
+      return;
     }
+    for (const n of names) if (n.startsWith('cleaned-')) rm(path.join(this.state, n));
+    rm(path.join(this.state, 'allow-all'), path.join(this.state, 'last-check'), path.join(this.state, 'no-dialog'));
+    touch(marker);
+    const prefixes = ['day-', 'hard-', 'max-', 'allow-', 'month-', 'agent-', 'unknown-', 'stopped-', 'sess-', 'last-check-', '.sqlite-err.', '.answer.'];
+    const old = Date.now() - 40 * 86400 * 1000;
+    for (const n of names) {
+      const f = path.join(this.state, n);
+      const isTmp = n.endsWith('.tmp');
+      if (!isTmp && !prefixes.some((p) => n.startsWith(p))) continue;
+      try {
+        const st = fs.statSync(f);
+        if (st.isFile() && (st.mtimeMs < old || (isTmp && st.mtimeMs < Date.now() - 3600 * 1000))) fs.rmSync(f, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    const log = readText(this.logFile);
+    const lines = log.split('\n');
+    if (lines.length > 2001) writeAtomic(this.logFile, `${lines.slice(-1001).join('\n')}`);
   }
-
-  exit(0);
 }
 
-main().catch((err) => {
-  // A bug must not deny tool calls (a failing preToolUse hook denies them): log it and allow.
-  try {
-    fs.appendFileSync(LOG, `${localStamp()} error: hook failed: ${String(err instanceof Error ? err.message : err).replace(/\n/g, ' ').slice(0, 300)}\n`);
-  } catch {
-    // Nowhere to log.
-  }
-  exit(0);
-});
+/** @type {Hook|null} the hook main() runs, for the last-resort handlers below */
+let active = null;
 
+/**
+ * Entry point. Never throws: an unexpected error is logged; on preToolUse it allows the call, or
+ * denies it when hard stops fail closed.
+ * @param {string[]} argv
+ */
+async function main(argv) {
+  const hook = new Hook({ event: argv[0] || 'report', dir: __dirname, env: process.env });
+  active = hook;
+  try {
+    await hook.run();
+  } catch (err) {
+    try {
+      fs.mkdirSync(hook.state, { recursive: true });
+    } catch {
+      // ignore
+    }
+    hook.out = '';
+    hook.usageFailed(`hook failed: ${err instanceof Error ? err.message : err}`.slice(0, 300));
+  }
+  if (hook.out) fs.writeSync(1, hook.out);
+  return hook.exitCode;
+}
+
+if (require.main === module) {
+  const event = process.argv[2] || 'report';
+  if (event !== 'report' && event !== 'popup') {
+    // Copilot CLI denies a preToolUse call whose hook exits non-zero, so a hook event always ends
+    // with 0: an error nothing else caught is handled like a failed usage read (allow, or deny
+    // when hard stops fail closed), and a signal outside the dialog ends the hook quietly (the
+    // dialog code installs its own handler, which answers Stop).
+    const lastResort = (/** @type {unknown} */ err) => {
+      try {
+        if (active) {
+          active.out = '';
+          active.usageFailed(`hook failed: ${err instanceof Error ? err.message : err}`.slice(0, 300));
+          if (active.out) fs.writeSync(1, active.out);
+        }
+      } catch {
+        // nothing more to do
+      }
+      process.exit(0);
+    };
+    process.on('uncaughtException', lastResort);
+    process.on('unhandledRejection', lastResort);
+    for (const sig of /** @type {NodeJS.Signals[]} */ (['SIGTERM', 'SIGINT', 'SIGHUP'])) {
+      process.on(sig, () => {
+        if (process.listenerCount(sig) <= 1) process.exit(0);
+      });
+    }
+  }
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    () => process.exit(0),
+  );
+}
+
+module.exports = { HOOK_VERSION, parseConfig, settings, periods, uiCommands, findTools, cFixed, num, usdOf, Hook, main };

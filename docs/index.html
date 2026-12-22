@@ -249,7 +249,7 @@
 <header class="hero">
   <div class="wrap">
     <div class="hero-top">
-      <div class="eyebrow cap">For GitHub Copilot CLI on macOS</div>
+      <div class="eyebrow cap">For GitHub Copilot CLI on macOS, Windows and Linux</div>
       <h1>Know what Copilot costs <span class="hl">before the invoice does.</span></h1>
     </div>
 
@@ -406,7 +406,7 @@
     <p class="sub">Copilot CLI logs the tokens and AI-credit price of every model call on your machine. Copilot Spend Guard reads that log and keeps the number in front of you.</p>
     <div class="grid3">
       <div class="feat"><div class="tell t-g"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M15 8.6c-.6-.9-1.7-1.4-3-1.4-1.7 0-3 .9-3 2.3 0 3.2 6.2 1.7 6.2 4.9 0 1.4-1.4 2.4-3.2 2.4-1.4 0-2.6-.6-3.2-1.6M12 5.5v1.7M12 16.8v1.7"/></svg></div><h3>Dollars next to the Copilot icon</h3><p>This month, today, the last hour or the live session: pick one or two amounts. Turns yellow and red as you approach your budget.</p></div>
-      <div class="feat"><div class="tell t-a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 22 20H2Z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.3" r=".6" fill="currentColor"/></svg></div><h3>Alerts while you work</h3><p>macOS popups from the Copilot CLI hook at 50, 75, 90 and 100% of your monthly budget and at higher levels after that, a heads-up when a session runs on max reasoning effort, and the cost of every session when it ends.</p></div>
+      <div class="feat"><div class="tell t-a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 22 20H2Z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.3" r=".6" fill="currentColor"/></svg></div><h3>Alerts while you work</h3><p>Desktop popups from the Copilot CLI hook at 50, 75, 90 and 100% of your monthly budget and at higher levels after that, a heads-up when a session runs on max reasoning effort, and the cost of every session when it ends.</p></div>
       <div class="feat"><div class="tell t-r"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M8 2.5h8l5.5 5.5v8L16 21.5H8L2.5 16V8Z"/><path d="M7.5 12h9" stroke-linecap="round"/></svg></div><h3>Optional hard stops</h3><p>Set a limit per session, per day or per billing month. Copilot CLI pauses before its next tool call and asks whether to allow more. Off unless you turn it on.</p></div>
       <div class="feat"><div class="tell t-g"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3 21h18"/><path d="M6 17v-4M10.5 17V7M15 17v-7M19.5 17V4"/></svg></div><h3>Where the money goes</h3><p>Cost by reasoning effort, model, sub-agent vs. your own prompts, cache reads and writes, context size, repository, session and single prompt.</p></div>
       <div class="feat"><div class="tell t-b"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 6.5V12l3.8 2.4"/></svg></div><h3>Full history</h3><p>Today, 7 days, this month, 30 days or all time, as far back as Copilot CLI has kept sessions on disk, plus token usage from Copilot Chat in VS Code.</p></div>
@@ -469,13 +469,13 @@
   <div class="wrap">
     <div class="label cap">Get started</div>
     <h2>Install</h2>
-    <p class="sub">Use the extension, the hook, or both. They work on their own and share settings when used together. Requires macOS, GitHub Copilot CLI and the system <code>/usr/bin/sqlite3</code>.</p>
+    <p class="sub">Use the extension, the hook, or both. They work on their own and share settings when used together. Requires macOS, Windows or Linux, GitHub Copilot CLI and VS Code 1.101 or later (or Node.js 22.13 or later for the hook alone).</p>
     <div class="install">
       <div class="plate">
         <span class="tag">status bar · details · settings</span>
         <h3>VS Code extension</h3>
-        <p>Download the <code>.vsix</code> for your Mac from <a href="https://github.com/IvanBBaev/copilot-meter/releases">GitHub Releases</a>, then:</p>
-        <pre><span class="p">$ </span>code --install-extension copilot-meter-darwin-arm64-&lt;version&gt;.vsix</pre>
+        <p>Download the <code>.vsix</code> from <a href="https://github.com/IvanBBaev/copilot-meter/releases">GitHub Releases</a>, then:</p>
+        <pre><span class="p">$ </span>code --install-extension copilot-meter-&lt;version&gt;.vsix</pre>
       </div>
       <div class="plate">
         <span class="tag">alerts · hard stops</span>
@@ -498,7 +498,7 @@
       <details><summary>How accurate are the dollar amounts?</summary><p>Copilot CLI records the AI-credit cost of every call. The extension converts credits at $0.01 each by default; the rate is a setting. Always compare with your GitHub billing page, which is the source of truth.</p></details>
       <details><summary>Does it cover Copilot Chat in VS Code, cloud agents and code review?</summary><p>Copilot CLI usage is covered in full. Copilot Chat in VS Code records tokens but not cost, so it is shown separately in tokens. Cloud agents, code review and other clients are not recorded locally and are not included.</p></details>
       <details><summary>Will a hard stop break my session?</summary><p>It pauses Copilot CLI before the next tool call and asks you. If you choose Stop, or do not answer within 60 seconds, the agent ends its current run; your session stays open and you continue by sending a new prompt. You can also raise the limit or pause hard stops for 1, 4 or 24 hours. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.</p></details>
-      <details><summary>Windows or Linux?</summary><p>Not yet. Notifications, the system sqlite3 and the storage paths are macOS ones today.</p></details>
+      <details><summary>Windows or Linux?</summary><p>Yes. One VSIX for every platform; the hook uses PowerShell popups on Windows and zenity, kdialog or notify-send on Linux.</p></details>
     </div>
   </div>
 </section>

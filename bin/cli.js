@@ -5,16 +5,16 @@
 /**
  * copilot-meter command line: installs the Copilot CLI token-alert hook and prints a cost report.
  *
- *   copilot-meter install-hook [--bash]
+ *   copilot-meter install-hook [--bash] [--runtime <path>] [--shell]
  *                                  copy the hook into $COPILOT_HOME/hooks (default ~/.copilot/hooks);
- *                                  the Node.js hook, run with this node, unless --bash
+ *                                  the Node.js hook, run with a runtime that has node:sqlite, unless --bash
  *   copilot-meter uninstall-hook   remove it (its state/ and config.env are removed too)
+ *   copilot-meter hook-status [--json]  is the hook installed, current and able to run
  *   copilot-meter report [--json]  cost today, this month, forecast and the last session
  */
 
 const fs = require('fs');
 const path = require('path');
-const { getSummary, computeStatus } = require('../usage');
 const lifecycle = require('../hook-lifecycle');
 
 const ROOT = path.join(__dirname, '..');
@@ -30,36 +30,79 @@ function help() {
 
 Usage:
   copilot-meter install-hook     Install the token-alert hook for Copilot CLI into ${HOOKS_DIR}
-                                 (the Node.js hook, run with ${process.execPath})
-  copilot-meter install-hook --bash
-                                 Install the bash hook instead (needs no Node.js)
+                                 (the Node.js hook, run with this Node.js when it has node:sqlite,
+                                 else with VS Code's runtime or another node found on PATH)
+      --runtime <path>           Run the hook with this Node (>= 22.13) or VS Code executable
+      --bash                     Install the bash hook instead (macOS, Linux; needs no Node.js)
+      --shell                    Register bash / powershell commands instead of "exec"
+                                 (for Copilot CLI versions without "exec" support)
   copilot-meter uninstall-hook   Remove the hook
+  copilot-meter hook-status [--json]  Check that the hook is installed, current and runs
   copilot-meter report [--json]  Print the cost of Copilot CLI usage (today, month, forecast)
   copilot-meter --version
 
-The hook warns with macOS popups when budget thresholds are crossed and can enforce
-opt-in hard stops. Settings live in ${path.join(HOOK_DIR, 'config.env')} and are written
-by the Copilot Spend Guard VS Code extension; see the README for the TOKEN_ALERT_* keys.`);
+The hook warns with desktop notifications when budget thresholds are crossed and can enforce
+opt-in hard stops. It runs on macOS, Windows and Linux. The Node.js hook needs a runtime with
+node:sqlite: Node.js 22.13 or later, or VS Code 1.101 or later (its Electron runs the hook as
+Node); on macOS and Linux the bash hook stands in when that runtime is gone.
+Settings live in ${path.join(HOOK_DIR, 'config.env')} and are written by the Copilot Spend
+Guard VS Code extension; see the README for the TOKEN_ALERT_* keys.`);
 }
 
 /** @param {string[]} args */
 function installHook(args) {
-  const unknown = args.filter((a) => a !== '--bash' && a !== '--node');
+  const i = args.indexOf('--runtime');
+  const runtimePath = i >= 0 ? args[i + 1] : undefined;
+  const unknown = args.filter((a, k) => !['--bash', '--node', '--shell', '--runtime'].includes(a) && !(i >= 0 && k === i + 1));
   if (unknown.length) {
     console.error(`Unknown option for install-hook: ${unknown.join(' ')}`);
     process.exitCode = 1;
     return;
   }
-  // This is the npm package: it runs on Node.js, so the Node.js hook is the default.
-  const impl = args.includes('--bash') ? 'bash' : 'node';
-  const r = lifecycle.installHook({ root: ROOT, copilotHome: COPILOT_DIR, impl, nodePath: process.execPath });
-  if (!r.ok) {
-    console.error(r.message);
+  if (i >= 0 && (!runtimePath || !path.isAbsolute(runtimePath))) {
+    console.error('--runtime needs an absolute path.');
     process.exitCode = 1;
     return;
   }
-  console.log(r.message);
+  // This is the npm package: it runs on Node.js, so the Node.js hook is the default.
+  const impl = args.includes('--bash') ? 'bash' : 'node';
+  const r = lifecycle.installHook({
+    root: ROOT,
+    copilotHome: COPILOT_DIR,
+    impl,
+    runtime: runtimePath ? { path: runtimePath } : undefined,
+    format: args.includes('--shell') ? 'shell' : 'exec',
+  });
+  if (!r.ok) {
+    console.error(r.message);
+    if (impl === 'node' && (!r.runtime || !r.runtime.ok)) for (const t of r.tried) console.error(`  tried ${t.path}: ${t.error || 'not usable'}`);
+    process.exitCode = 1;
+    return;
+  }
+  const was = r.previousVersion && r.previousVersion !== r.version ? ` (was version ${r.previousVersion})` : '';
+  console.log(`${r.message}${was}`);
+  const rt = r.runtime;
+  if (rt) console.log(`Runtime: ${rt.path} (${rt.kind === 'electron' ? `Electron ${rt.electron}, ` : ''}Node ${rt.node})`);
+  if (r.selfTest) console.log(`Self-test passed in ${r.selfTest.ms} ms.`);
   console.log('Start a new Copilot CLI session and run /env to confirm it is loaded.');
+}
+
+/** @param {boolean} asJson */
+function hookStatus(asJson) {
+  const s = lifecycle.hookStatus({ root: ROOT, copilotHome: COPILOT_DIR, checkRuntime: true, selfTest: true });
+  if (asJson) {
+    console.log(JSON.stringify(s, null, 2));
+  } else {
+    console.log(`Hook:       ${s.state} — ${s.reason}`);
+    const rc = s.runtimeCheck;
+    if (rc) console.log(`Runtime:    ${rc.path}${rc.ok ? ` (Node ${rc.node || '?'}${rc.electron ? `, Electron ${rc.electron}` : ''})` : ` (${rc.error || 'not usable'})`}`);
+    else if (s.runtime) console.log(`Runtime:    ${s.runtime.path}`);
+    else if (s.state !== 'missing') console.log('Runtime:    none (bash hook)');
+    console.log(`Hard stops: ${s.hardStopsOn ? 'on' : 'off'}`);
+    if (s.selfTest) console.log(`Self-test: ${s.selfTest.ok ? `passed in ${s.selfTest.ms} ms` : `failed: ${s.selfTest.error}`}`);
+    if (s.errorText) console.log(`Last error: ${s.errorText}`);
+  }
+  if (!s.working) process.exitCode = 1;
 }
 
 function uninstallHook() {
@@ -92,6 +135,8 @@ function readBudget() {
 
 /** @param {boolean} asJson */
 async function report(asJson) {
+  // Loaded here: install-hook and hook-status must work on a Node.js without node:sqlite.
+  const { getSummary, computeStatus } = require('../usage');
   const db = path.join(COPILOT_DIR, 'session-store.db');
   if (!fs.existsSync(db)) {
     console.error(`Copilot CLI session store not found: ${db}`);
@@ -127,6 +172,9 @@ async function main() {
       break;
     case 'uninstall-hook':
       uninstallHook();
+      break;
+    case 'hook-status':
+      hookStatus(rest.includes('--json'));
       break;
     case 'report':
       await report(rest.includes('--json'));

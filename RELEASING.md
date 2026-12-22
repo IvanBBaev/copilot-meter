@@ -11,8 +11,8 @@ Markdown file there would be rendered as a public page of the landing site.
 
 | Job | Runs on | Permissions | Secret | What it does |
 |---|---|---|---|---|
-| `test` | macOS | `contents: read` | none | `npm run check`, `npm test` (the tests need `/usr/bin/sqlite3` and the bash hook) |
-| `build` | Ubuntu | `contents: read` | none | checks tag = `package.json` version and tag commit on `origin/main`, `npm run check`, packages the two VSIX files (`darwin-arm64`, `darwin-x64`) and the npm tarball, writes `SHA256SUMS`, uploads the `release-dist` artifact |
+| `test` | macOS, Windows, Ubuntu | `contents: read` | none | `npm run check`, `npm test` on each platform |
+| `build` | Ubuntu | `contents: read` | none | checks tag = `package.json` version and tag commit on `origin/main`, `npm run check`, packages the universal VSIX and the npm tarball, writes `SHA256SUMS`, uploads the `release-dist` artifact |
 | `attest` | Ubuntu | `id-token`, `attestations: write` | none | signed SLSA build provenance for every file in `SHA256SUMS` |
 | `marketplace` | Ubuntu, env `release` | `id-token: write` | `VSCE_PAT` (optional fallback) | `vsce publish --oidc --skip-duplicate` |
 | `open-vsx` | Ubuntu, env `release` | `id-token: write` | `OVSX_PAT` (first publish only) | `ovsx publish --skip-duplicate`, trusted publishing when no token is set |

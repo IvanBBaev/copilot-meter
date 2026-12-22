@@ -1,26 +1,13 @@
 {
+  "_comment": "Template: only the event names and timeouts are used. hook-lifecycle.js writes the real ~/.copilot/hooks/token-alert.json with absolute paths: {{EXEC}} and {{ARGS}} become /bin/bash and token-alert.sh on macOS and Linux (it starts token-alert.js with the recorded runtime, or runs the bash hook), or the runtime and token-alert.js on Windows. Some Copilot CLI versions set no variable for the hooks directory, so the paths are absolute.",
   "version": 1,
   "hooks": {
-    "preToolUse": [
-      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" preToolUse", "timeoutSec": 120 }
-    ],
-    "postToolUse": [
-      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" postToolUse", "timeoutSec": 10 }
-    ],
-    "agentStop": [
-      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" agentStop", "timeoutSec": 10 }
-    ],
-    "sessionEnd": [
-      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" sessionEnd", "timeoutSec": 10 }
-    ],
-    "subagentStart": [
-      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" subagentStart", "timeoutSec": 10 }
-    ],
-    "subagentStop": [
-      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" subagentStop", "timeoutSec": 10 }
-    ],
-    "userPromptSubmitted": [
-      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" userPromptSubmitted", "timeoutSec": 10 }
-    ]
+    "preToolUse": [{ "type": "command", "exec": "{{EXEC}}", "args": ["{{ARGS}}", "preToolUse"], "timeoutSec": 120 }],
+    "postToolUse": [{ "type": "command", "exec": "{{EXEC}}", "args": ["{{ARGS}}", "postToolUse"], "timeoutSec": 10 }],
+    "agentStop": [{ "type": "command", "exec": "{{EXEC}}", "args": ["{{ARGS}}", "agentStop"], "timeoutSec": 10 }],
+    "sessionEnd": [{ "type": "command", "exec": "{{EXEC}}", "args": ["{{ARGS}}", "sessionEnd"], "timeoutSec": 10 }],
+    "subagentStart": [{ "type": "command", "exec": "{{EXEC}}", "args": ["{{ARGS}}", "subagentStart"], "timeoutSec": 10 }],
+    "subagentStop": [{ "type": "command", "exec": "{{EXEC}}", "args": ["{{ARGS}}", "subagentStop"], "timeoutSec": 10 }],
+    "userPromptSubmitted": [{ "type": "command", "exec": "{{EXEC}}", "args": ["{{ARGS}}", "userPromptSubmitted"], "timeoutSec": 10 }]
   }
 }

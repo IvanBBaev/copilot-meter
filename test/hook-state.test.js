@@ -1,13 +1,13 @@
 'use strict';
 
-const test = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { tempDir, hookHome } = require('./helpers');
 const { readOverrides, cycleKey, localDay, noOverrides } = require('../hook-state');
 
-const SKIP_HOOK = process.platform === 'darwin' ? false : 'the token-alert hook runs on macOS only';
+const { BASH_OK } = require('./hook-helpers');
 const SESSION = 'sess-parent-1';
 const ALLOW = 'button returned:Allow, gave up:false';
 const STOP = 'button returned:Stop, gave up:false';
@@ -63,24 +63,26 @@ test('readOverrides ignores malformed content, unsafe ids, directories and symli
   assert.equal(readOverrides(dir, SESSION, { now }).day, null);
 });
 
-test('contract: what the hook writes after Allow and Stop is what readOverrides reads', { skip: SKIP_HOOK }, () => {
-  const h = hookHome();
-  h.addUsage(SESSION, 500);
-  h.config({ HARD_STOP: 1, HARD_STOP_MONTH: 100, HARD_STOP_REPEAT_CREDITS: 50, CYCLE_START_DAY: 15 });
-  assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '', 'allowed');
-  assert.equal(readOverrides(h.state, SESSION, { cycleStartDay: 15 }).month, 550);
+for (const impl of /** @type {const} */ (['node', 'bash'])) {
+  test(`contract (${impl} hook): what the hook writes after Allow and Stop is what readOverrides reads`, { skip: impl === 'bash' && !BASH_OK && 'the bash hook needs /bin/bash and /usr/bin/sqlite3' }, () => {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 500);
+    h.config({ HARD_STOP: 1, HARD_STOP_MONTH: 100, HARD_STOP_REPEAT_CREDITS: 50, CYCLE_START_DAY: 15 });
+    assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '', 'allowed');
+    assert.equal(readOverrides(h.state, SESSION, { cycleStartDay: 15 }).month, 550);
 
-  const d = hookHome();
-  d.addUsage(SESSION, 500);
-  d.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_REPEAT_CREDITS: 0 });
-  d.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW });
-  assert.equal(readOverrides(d.state, SESSION).day, 999999999999, 'repeat 0 lifts the limit for the rest of the day');
+    const d = hookHome({ impl });
+    d.addUsage(SESSION, 500);
+    d.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_REPEAT_CREDITS: 0 });
+    d.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW });
+    assert.equal(readOverrides(d.state, SESSION).day, 999999999999, 'repeat 0 lifts the limit for the rest of the day');
 
-  const s = hookHome();
-  s.addUsage(SESSION, 500);
-  s.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
-  s.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
-  assert.equal(readOverrides(s.state, SESSION).stopped, true);
-  s.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
-  assert.equal(readOverrides(s.state, SESSION).stopped, false, 'a new prompt releases the Stop');
-});
+    const s = hookHome({ impl });
+    s.addUsage(SESSION, 500);
+    s.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+    s.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
+    assert.equal(readOverrides(s.state, SESSION).stopped, true);
+    s.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+    assert.equal(readOverrides(s.state, SESSION).stopped, false, 'a new prompt releases the Stop');
+  });
+}

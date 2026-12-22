@@ -1,21 +1,258 @@
 'use strict';
 
-const test = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { computeStatus, toBudget } = require('../usage');
+const { cycleDays, forecast } = require('../stats');
 const { SETTINGS } = require('../settings');
 
 const defaults = Object.fromEntries(SETTINGS.map((s) => [s.key, s.default]));
 
 test('QA-1: the forecast follows the billing cycle start day', () => {
-  // Day 8 of a cycle that started on 15 November; 150 credits so far; the cycle has 31 days.
+  // Day 8 of a cycle that started on 15 December; 150 credits so far.
   const now = new Date(2026, 11, 22, 12, 0, 0);
   const summary = /** @type {any} */ ({ monthCredits: 150, dayCredits: 0 });
   const status = computeStatus(summary, toBudget({ ...defaults, billingCycleStartDay: 15 }), now);
-  assert.equal(Math.round(status.forecastCredits), Math.round((150 / 8) * 31));
+  const c = cycleDays(15, now);
+  assert.equal(status.cycleDay, 8);
+  assert.equal(status.cycleLength, 31);
+  assert.equal(status.forecastCredits, forecast(summary, c).point);
+  const fromFirst = computeStatus(summary, toBudget({ ...defaults, billingCycleStartDay: 1 }), now);
+  assert.equal(fromFirst.cycleDay, 22);
+  assert.notEqual(status.forecastCredits, fromFirst.forecastCredits);
 });
 
 test('toBudget maps every field computeStatus reads', () => {
   const b = toBudget({ ...defaults, billingCycleStartDay: 9, colorBy: 'day', warningAtPercent: 60, errorAtPercent: 90 });
   assert.deepEqual(b, { monthlyBudget: 1900, workdays: 21, cycleStartDay: 9, colorBy: 'day', warningAtPercent: 60, errorAtPercent: 90 });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Queries against fixture stores (node:sqlite; no sqlite3 binary involved).
+
+const fs = require('fs');
+const path = require('path');
+const { getSummary, getDetails, runQuery, summarySync, detailsSync } = require('../usage');
+const { buildHistory } = require('../history');
+const { tempDir, createStore, writeSessionEvents, usageRecord, openDb } = require('./helpers');
+
+const close = (/** @type {number} */ a, /** @type {number} */ b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
+
+test('an empty store gives zeros, not NaN or a rejection', async () => {
+  const dbPath = createStore(tempDir());
+  const s = await getSummary(dbPath);
+  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, lastSession: null });
+  const d = await getDetails(dbPath, 'all');
+  assert.equal(d.totals.calls, 0);
+  assert.equal(d.totals.credits, 0);
+  assert.deepEqual(d.errors, []);
+});
+
+test('QA-5 / DATA-10: credits keep their fraction everywhere', async () => {
+  const dbPath = createStore(tempDir(), {
+    events: [{
+      session_id: 's1', turn_index: 0, credits: 1.5, input_tokens: 1000, initiator: 'user',
+      token_details_json: JSON.stringify([{ tokenType: 'input', tokenCount: 3, costPerBatch: 5e8, batchSize: 1 }]),
+    }],
+    sessions: [{ id: 's1', cwd: '/w/one' }],
+    turns: [{ session_id: 's1', turn_index: 0, user_message: 'hi', timestamp: new Date().toISOString() }],
+  });
+  const s = await getSummary(dbPath);
+  for (const k of /** @type {const} */ (['monthCredits', 'weekCredits', 'dayCredits', 'hourCredits'])) close(s[k], 1.5);
+  assert.ok(s.lastSession);
+  close(s.lastSession.credits, 1.5);
+  assert.equal(s.lastSession.calls, 1);
+  for (const period of /** @type {const} */ (['today', 'week', 'month', '30d', 'all'])) {
+    const d = await getDetails(dbPath, period);
+    close(d.totals.credits, 1.5);
+    close(d.byModel[0].credits, 1.5);
+    close(d.topSessions[0].credits, 1.5);
+    close(d.topPrompts[0].credits, 1.5);
+    close(d.byTokenType[0].credits, 1.5);
+  }
+});
+
+test('getSummary and getDetails numbers on a mixed store', async () => {
+  const today = new Date().toISOString();
+  const old = '2020-01-15T12:00:00.000Z';
+  const dbPath = createStore(tempDir(), {
+    events: [
+      { session_id: 'a', turn_index: 0, credits: 2, input_tokens: 10000, duration_ms: 100, reasoning_effort: 'high', initiator: 'user', created_at: today },
+      { session_id: 'a', turn_index: 0, credits: 3, input_tokens: 120000, duration_ms: 300, reasoning_effort: 'max', initiator: 'agent', created_at: today },
+      { session_id: 'b', turn_index: 1, credits: 0.25, input_tokens: 450000, duration_ms: 200, reasoning_effort: 'high', initiator: 'user', created_at: old },
+    ],
+    sessions: [{ id: 'a', cwd: '/w/a', repository: 'org/a' }, { id: 'b', cwd: '/w/b' }],
+    turns: [{ session_id: 'a', turn_index: 0, user_message: 'p1', timestamp: today }, { session_id: 'b', turn_index: 1, user_message: 'p2', timestamp: old }],
+    files: [{ session_id: 'a', file_path: 'x', tool_name: 'edit', first_seen_at: today }],
+    refs: [{ session_id: 'a', ref_type: 'commit', ref_value: 'abc', created_at: today }],
+  });
+  const s = await getSummary(dbPath);
+  close(s.dayCredits, 5);
+  assert.equal(s.dayCalls, 2);
+  assert.equal(s.lastSession?.id, 'b', 'the latest row by id');
+  close(Number(s.lastSession?.credits), 0.25);
+
+  const all = await getDetails(dbPath, 'all');
+  assert.deepEqual(all.errors, []);
+  assert.equal(all.totals.calls, 3);
+  close(all.totals.credits, 5.25);
+  assert.equal(all.totals.sessions, 2);
+  assert.equal(all.totals.prompts, 2);
+  assert.equal(all.percentiles.durationP50, 200);
+  assert.equal(all.percentiles.contextP95, 450000);
+  assert.deepEqual(all.byContext.map((r) => [r.bucket, r.calls]), [[1, 1], [3, 1], [5, 1]]);
+  assert.deepEqual(all.byRepo.map((r) => [r.repo, r.calls]), [['org/a', 2], ['/w/b', 1]]);
+  assert.equal(all.topSessions[0].id, 'a');
+  assert.equal(all.topSessions[0].effort, 'max');
+  assert.equal(all.topSessions[0].files, 1);
+  assert.equal(all.topSessions[0].prompts, 1);
+  assert.deepEqual(all.files, [{ tool: 'edit', files: 1 }]);
+  assert.deepEqual(all.refs, [{ refType: 'commit', count: 1 }]);
+  assert.equal(all.monthly.length, 2);
+
+  const day = await getDetails(dbPath, 'today');
+  assert.equal(day.totals.calls, 2);
+  close(day.totals.credits, 5);
+  assert.equal(day.totals.prompts, 1);
+});
+
+test('QA-13: token_details_json of an unexpected shape does not fail the view', async () => {
+  const td = (/** @type {unknown} */ v) => (typeof v === 'string' ? v : JSON.stringify(v));
+  const dbPath = createStore(tempDir(), {
+    events: [
+      { session_id: 's', credits: 1, token_details_json: td({ tokenType: 'input', tokenCount: 10 }) },
+      { session_id: 's', credits: 1, token_details_json: td([1, 'two', null, [3]]) },
+      { session_id: 's', credits: 1, token_details_json: '[{"tokenType":"input",' },
+      { session_id: 's', credits: 1, token_details_json: 'not json at all' },
+      { session_id: 's', credits: 1, token_details_json: td([{ tokenType: 'output', tokenCount: 2, costPerBatch: 1e9, batchSize: 2 }, { tokenType: 'output', tokenCount: '4', costPerBatch: '1e9', batchSize: 0 }]) },
+      { session_id: 's', credits: 1, token_details_json: td([{ tokenCount: 1, costPerBatch: 'x', batchSize: 1 }]) },
+      { session_id: 's', credits: 1 },
+    ],
+  });
+  const d = await getDetails(dbPath, 'all');
+  assert.deepEqual(d.errors, []);
+  assert.equal(d.totals.calls, 7);
+  assert.deepEqual(d.byTokenType, [
+    { tokenType: 'output', tokens: 6, credits: 1 },
+    { tokenType: '(unknown)', tokens: 1, credits: 0 },
+  ]);
+});
+
+test('QA-14: a call without a context size is not counted as "> 400K"', async () => {
+  const dbPath = createStore(tempDir(), {
+    events: [
+      { session_id: 's', credits: 1, input_tokens: 1000 },
+      { session_id: 's', credits: 2, input_tokens: null },
+      { session_id: 's', input_tokens: null },
+    ],
+  });
+  const d = await getDetails(dbPath, 'all');
+  assert.deepEqual(d.byContext.map((r) => [r.bucket, r.calls, r.credits]), [[0, 2, 2], [1, 1, 1]]);
+  assert.equal(d.totals.maxContext, 1000);
+  assert.equal(d.percentiles.contextP95, 1000);
+  close(d.totals.credits, 3);
+});
+
+/**
+ * QA-6 fixture: session s1 is fully in the store (1 credit); s2 has rows in sessions and turns
+ * but its usage only in events.jsonl (100 credits); s9 exists only in events.jsonl (100 credits).
+ */
+async function overlapFixture() {
+  const dir = tempDir();
+  const now = new Date().toISOString();
+  const dbPath = createStore(dir, {
+    events: [{ session_id: 's1', turn_index: 0, credits: 1, created_at: now }],
+    sessions: [{ id: 's1', cwd: '/w/e1' }, { id: 's2', cwd: '/w/e2', summary: 'in sessions table' }],
+    turns: [{ session_id: 's1', turn_index: 0, user_message: 'p s1', timestamp: now }, { session_id: 's2', turn_index: 0, user_message: 'p s2', timestamp: now }],
+  });
+  const start = (/** @type {string} */ cwd) => ({ type: 'session.start', timestamp: now, data: { context: { cwd } } });
+  const msg = (/** @type {string} */ t) => ({ type: 'user.message', timestamp: now, data: { content: t } });
+  writeSessionEvents(dir, 's2', [start('/w/e2-jsonl'), msg("it's a \"prompt\""), usageRecord(100, {}, now)]);
+  writeSessionEvents(dir, 's9', [start('/w/only-jsonl'), msg('only in jsonl'), usageRecord(100, {}, now)]);
+  const historyPath = path.join(dir, 'history.db');
+  await buildHistory({ dbPath, copilotDir: dir, outPath: historyPath, vscodeUserDir: path.join(dir, 'vscode') });
+  return { dir, dbPath, historyPath };
+}
+
+test('QA-6: a session in both the store and the history is counted and joined once', async () => {
+  const { dbPath, historyPath } = await overlapFixture();
+  const d = await getDetails(dbPath, 'today', historyPath);
+  assert.deepEqual(d.errors, []);
+  assert.equal(d.totals.calls, 3);
+  close(d.totals.credits, 201);
+  assert.equal(d.totals.sessions, 3);
+  assert.equal(d.totals.prompts, 3, 's1 and s2 from the store, s9 from the history');
+  close(d.byRepo.reduce((a, r) => a + r.credits, 0), 201);
+  assert.equal(d.byRepo.reduce((a, r) => a + r.calls, 0), 3);
+  assert.deepEqual(d.topSessions.map((r) => r.id).sort(), ['s1', 's2', 's9']);
+  assert.equal(d.topSessions.find((r) => r.id === 's2')?.summary, 'in sessions table');
+  assert.equal(d.topPrompts.length, 3);
+  const s = await getSummary(dbPath, historyPath);
+  close(s.dayCredits, 201);
+});
+
+test('QA-6: a session the store gains after the history was built is not counted twice', async () => {
+  const { dbPath, historyPath } = await overlapFixture();
+  const conn = openDb(dbPath);
+  conn.prepare('INSERT INTO assistant_usage_events (session_id, model, total_nano_aiu, created_at) VALUES (?, ?, ?, ?)').run('s9', 'm', 100e9, new Date().toISOString());
+  conn.close();
+  const d = await getDetails(dbPath, 'all', historyPath);
+  close(d.totals.credits, 201);
+  assert.equal(d.totals.calls, 3);
+});
+
+test('schema guard: a missing column or table is named in the error', async () => {
+  const noCost = createStore(tempDir(), {
+    schema: `CREATE TABLE schema_version (version INTEGER); INSERT INTO schema_version VALUES (12);
+      CREATE TABLE assistant_usage_events (id INTEGER PRIMARY KEY, session_id TEXT, created_at TEXT);
+      CREATE TABLE sessions (id TEXT, cwd TEXT, repository TEXT, branch TEXT, summary TEXT);`,
+  });
+  await assert.rejects(getSummary(noCost), (err) => {
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /schema version 12/);
+    assert.match(err.message, /assistant_usage_events\.total_nano_aiu/);
+    assert.match(err.message, /table turns/);
+    return true;
+  });
+  await assert.rejects(getDetails(noCost, 'all'), /assistant_usage_events\.model/);
+});
+
+test('optional store tables only empty their own breakdowns', async () => {
+  const schema = (await import('./helpers.js')).STORE_TABLES.replace(/CREATE TABLE session_files[^;]*;/, '');
+  const dbPath = createStore(tempDir(), { schema, events: [{ session_id: 's', credits: 1 }] });
+  const d = await getDetails(dbPath, 'all');
+  assert.equal(d.totals.calls, 1);
+  assert.deepEqual(d.files, []);
+  assert.equal(d.topSessions[0].files, 0);
+  assert.equal(d.errors.length, 1);
+  assert.match(d.errors[0], /table session_files/);
+});
+
+test('a missing store, a file that is not a database, and a broken history file', async () => {
+  const dir = tempDir();
+  await assert.rejects(getSummary(path.join(dir, 'nope.db')), /not found/);
+  const junk = path.join(dir, 'junk.db');
+  fs.writeFileSync(junk, 'this is not a database'.repeat(100));
+  await assert.rejects(getSummary(junk), /Copilot CLI session store/);
+  const dbPath = createStore(path.join(dir, 'ok'), { events: [{ session_id: 's', credits: 2 }] });
+  const s = await getSummary(dbPath, junk);
+  close(s.dayCredits, 2);
+});
+
+test('the store is opened read-only', async () => {
+  const dbPath = createStore(tempDir(), { events: [{ session_id: 's', credits: 1 }] });
+  await assert.rejects(runQuery(dbPath, "INSERT INTO assistant_usage_events (session_id) VALUES ('x')"), /readonly|read-only/i);
+  assert.deepEqual(await runQuery(dbPath, 'SELECT COUNT(*) AS n FROM assistant_usage_events'), [{ n: 1 }]);
+});
+
+test('the worker and the calling thread give the same answer', async () => {
+  const { dbPath, historyPath } = await overlapFixture();
+  assert.deepEqual(await getSummary(dbPath, historyPath), summarySync(dbPath, historyPath));
+  const viaWorker = await getDetails(dbPath, 'all', historyPath, { topN: 5 });
+  assert.deepEqual(viaWorker, detailsSync(dbPath, 'all', historyPath, { topN: 5 }));
+});
+
+test('an unknown period is refused', async () => {
+  const dbPath = createStore(tempDir());
+  await assert.rejects(getDetails(dbPath, /** @type {any} */ ('decade')), /Unknown period/);
 });

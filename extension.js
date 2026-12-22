@@ -12,6 +12,8 @@ const path = require('path');
 const fs = require('fs');
 const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
+const db = require('./db');
+const paths = require('./paths');
 const { SETTINGS, validateSetting, reconcileSettings } = require('./settings');
 const lifecycle = require('./hook-lifecycle');
 const { acquireLock, releaseLock } = require('./owner-lock');
@@ -43,12 +45,8 @@ function readConfig() {
     values[def.key] = checked.ok ? checked.value : def.default;
   }
   reconcileSettings(values);
-  const fallback = path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
-  let db = values.dbPath ? String(values.dbPath) : fallback;
-  if (db === '~' || db.startsWith('~/')) db = path.join(os.homedir(), db.slice(1));
-  // A relative path would resolve against whatever folder VS Code was started in.
-  if (!path.isAbsolute(db)) db = fallback;
-  return { ...values, dbPathRaw: values.dbPath, dbPath: path.normalize(db) };
+  // $COPILOT_HOME or ~/.copilot by default; a relative dbPath is ignored (paths.js).
+  return { ...values, dbPathRaw: values.dbPath, dbPath: paths.resolveDbPath(values.dbPath) };
 }
 
 /** @param {unknown} err */
@@ -56,9 +54,14 @@ const errText = (err) => String(err instanceof Error ? err.message : err).split(
 
 /** @param {vscode.ExtensionContext} context */
 function activate(context) {
-  // Notifications, the sqlite3 command line and the Copilot/VS Code storage paths used here are macOS ones.
-  if (process.platform !== 'darwin') {
-    vscode.window.showInformationMessage('Copilot Spend Guard currently supports macOS only.');
+  // Everything below reads SQLite through node:sqlite, which older VS Code runtimes lack.
+  if (!db.available()) {
+    const message = db.unavailableMessage();
+    const explain = () => vscode.window.showErrorMessage(message);
+    for (const id of ['copilotMeter.refresh', 'copilotMeter.rebuildHistory', 'copilotMeter.showDetails']) {
+      context.subscriptions.push(vscode.commands.registerCommand(id, explain));
+    }
+    explain();
     return;
   }
   const log = vscode.window.createOutputChannel('Copilot Spend Guard', { log: true });
@@ -82,6 +85,8 @@ function activate(context) {
   /** The last refresh error written to the log, so a repeating failure is logged once. */
   let lastLoggedError = '';
   const historyPath = path.join(context.globalStorageUri.fsPath, 'history.db');
+  // The running product's User directory: right for Insiders, VSCodium, Cursor and --user-data-dir (EXT-9).
+  const vscodeUserDir = paths.userDirFromGlobalStorage(context.globalStorageUri.fsPath);
   /** @type {import('./history').HistoryStats | null} */
   let historyStats = null;
   /** Message of the last failed rebuild, shown in the details view until a rebuild succeeds. */
@@ -158,25 +163,33 @@ function activate(context) {
     }
   }
 
-  /** Offers to install or update the hook when hard stops are on and it is missing or outdated. */
+  /**
+   * Offers to install or update the hook when hard stops are on and it is missing or outdated, and
+   * always when its registration cannot start (Copilot CLI then blocks every tool call).
+   */
   function offerHookInstall() {
     const problem = hookProblem();
-    if (!cfg.hardStopEnabled || !hook || !problem || !problem.fix) return;
+    if (!hook || !problem || !problem.fix || (!cfg.hardStopEnabled && !hook.blocking)) return;
     const key = `${hook.state}:${hook.installedVersion}:${hook.bundledVersion}:${hook.home}`;
     if (offeredFor === key) return;
     offeredFor = key;
     if (Date.now() < Number(context.globalState.get(HOOK_OFFER_SNOOZE_KEY, 0))) return;
-    const action = problem.fix === 'install' ? 'Install hook' : 'Update hook';
-    const lead = problem.fix === 'install' ? 'Hard stops are on, but nothing enforces them.' : 'Hard stops are on, but the Copilot CLI hook is outdated.';
-    vscode.window.showWarningMessage(`Copilot Spend Guard: ${lead} ${problem.text}`, action, 'Later').then(async (/** @type {string|undefined} */ a) => {
+    const action = hook.blocking ? 'Install hook again' : problem.fix === 'install' ? 'Install hook' : 'Update hook';
+    const lead = hook.blocking ? 'The Copilot CLI hook cannot start.' : problem.fix === 'install' ? 'Hard stops are on, but nothing enforces them.' : 'Hard stops are on, but the Copilot CLI hook is outdated.';
+    const choices = hook.blocking ? [action, 'Remove hook', 'Later'] : [action, 'Later'];
+    vscode.window.showWarningMessage(`Copilot Spend Guard: ${lead} ${problem.text}`, ...choices).then(async (/** @type {string|undefined} */ a) => {
       if (a === action) await installHookCommand();
+      else if (a === 'Remove hook') await removeHookCommand();
       else if (a === 'Later') await context.globalState.update(HOOK_OFFER_SNOOZE_KEY, Date.now() + 24 * 3600 * 1000);
     });
   }
 
   async function installHookCommand() {
     const home = copilotHome();
-    const r = lifecycle.installHook({ root: __dirname, copilotHome: home });
+    // The hook runs on this extension host's own runtime: VS Code's Electron with
+    // ELECTRON_RUN_AS_NODE=1, which has node:sqlite, so no separate Node.js install is needed. A
+    // runtime recorded earlier (copilot-meter install-hook --runtime) that still works is kept.
+    const r = lifecycle.installHook({ root: __dirname, copilotHome: home, impl: 'keep', runtime: lifecycle.ownRuntime() });
     if (!r.ok) {
       logError(`Hook install failed: ${r.message}`);
       vscode.window.showErrorMessage(`Copilot Spend Guard: ${r.message}`);
@@ -284,11 +297,11 @@ function activate(context) {
     }
     rebuilding = true;
     try {
-      historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath });
+      historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath, vscodeUserDir });
       historyError = '';
       log.info(`History rebuilt: ${historyStats.cliCalls} older Copilot CLI calls, ${historyStats.vscodeRequests} VS Code Chat requests, ${historyStats.skipped} skipped`);
     } catch (err) {
-      // Only the first line: sqlite3 errors can quote the statement that failed.
+      // Only the first line: SQLite errors can quote the statement that failed.
       historyError = errText(err).slice(0, 200);
       logError('History rebuild failed', err);
     } finally {
@@ -682,6 +695,9 @@ function activate(context) {
   if (!cfg.importHistory) dropHistory();
 }
 
-function deactivate() {}
+/** Ends the SQLite worker thread (db.js). */
+function deactivate() {
+  return db.shutdown();
+}
 
 module.exports = { activate, deactivate, readConfig };
