@@ -103,8 +103,8 @@ test('late writes do not replace the latest live session or its reasoning effort
     INSERT INTO assistant_usage_events (id, session_id, created_at, reasoning_effort, total_nano_aiu) VALUES
       (1, 'current', '2026-01-02T03:04:05.001Z', 'low', 1000000000),
       (2, 'current', '2026-01-02T03:04:05.001Z', 'high', 2000000000),
-      (3, 'current', '2026-01-02T03:04:05.000Z', 'max', 3000000000),
-      (4, 'old', '2026-01-01T10:00:00.000Z', 'max', 4000000000);
+      (3, 'current', '2026-01-02T03:04:05Z', 'max', 3000000000),
+      (4, 'old', '2026-01-02T03:04:05Z', 'max', 4000000000);
   ` });
   const { lastSession } = await getSummary(dbPath, outPath);
   assert.equal(lastSession?.id, 'current');
