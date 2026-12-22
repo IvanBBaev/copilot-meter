@@ -28,6 +28,18 @@ const logged = [];
 let panel = null;
 /** @type {Function} */
 let configListener = () => {};
+/** Answers for showQuickPick (by item action or label) and showInputBox, in order. */
+/** @type {Array<string | undefined>} */
+const answers = [];
+/** @type {any[][]} */
+const picked = [];
+/** @param {any[]} list */
+const pickNext = (list) => {
+  picked.push(list);
+  const a = answers.shift();
+  return list.find((i) => i.action === a || i.id === a || i.label === a);
+};
+const typeNext = () => answers.shift();
 
 const vscode = {
   StatusBarAlignment: { Right: 2 },
@@ -45,6 +57,8 @@ const vscode = {
     showWarningMessage: async () => undefined,
     showInformationMessage: async () => undefined,
     showErrorMessage: async () => undefined,
+    showQuickPick: async (/** @type {any[]} */ list) => pickNext(list),
+    showInputBox: async () => typeNext(),
     onDidChangeWindowState: () => ({ dispose() {} }),
     createWebviewPanel(/** @type {string} */ _id, /** @type {string} */ _title, /** @type {any} */ _col, /** @type {any} */ options) {
       /** @type {Function[]} */
@@ -236,6 +250,32 @@ test('extension wiring', { skip: SKIP }, async (t) => {
     assert.ok(logged.some((l) => l.includes(`Session store is now ${path.join(other, 'session-store.db')}`)));
     await setSettings({ dbPath: '' });
     assert.equal(item().text, '$9.50');
+  });
+
+  await t.test('4.1/4.5: the amount opens the quick actions; setup, budget and pause write settings', async () => {
+    assert.equal(item().command, 'copilotMeter.quickActions');
+    assert.equal(state.get('setupOffered'), true, 'the first-run offer is shown once');
+    answers.push('budget', '42');
+    await commands['copilotMeter.quickActions']();
+    assert.equal(settings.monthlyBudgetUsd, 42);
+    await setSettings({}); // The stub does not fire the configuration listener by itself.
+    assert.equal(picked[picked.length - 1].some((/** @type {any} */ i) => i.action === 'export'), false, 'no export command registered');
+    answers.push('preset', 'keep', 'on', '5', '0', '0', 'no');
+    await commands['copilotMeter.setup']();
+    answers.length = 0;
+    await setSettings({});
+    assert.equal(settings.hardStopEnabled, true);
+    assert.equal(settings.hardStopSessionUsd, 5);
+    const env = fs.readFileSync(lifecycle.hookPaths(home).config, 'utf8');
+    assert.match(env, /^TOKEN_ALERT_HARD_STOP_SESSION=500$/m, 'the hook gets credits');
+    assert.match(env, /^TOKEN_ALERT_MONTHLY_BUDGET=4200$/m);
+    answers.push('pause');
+    await commands['copilotMeter.quickActions']();
+    assert.ok(Number(fs.readFileSync(path.join(storage, 'hard-stop-pause'), 'utf8')) > Date.now() / 1000 + 3000, 'paused for an hour');
+    answers.push('resume');
+    await commands['copilotMeter.quickActions']();
+    assert.equal(Number(fs.readFileSync(path.join(storage, 'hard-stop-pause'), 'utf8')), 0);
+    await setSettings({ hardStopEnabled: false, hardStopSessionUsd: undefined, monthlyBudgetUsd: undefined });
   });
 
   for (const s of context.subscriptions) s.dispose();

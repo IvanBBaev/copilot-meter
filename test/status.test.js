@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { SETTINGS } = require('../settings');
+const { defaultValues } = require('../settings-migration');
 const { computeStatus, toBudget } = require('../usage');
 const s = require('../status');
 const { noOverrides } = require('../hook-state');
@@ -13,7 +13,7 @@ const NOW = Date.UTC(2026, 11, 22, 12, 0, 0);
 function cfg(over = {}) {
   /** @type {Record<string, any>} */
   const c = {};
-  for (const def of SETTINGS) c[def.key] = def.default;
+  Object.assign(c, defaultValues());
   return { ...c, dbPathRaw: '', dbPath: '/tmp/x/session-store.db', ...over };
 }
 
@@ -79,7 +79,7 @@ test('tooltip: rows, escaping of database text, and the context warning follows 
   assert.doesNotMatch(s.tooltipMarkdown(big, st, cfg({ warnContextTokens: 0 }), true), /Context of/, '0 turns the warning off');
   const over = summary({ monthCredits: 2500 });
   assert.match(s.tooltipMarkdown(over, computeStatus(over, toBudget(c), new Date(NOW)), c, false), /\| Over budget \| \$6\.00/);
-  assert.match(s.tooltipMarkdown(summary({}, null), st, c, false), /_Click for all metrics_$/);
+  assert.match(s.tooltipMarkdown(summary({}, null), st, c, false), /_Click for actions and all metrics_$/);
 });
 
 test('hookProblem: missing, outdated, failing, elsewhere, ok', () => {

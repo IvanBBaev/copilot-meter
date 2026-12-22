@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { SETTINGS } = require('../settings');
+const { defaultValues } = require('../settings-migration');
 const { computeStatus, toBudget } = require('../usage');
 const view = require('../view');
 
@@ -13,7 +13,7 @@ const NOW = Date.UTC(2026, 11, 22, 12);
 function cfg(over = {}) {
   /** @type {Record<string, any>} */
   const c = {};
-  for (const def of SETTINGS) c[def.key] = def.default;
+  Object.assign(c, defaultValues());
   return { ...c, dbPathRaw: '', dbPath: '/tmp/x/session-store.db', ...over };
 }
 
@@ -140,10 +140,10 @@ test('2.9: with importHistory off nothing about imported history is shown', () =
 });
 
 test('detailsParts carries the setting values and changed keys for in-place updates', () => {
-  const p = view.detailsParts(/** @type {any} */ (model({}, cfg({ monthlyBudget: 2500, dbPathRaw: '~/c/session-store.db' }))));
-  assert.equal(p.values.monthlyBudget, 2500);
+  const p = view.detailsParts(/** @type {any} */ (model({}, cfg({ monthlyBudgetUsd: 25, dbPathRaw: '~/c/session-store.db' }))));
+  assert.equal(p.values.monthlyBudgetUsd, 25);
   assert.equal(p.values.dbPath, '~/c/session-store.db', 'the raw setting, not the resolved path');
-  assert.deepEqual(p.changed.sort(), ['dbPath', 'monthlyBudget']);
+  assert.deepEqual(p.changed.sort(), ['dbPath', 'monthlyBudgetUsd']);
   assert.match(p.pause, /data-pause="60"/);
   assert.match(view.detailsParts(/** @type {any} */ (model({ pausedUntil: NOW / 1000 + 60 }))).pause, /Resume now/);
   for (const k of ['header', 'data', 'hookWarn', 'pause']) assert.equal(typeof /** @type {any} */ (p)[k], 'string');
