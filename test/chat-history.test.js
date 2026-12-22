@@ -160,3 +160,20 @@ test('unmeasured context keeps its cost without triggering a large-context warni
   assert.doesNotMatch(require('../usage').insights(details).join(' '), /400K/);
   assert.deepEqual(details.byContext.map(({ bucket, credits }) => [bucket, credits]), [[0, 8], [1, 1], [5, 1]]);
 });
+
+test('the initiator breakdown combines missing and empty labels before averaging context', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, initiator, input_tokens, total_nano_aiu) VALUES
+      (1, 'sample', '2026-01-02T03:04:05Z', NULL, 10, 2000000000),
+      (2, 'sample', '2026-01-02T03:04:06Z', '', 20, 1000000000),
+      (3, 'sample', '2026-01-02T03:04:07Z', 'user', 40, 1000000000);
+  ` });
+  const details = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.deepEqual(details.byInitiator, [
+    { initiator: '(unknown)', calls: 2, credits: 3, avgContext: 15 },
+    { initiator: 'user', calls: 1, credits: 1, avgContext: 40 },
+  ]);
+});

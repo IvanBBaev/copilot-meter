@@ -287,7 +287,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       GROUP BY tokenType ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
-      FROM ${E} GROUP BY initiator ORDER BY credits DESC`),
+      FROM ${E} GROUP BY 1 ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(e.reasoning_effort, ''), '(none)') AS effort, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext,
         SUM(e.reasoning_tokens) AS reasoningTokens
