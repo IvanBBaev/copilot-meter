@@ -1,0 +1,95 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { SETTINGS, LEGACY_SETTINGS } = require('../settings');
+const { deriveConfig, migrationUpdates, defaultValues } = require('../settings-migration');
+const { hookConfigText } = require('../hook-lifecycle');
+
+/** @param {Record<string, any>} [over] */
+const values = (over = {}) => ({ ...defaultValues(), ...over });
+
+test('4.2: the defaults keep the 0.5.x budget: 1,900 credits, no limits', () => {
+  const v = defaultValues();
+  assert.equal(v.monthlyBudget, 1900);
+  assert.equal(v.hardStopSessionCredits, 0);
+  assert.equal(v.hardStopDailyCredits, 0);
+  assert.equal(v.hardStopMonthlyCredits, 0);
+});
+
+test('4.2: budget and limits in dollars become credits at the price per credit', () => {
+  const v = deriveConfig(values({ monthlyBudgetUsd: 50, hardStopSessionUsd: 0.07, hardStopDailyUsd: 20, hardStopMonthlyUsd: 300 }), new Set(['monthlyBudgetUsd', 'hardStopSessionUsd', 'hardStopDailyUsd', 'hardStopMonthlyUsd']), {});
+  assert.equal(v.monthlyBudget, 5000);
+  assert.equal(v.hardStopSessionCredits, 7, 'no binary noise such as 7.000000000000001');
+  assert.equal(v.hardStopDailyCredits, 2000);
+  assert.equal(v.hardStopMonthlyCredits, 30000);
+  // Another price.
+  const w = deriveConfig(values({ usdPerCredit: 0.04, hardStopDailyUsd: 2 }), new Set(['hardStopDailyUsd']), {});
+  assert.equal(w.hardStopDailyCredits, 50);
+});
+
+test('4.2: a budget of 0 dollars follows what the plan includes', () => {
+  assert.equal(deriveConfig(values({ includedCredits: 3900 }), new Set(['includedCredits']), {}).monthlyBudget, 3900);
+  assert.equal(deriveConfig(values({ includedCredits: 3900, monthlyBudgetUsd: 10, usdPerCredit: 0 }), new Set(), {}).monthlyBudget, 3900, 'no price: the dollar budget cannot be converted');
+});
+
+test('4.2: unmigrated 0.5.x credit settings still apply until their replacement is set', () => {
+  const v = deriveConfig(values(), new Set(), { monthlyBudget: 2500, hardStopDailyCredits: 100 });
+  assert.equal(v.includedCredits, 2500);
+  assert.equal(v.monthlyBudget, 2500);
+  assert.equal(v.hardStopDailyCredits, 100);
+  assert.equal(v.hardStopDailyUsd, 1, 'shown in dollars');
+  const set = deriveConfig(values({ hardStopDailyUsd: 3 }), new Set(['hardStopDailyUsd']), { hardStopDailyCredits: 100 });
+  assert.equal(set.hardStopDailyCredits, 300, 'the dollar setting wins');
+  const free = deriveConfig(values({ usdPerCredit: 0 }), new Set(), { hardStopSessionCredits: 40 });
+  assert.equal(free.hardStopSessionCredits, 40, 'with no price the credit limit is kept, not dropped');
+});
+
+test('4.2: the hook still receives credits in config.env', () => {
+  const v = deriveConfig(values({ monthlyBudgetUsd: 25, hardStopEnabled: true, hardStopSessionUsd: 5, hardStopDailyUsd: 20, hardStopMonthlyUsd: 100 }), new Set(['monthlyBudgetUsd', 'hardStopSessionUsd', 'hardStopDailyUsd', 'hardStopMonthlyUsd']), {});
+  const env = hookConfigText(v, 0);
+  assert.match(env, /^TOKEN_ALERT_MONTHLY_BUDGET=2500$/m);
+  assert.match(env, /^TOKEN_ALERT_HARD_STOP_SESSION=500$/m);
+  assert.match(env, /^TOKEN_ALERT_HARD_STOP_DAY=2000$/m);
+  assert.match(env, /^TOKEN_ALERT_HARD_STOP_MONTH=10000$/m);
+});
+
+test('4.2/4.8: migration writes the replacements first, then removes the old keys', () => {
+  const u = migrationUpdates({ monthlyBudget: 2500, hardStopSessionCredits: 500, hardStopDailyCredits: 0, hardStopMonthlyCredits: 3333, statusBarPriority: 200, showLiveIndicator: false }, 0.01);
+  assert.deepEqual(u, [
+    { key: 'includedCredits', value: 2500 },
+    { key: 'hardStopSessionUsd', value: 5 },
+    { key: 'hardStopMonthlyUsd', value: 33.33 },
+    { key: 'monthlyBudget', value: undefined },
+    { key: 'hardStopSessionCredits', value: undefined },
+    { key: 'hardStopDailyCredits', value: undefined },
+    { key: 'hardStopMonthlyCredits', value: undefined },
+    { key: 'showLiveIndicator', value: undefined },
+    { key: 'statusBarPriority', value: undefined },
+  ]);
+});
+
+test('4.2: migration never overwrites a new value and keeps credit limits while no price is set', () => {
+  assert.deepEqual(migrationUpdates({ monthlyBudget: 2500, includedCredits: 1000, hardStopDailyCredits: 100, hardStopDailyUsd: 7 }, 0.01), [
+    { key: 'monthlyBudget', value: undefined },
+    { key: 'hardStopDailyCredits', value: undefined },
+  ]);
+  assert.deepEqual(migrationUpdates({ hardStopDailyCredits: 100 }, 0), [], 'nothing to express in dollars: left for deriveConfig');
+  assert.deepEqual(migrationUpdates({}, 0.01), [], 'nothing to do on a clean install');
+});
+
+test('4.8: removed and replaced settings are deprecated in package.json and gone from the form', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  const props = pkg.contributes.configuration.properties;
+  for (const l of LEGACY_SETTINGS) {
+    assert.ok(props[`copilotMeter.${l.key}`].deprecationMessage, l.key);
+    assert.equal(SETTINGS.some((s) => s.key === l.key), false, l.key);
+  }
+  for (const key of ['refreshSeconds', 'hookThrottleSeconds', 'historyRebuildMinutes', 'topN', 'importHistory']) {
+    assert.equal(SETTINGS.some((s) => s.key === key), false, `${key} is not in the form`);
+    assert.ok(props[`copilotMeter.${key}`], `${key} stays a VS Code setting`);
+  }
+  for (const def of SETTINGS) assert.doesNotMatch(def.label, /AI credits, 0 = off/, `${def.key}: limits are typed in dollars`);
+});

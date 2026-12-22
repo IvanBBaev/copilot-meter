@@ -68,6 +68,9 @@
     "usage.js",
     "history.js",
     "settings.js",
+    "settings-migration.js",
+    "onboarding.js",
+    "quickpick.js",
     "hook-lifecycle.js",
     "owner-lock.js",
     "extension.js",
@@ -109,17 +112,45 @@
       {
         "command": "copilotMeter.showLog",
         "title": "Copilot Meter: Show Log"
+      },
+      {
+        "command": "copilotMeter.quickActions",
+        "title": "Copilot Meter: Quick Actions"
+      },
+      {
+        "command": "copilotMeter.setup",
+        "title": "Copilot Meter: Open Setup"
+      },
+      {
+        "command": "copilotMeter.setBudget",
+        "title": "Copilot Meter: Set Monthly Budget"
+      },
+      {
+        "command": "copilotMeter.pauseHardStops",
+        "title": "Copilot Meter: Pause Hard Stops"
+      },
+      {
+        "command": "copilotMeter.resumeHardStops",
+        "title": "Copilot Meter: Resume Hard Stops"
       }
     ],
     "configuration": {
       "title": "Copilot Spend Guard",
       "properties": {
-        "copilotMeter.monthlyBudget": {
+        "copilotMeter.includedCredits": {
           "type": "number",
           "default": 1900,
-          "description": "AI credits included per user per month.",
+          "description": "AI credits your Copilot plan includes per user per month. Used as your budget while \"My monthly budget\" is 0.",
           "scope": "application",
           "minimum": 1
+        },
+        "copilotMeter.monthlyBudgetUsd": {
+          "type": "number",
+          "default": 0,
+          "description": "The monthly amount in dollars that the colours, lamps, alerts and forecast compare against. 0 uses the amount your plan includes.",
+          "scope": "application",
+          "minimum": 0,
+          "maximum": 1000000
         },
         "copilotMeter.usdPerCredit": {
           "type": "number",
@@ -219,27 +250,7 @@
         "copilotMeter.statusBarLamps": {
           "type": "boolean",
           "default": true,
-          "description": "Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. Replaces the pulse icon.",
-          "scope": "application"
-        },
-        "copilotMeter.showLiveIndicator": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show a pulse icon while a Copilot CLI session is making model calls.",
-          "scope": "application"
-        },
-        "copilotMeter.refreshSeconds": {
-          "type": "integer",
-          "default": 30,
-          "description": "How often the status bar re-reads the usage data.",
-          "scope": "application",
-          "minimum": 5,
-          "maximum": 3600
-        },
-        "copilotMeter.statusBarPriority": {
-          "type": "number",
-          "default": 100.11,
-          "description": "100.11 places the item just left of the Language Mode / Copilot icon group; a higher value moves it left.",
+          "description": "Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. When off, a pulse icon marks a live session.",
           "scope": "application"
         },
         "copilotMeter.notifyThresholds": {
@@ -279,40 +290,35 @@
           "description": "The token-alert hook shows what the session cost when it ends.",
           "scope": "application"
         },
-        "copilotMeter.hookThrottleSeconds": {
-          "type": "integer",
-          "default": 60,
-          "description": "Minimum time between two budget checks made after tool calls.",
-          "scope": "application",
-          "minimum": 5,
-          "maximum": 3600
-        },
         "copilotMeter.hardStopEnabled": {
           "type": "boolean",
           "default": false,
           "description": "Let the token-alert hook block Copilot CLI tool calls once a limit below is reached. After Stop, the session stays blocked until you send it a new prompt, raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.",
           "scope": "application"
         },
-        "copilotMeter.hardStopSessionCredits": {
+        "copilotMeter.hardStopSessionUsd": {
           "type": "number",
           "default": 0,
-          "description": "Block further tool calls in a session once it has used this many AI credits.",
+          "description": "Block further tool calls in a session once it has cost this many dollars. The hook receives it in AI credits at the price per credit.",
           "scope": "application",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 1000000
         },
-        "copilotMeter.hardStopDailyCredits": {
+        "copilotMeter.hardStopDailyUsd": {
           "type": "number",
           "default": 0,
-          "description": "Block tool calls in every session once today's usage reaches this many AI credits.",
+          "description": "Block tool calls in every session once today's usage has cost this many dollars.",
           "scope": "application",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 1000000
         },
-        "copilotMeter.hardStopMonthlyCredits": {
+        "copilotMeter.hardStopMonthlyUsd": {
           "type": "number",
           "default": 0,
-          "description": "Block tool calls in every session once this billing month's usage reaches this many AI credits.",
+          "description": "Block tool calls in every session once this billing month's usage has cost this many dollars.",
           "scope": "application",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 1000000
         },
         "copilotMeter.hardStopAskToContinue": {
           "type": "boolean",
@@ -360,14 +366,6 @@
             "All time"
           ]
         },
-        "copilotMeter.topN": {
-          "type": "integer",
-          "default": 15,
-          "description": "How many sessions, prompts and repositories the \"most expensive\" tables list.",
-          "scope": "application",
-          "minimum": 5,
-          "maximum": 200
-        },
         "copilotMeter.hidePrompts": {
           "type": "boolean",
           "default": false,
@@ -380,10 +378,40 @@
           "description": "Show token usage of Copilot Chat in VS Code (no cost is recorded for it).",
           "scope": "application"
         },
+        "copilotMeter.dbPath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to the Copilot CLI session-store.db (~ is allowed). Empty uses $COPILOT_HOME or ~/.copilot. Only the user setting is read.",
+          "scope": "application"
+        },
+        "copilotMeter.refreshSeconds": {
+          "type": "integer",
+          "default": 30,
+          "description": "How often the status bar re-reads the usage data.",
+          "scope": "application",
+          "minimum": 5,
+          "maximum": 3600
+        },
+        "copilotMeter.hookThrottleSeconds": {
+          "type": "integer",
+          "default": 60,
+          "description": "Minimum time between two budget checks the Copilot CLI hook makes after tool calls.",
+          "scope": "application",
+          "minimum": 5,
+          "maximum": 3600
+        },
+        "copilotMeter.topN": {
+          "type": "integer",
+          "default": 15,
+          "description": "How many sessions, prompts and repositories the \"most expensive\" tables list.",
+          "scope": "application",
+          "minimum": 5,
+          "maximum": 200
+        },
         "copilotMeter.importHistory": {
           "type": "boolean",
           "default": true,
-          "description": "Import Copilot CLI sessions that exist only as events.jsonl, and VS Code Chat requests, into the extension's own history database.",
+          "description": "Import Copilot CLI sessions that exist only as events.jsonl, and VS Code Chat requests, into the extension's own history database. Off deletes that database.",
           "scope": "application"
         },
         "copilotMeter.historyRebuildMinutes": {
@@ -394,11 +422,47 @@
           "minimum": 1,
           "maximum": 1440
         },
-        "copilotMeter.dbPath": {
-          "type": "string",
-          "default": "",
-          "description": "Absolute path to the Copilot CLI session-store.db (~ is allowed). Empty uses $COPILOT_HOME or ~/.copilot. Only the user setting is read.",
-          "scope": "application"
+        "copilotMeter.monthlyBudget": {
+          "type": "number",
+          "default": 1900,
+          "description": "Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Moved automatically.",
+          "scope": "application",
+          "deprecationMessage": "Replaced by copilotMeter.includedCredits (what the plan includes) and copilotMeter.monthlyBudgetUsd (your budget in dollars). Moved automatically."
+        },
+        "copilotMeter.hardStopSessionCredits": {
+          "type": "number",
+          "default": 0,
+          "description": "Replaced by copilotMeter.hardStopSessionUsd (dollars). Moved automatically.",
+          "scope": "application",
+          "deprecationMessage": "Replaced by copilotMeter.hardStopSessionUsd (dollars). Moved automatically."
+        },
+        "copilotMeter.hardStopDailyCredits": {
+          "type": "number",
+          "default": 0,
+          "description": "Replaced by copilotMeter.hardStopDailyUsd (dollars). Moved automatically.",
+          "scope": "application",
+          "deprecationMessage": "Replaced by copilotMeter.hardStopDailyUsd (dollars). Moved automatically."
+        },
+        "copilotMeter.hardStopMonthlyCredits": {
+          "type": "number",
+          "default": 0,
+          "description": "Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Moved automatically.",
+          "scope": "application",
+          "deprecationMessage": "Replaced by copilotMeter.hardStopMonthlyUsd (dollars). Moved automatically."
+        },
+        "copilotMeter.showLiveIndicator": {
+          "type": "boolean",
+          "default": true,
+          "description": "No longer used: with the lamps off, a pulse icon always marks a live session.",
+          "scope": "application",
+          "deprecationMessage": "No longer used: with the lamps off, a pulse icon always marks a live session."
+        },
+        "copilotMeter.statusBarPriority": {
+          "type": "number",
+          "default": 100.11,
+          "description": "No longer used: the item always sits just left of the Language Mode / Copilot icons.",
+          "scope": "application",
+          "deprecationMessage": "No longer used: the item always sits just left of the Language Mode / Copilot icons."
         }
       }
     },
@@ -435,7 +499,7 @@
   },
   "scripts": {
     "package": "bash scripts/package.sh",
-    "check": "node --check extension.js && node --check format.js && node --check status.js && node --check hook-state.js && node --check view.js && node --check usage.js && node --check history.js && node --check settings.js && node --check hook-lifecycle.js && node --check owner-lock.js && node --check bin/cli.js && node --check hook/token-alert.js && bash -n hook/token-alert.sh",
+    "check": "node --check extension.js && node --check format.js && node --check status.js && node --check hook-state.js && node --check view.js && node --check usage.js && node --check history.js && node --check settings.js && node --check settings-migration.js && node --check onboarding.js && node --check quickpick.js && node --check hook-lifecycle.js && node --check owner-lock.js && node --check bin/cli.js && node --check hook/token-alert.js && bash -n hook/token-alert.sh",
     "sync-settings": "node scripts/sync-settings.js",
     "install-hook": "bash scripts/install-hook.sh",
     "vsce:package": "vsce package --target darwin-arm64 && vsce package --target darwin-x64",

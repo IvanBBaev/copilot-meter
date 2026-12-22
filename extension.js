@@ -12,7 +12,10 @@ const path = require('path');
 const fs = require('fs');
 const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
-const { SETTINGS, validateSetting, reconcileSettings } = require('./settings');
+const { ALL_SETTINGS, LEGACY_SETTINGS, validateSetting, reconcileSettings } = require('./settings');
+const { deriveConfig, migrationUpdates } = require('./settings-migration');
+const onboarding = require('./onboarding');
+const quickpick = require('./quickpick');
 const lifecycle = require('./hook-lifecycle');
 const { acquireLock, releaseLock } = require('./owner-lock');
 const { usd, tokens, highestLevel, MONTH_LEVELS, DAY_LEVELS } = require('./format');
@@ -36,13 +39,18 @@ function readConfig() {
   const c = vscode.workspace.getConfiguration('copilotMeter');
   /** @type {Record<string, any>} */
   const values = {};
-  for (const def of SETTINGS) {
+  /** @type {Set<string>} */
+  const userSet = new Set();
+  for (const def of ALL_SETTINGS) {
     const info = c.inspect(def.key);
     const raw = info && info.globalValue !== undefined ? info.globalValue : def.default;
     const checked = validateSetting(def.key, raw);
     values[def.key] = checked.ok ? checked.value : def.default;
+    if (checked.ok && info && info.globalValue !== undefined) userSet.add(def.key);
   }
   reconcileSettings(values);
+  // Budget and hard-stop limits are stored in dollars; the credit values used downstream are derived.
+  deriveConfig(values, userSet, legacyValues(c));
   const fallback = path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
   let db = values.dbPath ? String(values.dbPath) : fallback;
   if (db === '~' || db.startsWith('~/')) db = path.join(os.homedir(), db.slice(1));
@@ -50,6 +58,24 @@ function readConfig() {
   if (!path.isAbsolute(db)) db = fallback;
   return { ...values, dbPathRaw: values.dbPath, dbPath: path.normalize(db) };
 }
+
+/**
+ * User values of the 0.5.x settings that were replaced or dropped.
+ * @param {vscode.WorkspaceConfiguration} c
+ * @returns {Record<string, unknown>}
+ */
+function legacyValues(c) {
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const def of LEGACY_SETTINGS) {
+    const info = c.inspect(def.key);
+    if (info && info.globalValue !== undefined) out[def.key] = info.globalValue;
+  }
+  return out;
+}
+
+/** Fixed position: just left of the Language Mode / Copilot icon group. */
+const STATUS_BAR_PRIORITY = 100.11;
 
 /** @param {unknown} err */
 const errText = (err) => String(err instanceof Error ? err.message : err).split('\n')[0].slice(0, 300);
@@ -63,8 +89,8 @@ function activate(context) {
   }
   const log = vscode.window.createOutputChannel('Copilot Spend Guard', { log: true });
   let cfg = readConfig();
-  let item = createItem();
-  let lamps = createLamps();
+  const item = createItem();
+  const lamps = createLamps();
   /** @type {NodeJS.Timeout | undefined} */
   let timer;
   /** @type {vscode.WebviewPanel | undefined} */
@@ -218,6 +244,125 @@ function activate(context) {
     vscode.window.showInformationMessage(`Copilot Spend Guard: removed the hook from ${paths.hooksDir}.`);
   }
 
+  // Setup, budget, pause and the status bar menu (roadmap 4.1, 4.5). The flows live in
+  // onboarding.js and quickpick.js; these functions only connect them to VS Code.
+
+  /** @returns {import('./onboarding').SetupUi} */
+  function setupUi() {
+    return {
+      pick: (items, options) => vscode.window.showQuickPick(items, { ...options, ignoreFocusOut: true, matchOnDescription: true }),
+      input: (options) => vscode.window.showInputBox({ ...options, ignoreFocusOut: true }),
+    };
+  }
+
+  /** @param {Record<string, any>} updates User settings to write. */
+  async function writeSettings(updates) {
+    const c = vscode.workspace.getConfiguration('copilotMeter');
+    for (const [k, v] of Object.entries(updates)) await c.update(k, v, vscode.ConfigurationTarget.Global);
+  }
+
+  async function setupCommand() {
+    await context.globalState.update(onboarding.SETUP_OFFERED_KEY, true);
+    checkHook();
+    const problem = hookProblem();
+    const result = await onboarding.runSetup(setupUi(), { cfg, hookFix: problem ? problem.fix : '' });
+    if (!result) return;
+    await writeSettings(result.updates);
+    if (result.installHook) await installHookCommand();
+    vscode.window.showInformationMessage(`Copilot Spend Guard: ${result.summary}`);
+  }
+
+  async function setBudgetCommand() {
+    if (!(cfg.usdPerCredit > 0)) {
+      vscode.window.showWarningMessage('Copilot Spend Guard: set a price per AI credit (copilotMeter.usdPerCredit) above 0 before a budget in dollars.');
+      return;
+    }
+    const text = await vscode.window.showInputBox({ ...onboarding.budgetInput(cfg, 'Copilot Spend Guard: monthly budget'), ignoreFocusOut: true });
+    if (text === undefined) return;
+    await writeSettings({ monthlyBudgetUsd: onboarding.parseAmount(text) });
+  }
+
+  /** @param {number} minutes 0 resumes. */
+  async function pauseHardStops(minutes) {
+    const m = Math.min(1440, Math.max(0, Number(minutes) || 0));
+    await setPause(m > 0 ? Math.floor(Date.now() / 1000) + m * 60 : 0);
+    syncHookConfig();
+    await renderSafe();
+    refresh();
+  }
+
+  async function pauseCommand() {
+    if (!cfg.hardStopEnabled) {
+      vscode.window.showInformationMessage('Copilot Spend Guard: hard stops are off, so there is nothing to pause.');
+      return;
+    }
+    const choice = await vscode.window.showQuickPick(quickpick.PAUSE_CHOICES.map((p) => ({ label: p.label, minutes: p.minutes })), { title: 'Copilot Spend Guard: pause hard stops', placeHolder: 'Copilot CLI is not stopped at any limit for' });
+    if (choice) await pauseHardStops(choice.minutes);
+  }
+
+  /** @param {string} id */
+  async function hasCommand(id) {
+    try {
+      return (await vscode.commands.getCommands(true)).includes(id);
+    } catch {
+      return false;
+    }
+  }
+
+  async function quickActionsCommand() {
+    const problem = hookProblem();
+    const items = quickpick.menuItems({
+      cfg,
+      pausedUntil: pausedUntil(),
+      hookFix: problem ? problem.fix : '',
+      hookInstalled: !!hook && hook.state !== 'missing',
+      hasExport: await hasCommand(quickpick.EXPORT_COMMAND),
+    });
+    const choice = await vscode.window.showQuickPick(items, { title: 'Copilot Spend Guard', placeHolder: 'Choose an action' });
+    if (!choice) return;
+    switch (choice.action) {
+      case 'details': return showDetails();
+      case 'pause': return pauseHardStops(choice.minutes || 0);
+      case 'resume': return pauseHardStops(0);
+      case 'hook': return installHookCommand();
+      case 'budget': return setBudgetCommand();
+      case 'setup': return setupCommand();
+      case 'export': return vscode.commands.executeCommand(quickpick.EXPORT_COMMAND);
+      default:
+    }
+  }
+
+  /** Offers the setup once per installation; not to users who already configured a budget or hard stops. */
+  function offerSetup() {
+    if (context.globalState.get(onboarding.SETUP_OFFERED_KEY, false)) return;
+    const c = vscode.workspace.getConfiguration('copilotMeter');
+    const userSet = new Set(onboarding.CONFIGURED_KEYS.filter((k) => {
+      const info = c.inspect(k);
+      return !!info && info.globalValue !== undefined;
+    }));
+    const offer = onboarding.shouldOfferSetup(false, userSet);
+    context.globalState.update(onboarding.SETUP_OFFERED_KEY, true);
+    if (!offer) return;
+    const keep = `Use plan default: ${usd(cfg.includedCredits, cfg)}`;
+    vscode.window.showInformationMessage('Copilot Spend Guard needs one number to be useful: how much Copilot CLI usage per month is OK for you?', 'Set up', keep)
+      .then((/** @type {string|undefined} */ a) => (a === 'Set up' ? setupCommand() : undefined))
+      .then(undefined, (/** @type {unknown} */ err) => logError('Setup failed', err));
+  }
+
+  /** Moves the 0.5.x credit settings to their dollar replacements and clears dropped ones (4.2, 4.8). */
+  async function migrateSettings() {
+    const c = vscode.workspace.getConfiguration('copilotMeter');
+    /** @type {Record<string, unknown>} */
+    const user = {};
+    for (const key of LEGACY_SETTINGS.flatMap((d) => [d.key, d.replacedBy]).filter(Boolean)) {
+      const info = c.inspect(key);
+      if (info && info.globalValue !== undefined) user[key] = info.globalValue;
+    }
+    const updates = migrationUpdates(user, cfg.usdPerCredit);
+    for (const u of updates) await c.update(u.key, u.value, vscode.ConfigurationTarget.Global);
+    if (updates.length) log.info(`Moved settings of an earlier version: ${updates.map((u) => `${u.key}${u.value === undefined ? ' (removed)' : ` = ${u.value}`}`).join(', ')}`);
+  }
+
   /**
    * True when this window owns the history rebuild. The owner renews the lock (heartbeat) on every
    * call; another window takes it over when the owner's process is gone or has not renewed it for
@@ -301,9 +446,9 @@ function activate(context) {
   }
 
   function createItem() {
-    const it = vscode.window.createStatusBarItem('copilotMeter.cost', vscode.StatusBarAlignment.Right, cfg.statusBarPriority);
+    const it = vscode.window.createStatusBarItem('copilotMeter.cost', vscode.StatusBarAlignment.Right, STATUS_BAR_PRIORITY);
     it.name = 'Copilot Spend Guard';
-    it.command = 'copilotMeter.showDetails';
+    it.command = 'copilotMeter.quickActions';
     it.text = '$(sync~spin)';
     it.accessibilityInformation = { label: 'Copilot Spend Guard: loading usage' };
     it.show();
@@ -317,7 +462,7 @@ function activate(context) {
   function createLamps() {
     /** @param {string} id @param {number} offset @param {string} name */
     const lamp = (id, offset, name) => {
-      const it = vscode.window.createStatusBarItem(`copilotMeter.lamp.${id}`, vscode.StatusBarAlignment.Right, cfg.statusBarPriority + offset);
+      const it = vscode.window.createStatusBarItem(`copilotMeter.lamp.${id}`, vscode.StatusBarAlignment.Right, STATUS_BAR_PRIORITY + offset);
       it.name = `Copilot Spend Guard: ${name}`;
       it.command = 'copilotMeter.showDetails';
       return it;
@@ -559,24 +704,19 @@ function activate(context) {
       }
       case 'resetSettings': {
         const ok = await vscode.window.showWarningMessage(
-          'Reset every Copilot Spend Guard setting to its default? This includes budgets, hard-stop limits and the session store path.',
+          'Reset every Copilot Spend Guard setting to its default? This includes budgets, hard-stop limits and the session store path, and turns hard stops off.',
           { modal: true }, 'Reset all');
         if (ok !== 'Reset all') return;
         const c = vscode.workspace.getConfiguration('copilotMeter');
-        for (const def of SETTINGS) await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
+        for (const def of [...ALL_SETTINGS, ...LEGACY_SETTINGS]) await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
         return;
       }
       case 'openSettings':
         vscode.commands.executeCommand('workbench.action.openSettings', '@ext:ivanbbaev.copilot-meter');
         return;
-      case 'pauseHardStops': {
-        const minutes = Math.min(1440, Math.max(0, Number(msg.minutes) || 0));
-        await setPause(minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0);
-        syncHookConfig();
-        await renderSafe();
-        refresh();
+      case 'pauseHardStops':
+        await pauseHardStops(Number(msg.minutes) || 0);
         return;
-      }
       case 'refresh':
         await renderSafe();
         refresh();
@@ -625,18 +765,15 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.removeHook', removeHookCommand),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
     vscode.commands.registerCommand('copilotMeter.showLog', () => log.show(true)),
+    vscode.commands.registerCommand('copilotMeter.quickActions', quickActionsCommand),
+    vscode.commands.registerCommand('copilotMeter.setup', setupCommand),
+    vscode.commands.registerCommand('copilotMeter.setBudget', setBudgetCommand),
+    vscode.commands.registerCommand('copilotMeter.pauseHardStops', pauseCommand),
+    vscode.commands.registerCommand('copilotMeter.resumeHardStops', () => pauseHardStops(0)),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
       const prev = cfg;
       cfg = readConfig();
-      // Priority is fixed at creation, so the item must be recreated to move it.
-      if (cfg.statusBarPriority !== prev.statusBarPriority) {
-        item.dispose();
-        item = createItem();
-        for (const it of Object.values(lamps)) it.dispose();
-        lamps = createLamps();
-        if (lastGood) setItem(lastGood);
-      }
       if (cfg.defaultDetailsPeriod !== prev.defaultDetailsPeriod) panelPeriod = cfg.defaultDetailsPeriod;
       const storeChanged = cfg.dbPath !== prev.dbPath;
       // Values from another store, or from before the budget changed, must not come back on a failure.
@@ -680,6 +817,7 @@ function activate(context) {
   setTimeout(() => rebuildHistory(), 5000);
   syncHookConfig();
   if (!cfg.importHistory) dropHistory();
+  migrateSettings().catch((err) => logError('Could not move the settings of an earlier version', err)).then(offerSetup);
 }
 
 function deactivate() {}

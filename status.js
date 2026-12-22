@@ -95,7 +95,7 @@ function secondPeriod(cfg) {
 function statusText(summary, cfg, live) {
   const by = periodCredits(summary, live);
   const second = secondPeriod(cfg);
-  const pulse = live && cfg.showLiveIndicator && !cfg.statusBarLamps ? '$(pulse) ' : '';
+  const pulse = live && !cfg.statusBarLamps ? '$(pulse) ' : '';
   const main = by[cfg.statusBarPeriod] ?? by.month;
   return `${pulse}${second ? `${usd(by[second] ?? 0, cfg, true)} · ` : ''}${usd(main, cfg, true)}`;
 }
@@ -139,7 +139,7 @@ function tooltipMarkdown(summary, status, cfg, live) {
   const last = summary.lastSession;
   const budget = num(cfg.monthlyBudget);
   const month = num(summary.monthCredits);
-  let md = `**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${int(budget)} credits/month\n\n`;
+  let md = `**Copilot Spend Guard** · budget ${escapeMd(usd(budget, cfg))}/month (${int(budget)} credits) · ${escapeMd(usd(1, cfg))}/credit\n\n`;
   md += '| | Cost | Credits | |\n|---|---:|---:|---|\n';
   md += `| Last hour | ${usd(summary.hourCredits, cfg)} | ${int(summary.hourCredits)} | burn rate per hour |\n`;
   md += `| Today | ${usd(summary.dayCredits, cfg)} | ${int(summary.dayCredits)} | ${int(status.dayPct)}% of ${int(status.dayBudget)}/day |\n`;
@@ -160,7 +160,7 @@ function tooltipMarkdown(summary, status, cfg, live) {
       md += `\n\n$(warning) Context of ${tokens(last.contextTokens)} tokens is above your ${tokens(limit)} warning: every call in this session is expensive.`;
     }
   }
-  md += '\n\n_Click for all metrics_';
+  md += '\n\n_Click for actions and all metrics_';
   return md;
 }
 
