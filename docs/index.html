@@ -390,11 +390,11 @@
     <div class="hero-bottom">
       <p class="lead">A VS Code extension and a Copilot CLI hook that turn AI credits into dollars, right next to the Copilot icon. Budget alerts while you work, optional hard stops at your limit, and a breakdown of exactly where the money goes.</p>
       <div class="cta">
-        <a class="btn primary" href="https://marketplace.visualstudio.com/items?itemName=ivanbbaev.copilot-meter">Install for VS Code</a>
-        <a class="btn" href="#install"><code>npx copilot-meter</code></a>
+        <a class="btn primary" href="https://github.com/IvanBBaev/copilot-meter/releases">Download for VS Code</a>
+        <a class="btn" href="#install">Install the Copilot CLI hook</a>
         <a class="btn" href="https://github.com/IvanBBaev/copilot-meter">View on GitHub</a>
       </div>
-      <p class="note">Free and open source (GPL-3.0). Reads local files only; nothing leaves your machine.</p>
+      <p class="note">Free and open source (GPL-3.0-only). Reads local files only; nothing leaves your machine.</p>
     </div>
   </div>
 </header>
@@ -406,10 +406,10 @@
     <p class="sub">Copilot CLI logs the tokens and AI-credit price of every model call on your machine. Copilot Spend Guard reads that log and keeps the number in front of you.</p>
     <div class="grid3">
       <div class="feat"><div class="tell t-g"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M15 8.6c-.6-.9-1.7-1.4-3-1.4-1.7 0-3 .9-3 2.3 0 3.2 6.2 1.7 6.2 4.9 0 1.4-1.4 2.4-3.2 2.4-1.4 0-2.6-.6-3.2-1.6M12 5.5v1.7M12 16.8v1.7"/></svg></div><h3>Dollars next to the Copilot icon</h3><p>This month, today, the last hour or the live session: pick one or two amounts. Turns yellow and red as you approach your budget.</p></div>
-      <div class="feat"><div class="tell t-a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 22 20H2Z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.3" r=".6" fill="currentColor"/></svg></div><h3>Alerts while you work</h3><p>macOS popups at 50, 75, 90 and 100% of your budget, a heads-up when a session runs on max reasoning effort, and the cost of every session when it ends.</p></div>
-      <div class="feat"><div class="tell t-r"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M8 2.5h8l5.5 5.5v8L16 21.5H8L2.5 16V8Z"/><path d="M7.5 12h9" stroke-linecap="round"/></svg></div><h3>Optional hard stops</h3><p>Set a limit per session, per day or per month. Copilot pauses at the limit and asks whether to continue. Off unless you turn it on.</p></div>
+      <div class="feat"><div class="tell t-a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 22 20H2Z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.3" r=".6" fill="currentColor"/></svg></div><h3>Alerts while you work</h3><p>macOS popups from the Copilot CLI hook at 50, 75, 90 and 100% of your monthly budget and at higher levels after that, a heads-up when a session runs on max reasoning effort, and the cost of every session when it ends.</p></div>
+      <div class="feat"><div class="tell t-r"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M8 2.5h8l5.5 5.5v8L16 21.5H8L2.5 16V8Z"/><path d="M7.5 12h9" stroke-linecap="round"/></svg></div><h3>Optional hard stops</h3><p>Set a limit per session, per day or per billing month. Copilot CLI pauses before its next tool call and asks whether to allow more. Off unless you turn it on.</p></div>
       <div class="feat"><div class="tell t-g"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3 21h18"/><path d="M6 17v-4M10.5 17V7M15 17v-7M19.5 17V4"/></svg></div><h3>Where the money goes</h3><p>Cost by reasoning effort, model, sub-agent vs. your own prompts, cache reads and writes, context size, repository, session and single prompt.</p></div>
-      <div class="feat"><div class="tell t-b"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 6.5V12l3.8 2.4"/></svg></div><h3>Full history</h3><p>Today, 7 days, this month, 30 days or all time, back to your first Copilot CLI session, plus token usage from Copilot Chat in VS Code.</p></div>
+      <div class="feat"><div class="tell t-b"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 6.5V12l3.8 2.4"/></svg></div><h3>Full history</h3><p>Today, 7 days, this month, 30 days or all time, as far back as Copilot CLI has kept sessions on disk, plus token usage from Copilot Chat in VS Code.</p></div>
       <div class="feat"><div class="tell t-a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="butt"><circle cx="12" cy="12" r="7.6" stroke-width="3.6" stroke-dasharray="3.1 2.87"/><circle cx="12" cy="12" r="5.6" stroke-width="2"/><circle cx="12" cy="12" r="2" stroke-width="2"/></svg></div><h3>Settings in one place</h3><p>Budget, billing-cycle start day, colours, thresholds and hard stops from a form inside the extension, shared with the CLI hook.</p></div>
     </div>
   </div>
@@ -424,8 +424,8 @@
       <ol class="shift">
         <li><span class="gear">1</span><div><b>You set a limit</b>AI credits per session, per day or per billing month, and optionally block max reasoning effort.</div></li>
         <li><span class="gear">2</span><div><b>Copilot reaches it</b>The hook holds the next tool call and shows what was spent: session, today, month.</div></li>
-        <li><span class="gear">3</span><div><b>You decide</b>Stop, continue this session, or continue all sessions. No answer within 60 seconds means stop.</div></li>
-        <li><span class="gear">4</span><div><b>It checks in again</b>After you continue, it asks again after every further $1,000, or the amount you choose.</div></li>
+        <li><span class="gear">3</span><div><b>You decide</b>Stop, or allow a little more for the limit that was reached: this session, today or this billing month. No answer within 60 seconds means stop.</div></li>
+        <li><span class="gear">4</span><div><b>It checks in again</b>After you allow more, it asks again after every further $20, or the amount you choose. After Stop, the session waits for your next prompt.</div></li>
       </ol>
     </div>
     <div class="redline-wrap">
@@ -435,12 +435,12 @@
           <div class="warnico">!</div>
           <div>
             <h4>Copilot Spend Guard: hard stop</h4>
-            <p>This session has used 50,000 AI credits ($500.00). Limit: 50,000.</p>
-            <p>Session $500.00 · today $512.40 · month $1,968.10.</p>
-            <p>If you continue, this dialog comes back after another $1,000.00 of usage. No answer in 60 seconds stops Copilot.</p>
+            <p>This session has used 2,013 AI credits ($20.13). Limit: 2,000 ($20.00).</p>
+            <p>Session $20.13 · today $31.40 · month $142.80.</p>
+            <p>Allowing applies to this session only. No answer in 60 seconds stops this session.</p>
           </div>
         </div>
-        <div class="buttons"><span>Continue all sessions</span><span>Continue this session</span><span class="def">Stop</span></div>
+        <div class="buttons"><span class="def">Stop</span><span>Allow $20.00 more in this session</span></div>
       </div>
     </div>
   </div>
@@ -469,20 +469,21 @@
   <div class="wrap">
     <div class="label cap">Get started</div>
     <h2>Install</h2>
-    <p class="sub">Use the extension, the hook, or both. They work on their own and share settings when used together.</p>
+    <p class="sub">Use the extension, the hook, or both. They work on their own and share settings when used together. Requires macOS, GitHub Copilot CLI and the system <code>/usr/bin/sqlite3</code>.</p>
     <div class="install">
       <div class="plate">
         <span class="tag">status bar · details · settings</span>
         <h3>VS Code extension</h3>
-        <p>Search <b>Copilot Spend Guard</b> in the Extensions view, or:</p>
-        <pre><span class="p">$ </span>code --install-extension ivanbbaev.copilot-meter</pre>
+        <p>Download the <code>.vsix</code> for your Mac from <a href="https://github.com/IvanBBaev/copilot-meter/releases">GitHub Releases</a>, then:</p>
+        <pre><span class="p">$ </span>code --install-extension copilot-meter-darwin-arm64-&lt;version&gt;.vsix</pre>
       </div>
       <div class="plate">
         <span class="tag">alerts · hard stops</span>
         <h3>Copilot CLI hook</h3>
-        <p>Install the hook, then check it with <code>/env</code> in a new Copilot CLI session.</p>
-        <pre><span class="p">$ </span>npx copilot-meter install-hook
-<span class="p">$ </span>npx copilot-meter report</pre>
+        <p>Not on npm yet: install it from a clone, then check it with <code>/env</code> in a new Copilot CLI session.</p>
+        <pre><span class="p">$ </span>git clone https://github.com/IvanBBaev/copilot-meter.git
+<span class="p">$ </span>node copilot-meter/bin/cli.js install-hook
+<span class="p">$ </span>node copilot-meter/bin/cli.js report</pre>
       </div>
     </div>
   </div>
@@ -493,10 +494,10 @@
     <div class="label cap">Owner's manual</div>
     <h2>FAQ</h2>
     <div class="faq" style="margin-top:32px">
-      <details><summary>Does it send my data anywhere?</summary><p>No. It reads Copilot's local session store and session logs, and VS Code's local chat history, in read-only mode. There is no network code, no telemetry and no account.</p></details>
-      <details><summary>How accurate are the dollar amounts?</summary><p>Copilot CLI records the AI-credit cost of every call. The extension converts credits at $0.01 each, the published price; the rate is a setting. Always compare with your GitHub billing page, which is the source of truth.</p></details>
+      <details><summary>Does it send my data anywhere?</summary><p>No. It reads Copilot's local session store and session logs, and VS Code's local chat history, in read-only mode, and copies older sessions (including the start of each prompt and the working directory) into its own database on your machine. There is no network code, no telemetry and no account.</p></details>
+      <details><summary>How accurate are the dollar amounts?</summary><p>Copilot CLI records the AI-credit cost of every call. The extension converts credits at $0.01 each by default; the rate is a setting. Always compare with your GitHub billing page, which is the source of truth.</p></details>
       <details><summary>Does it cover Copilot Chat in VS Code, cloud agents and code review?</summary><p>Copilot CLI usage is covered in full. Copilot Chat in VS Code records tokens but not cost, so it is shown separately in tokens. Cloud agents, code review and other clients are not recorded locally and are not included.</p></details>
-      <details><summary>Will a hard stop break my session?</summary><p>No. It holds tool calls and lets you continue from the dialog. If you choose Stop, the agent is told it reached a limit and ends its run; you can raise the limit or pause hard stops for 1, 4 or 24 hours.</p></details>
+      <details><summary>Will a hard stop break my session?</summary><p>It pauses Copilot CLI before the next tool call and asks you. If you choose Stop, or do not answer within 60 seconds, the agent ends its current run; your session stays open and you continue by sending a new prompt. You can also raise the limit or pause hard stops for 1, 4 or 24 hours. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.</p></details>
       <details><summary>Windows or Linux?</summary><p>Not yet. Notifications, the system sqlite3 and the storage paths are macOS ones today.</p></details>
     </div>
   </div>
@@ -532,7 +533,7 @@
 
 <footer>
   <div class="wrap">
-    <div>Copilot Spend Guard · <a href="https://github.com/IvanBBaev/copilot-meter/blob/main/LICENSE">GPL-3.0</a> · <a href="https://github.com/IvanBBaev/copilot-meter">Source</a> · <a href="https://github.com/IvanBBaev/copilot-meter/issues">Issues</a> · <a href="https://github.com/sponsors/IvanBBaev">Sponsor</a> · <a href="https://ko-fi.com/ivanbbaev">Ko-fi</a> · <a href="https://donatr.ee/ivanbbaev/">Donate</a></div>
+    <div>Copilot Spend Guard · <a href="https://github.com/IvanBBaev/copilot-meter/blob/main/LICENSE">GPL-3.0-only</a> · <a href="https://github.com/IvanBBaev/copilot-meter">Source</a> · <a href="https://github.com/IvanBBaev/copilot-meter/issues">Issues</a> · <a href="https://github.com/sponsors/IvanBBaev">Sponsor</a> · <a href="https://ko-fi.com/ivanbbaev">Ko-fi</a> · <a href="https://donatr.ee/ivanbbaev/">Donate</a></div>
     <div>Not affiliated with GitHub or Microsoft. GitHub Copilot is a trademark of GitHub, Inc.</div>
   </div>
 </footer>

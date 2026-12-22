@@ -1,0 +1,80 @@
+name: Bug report
+description: Something does not work as described in the README.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems (for example a way around a hard stop or an injection)
+        go to a private advisory instead: see SECURITY.md.
+
+        **Before pasting anything, remove prompt text, file paths, repository and branch names, and
+        session ids you do not want to make public.** Issues are public.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      multiple: true
+      options:
+        - VS Code extension (status bar, lamps, details view, settings)
+        - Copilot CLI hook (popups, hard stops)
+        - copilot-meter command line
+        - Landing page or docs
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Copilot Spend Guard version
+      description: Extension version from the Extensions view, or `npx copilot-meter --version`.
+      placeholder: 0.5.1
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and chip
+      placeholder: macOS 15.2, Apple silicon
+    validations:
+      required: true
+  - type: input
+    id: vscode
+    attributes:
+      label: VS Code version
+      description: Help > About, if the extension is involved.
+  - type: input
+    id: copilot
+    attributes:
+      label: Copilot CLI version and usage store schema
+      description: |
+        Output of `copilot --version`, and of
+        `sqlite3 -readonly ~/.copilot/session-store.db 'SELECT * FROM schema_version'`.
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of `copilot-meter report`
+      description: |
+        Run `npx copilot-meter report` (plain text, not `--json`: the JSON output contains the start of
+        a prompt and a working directory). Check it for anything private before pasting.
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Hook log (hook problems only)
+      description: |
+        The relevant lines of `~/.copilot/hooks/token-alert/state/alerts.log`. It holds times, credit
+        amounts and session ids; remove the ids if you prefer.
+      render: text
+  - type: textarea
+    id: settings
+    attributes:
+      label: Relevant settings
+      description: The `copilotMeter.*` settings you changed from their defaults.
+      render: json
