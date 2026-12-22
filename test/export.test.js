@@ -229,5 +229,5 @@ test('the monthly report counts VS Code Chat of the cycle, except sessions the C
   assert.equal(await ex.chatInRange(db, history, nov), 8);
   const d = await ex.queryRange(db, '', nov, 15);
   const md = ex.markdownReport(d, { title: 't', label: 'l', range: nov, cfg, includePrompts: false, now: NOW, budget: { budgetCredits: 1900, usedPct: 1, overCredits: 0, chatCredits: 8 } });
-  assert.match(md, /VS Code Chat, counted in the budget \| \$0\.08/);
+  assert.match(md, /Local chat, counted in the budget \| \$0\.08/);
 });

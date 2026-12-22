@@ -369,7 +369,7 @@ function formatSummary(summary, budget) {
     `Forecast    ${u(status.forecastCredits)}  at the current pace`,
   ];
   if (chat.chatMonthCredits > 0 || chat.chatDayCredits > 0) {
-    lines.push(`Today and this month include VS Code Chat, as VS Code last reported it: ${usd(chat.chatDayCredits, budget)} today, ${usd(chat.chatMonthCredits, budget)} this month.`);
+    lines.push(`Today and this month include usage that is not in the Copilot CLI store (Local chats in VS Code, and CLI sessions kept only as logs), as VS Code last reported it: ${usd(chat.chatDayCredits, budget)} today, ${usd(chat.chatMonthCredits, budget)} this month.`);
   }
   const last = summary.lastSession;
   if (last) {
@@ -379,8 +379,9 @@ function formatSummary(summary, budget) {
 }
 
 /**
- * The totals the budget is compared with: Copilot CLI from the store, plus the VS Code Chat spend
- * of today and this month that the extension left in config.env.
+ * The totals the budget is compared with, by the hook's rule: Copilot CLI from the store, plus what
+ * the store does not have of today and this month and the extension left in config.env
+ * (TOKEN_ALERT_CHAT_*): VS Code Chat, and CLI sessions that exist only as events.jsonl.
  * @param {string} db
  * @param {Record<string, number>} values config.env values.
  * @param {CliBudget} budget

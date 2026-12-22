@@ -365,7 +365,7 @@ test('the self-test of a Windows PowerShell hook runs it as Copilot CLI and as V
   assert.equal(JSON.parse(calls[1][2].input).hook_event_name, 'SubagentStop');
   let n = 0;
   const second = lifecycle.selfTest(home, { platform: 'win32', spawn: () => ({ status: n++ }) });
-  assert.match(String(second.error), /exit 1 \(started as VS Code Chat does\)/);
+  assert.match(String(second.error), /exit 1 \(started as a Local agent session does\)/);
 });
 
 test('VS Code Chat takes a command from every registration but "exec"; no entry holds both kinds', () => {
@@ -393,7 +393,7 @@ test('an exec registration of an earlier version is outdated and upgraded', { sk
   const s = status(home);
   assert.equal(s.state, 'outdated');
   assert.equal(s.blocking, false);
-  assert.match(s.reason, /"exec", which VS Code Chat ignores/);
+  assert.match(s.reason, /"exec", which Local agent sessions in VS Code ignore/);
   fs.renameSync(p.script, `${p.script}.bak`);
   assert.equal(status(home).blocking, true, 'its launcher is still checked');
   assert.equal(install(home).ok, true);
@@ -407,10 +407,10 @@ test('Windows: PowerShell 7 decides between a PowerShell and an exec registratio
       assert.equal('powershell' in e, pwsh);
       const now = status(home, { platform: 'win32', pwsh });
       assert.equal(now.state, 'ok', now.reason);
-      assert.equal(/Local agent of VS Code Chat the hook runs only before tool calls/.test(now.reason), !pwsh);
+      assert.equal(/Local agent sessions in VS Code the hook runs only before tool calls/.test(now.reason), !pwsh);
       const changed = status(home, { platform: 'win32', pwsh: !pwsh });
       assert.equal(changed.state, 'outdated');
-      assert.match(changed.reason, pwsh ? /can block every tool call/ : /VS Code Chat ignores/);
+      assert.match(changed.reason, pwsh ? /can block every tool call/ : /Local agent sessions in VS Code ignore/);
     }, pwsh);
   }
 });
@@ -426,7 +426,8 @@ test('Windows without PowerShell 7: a second preToolUse entry that only the Loca
     }
     const only = exec.preToolUse[1];
     // Copilot CLI refuses "exec" next to a shell key, and runs a "windows" command itself.
-    assert.deepEqual(only, { type: 'command', matcher: lifecycle.VSCODE_ONLY, powershell: shell.preToolUse[0].powershell, timeoutSec: 120 });
+    assert.deepEqual(only, { type: 'command', matcher: lifecycle.VSCODE_ONLY, powershell: `$env:TOKEN_ALERT_CHAT_STOP_EXPIRES = '1'; ${shell.preToolUse[0].powershell}`, timeoutSec: 120 });
+    assert.equal(JSON.stringify([exec, shell]).split('TOKEN_ALERT_CHAT_STOP_EXPIRES').length, 2, 'HS-3: in no other command, so a Stop elsewhere waits for the next prompt');
     assert.equal(lifecycle.vscodeCommand(only, 'win32'), only.powershell);
     assert.doesNotMatch(only.powershell, /&&|\|\||\?\?|\?\./, 'no syntax that Windows PowerShell 5.1 lacks');
     // Copilot CLI matches the whole name of a tool.
@@ -446,6 +447,11 @@ test('Windows without PowerShell 7: an exec registration without the second entr
     fs.writeFileSync(p.json, JSON.stringify(reg));
     assert.deepEqual([win().state, win().blocking], ['outdated', false]);
     again();
+    const old = JSON.parse(fs.readFileSync(p.json, 'utf8'));
+    old.hooks.preToolUse[1].powershell = old.hooks.preToolUse[1].powershell.replace(/^\$env:TOKEN_ALERT_CHAT_STOP_EXPIRES = '1'; /, '');
+    fs.writeFileSync(p.json, JSON.stringify(old));
+    assert.equal(win().state, 'outdated', 'HS-3: the entry of an earlier version, where a Stop in chat never ends');
+    again();
     assert.equal(win().state, 'ok', win().reason);
 
     /** @type {any[][]} */
@@ -454,7 +460,7 @@ test('Windows without PowerShell 7: an exec registration without the second entr
     assert.deepEqual(calls.map((c) => path.win32.basename(c[0])), ['cmd.exe', 'powershell.exe']);
     assert.match(calls[1][1].at(-1), /token-alert\.cmd' subagentStop; exit 0$/, 'not preToolUse, which could deny or alert');
     let n = 0;
-    assert.match(String(lifecycle.selfTest(home, { platform: 'win32', spawn: () => ({ status: n++ }) }).error), /exit 1 \(started as VS Code Chat does\)/);
+    assert.match(String(lifecycle.selfTest(home, { platform: 'win32', spawn: () => ({ status: n++ }) }).error), /exit 1 \(started as a Local agent session does\)/);
   });
 });
 
@@ -893,7 +899,7 @@ test('the registered command runs the Node.js hook; SIGTERM reaches it through t
   await waitFor(() => h.dialogs() > 0, 'the dialog to open');
   run.child.kill('SIGTERM');
   const done = await run.done;
-  assert.match(done.stdout, /The user chose Stop/);
+  assert.match(done.stdout, /Nobody answered the confirmation question in time/);
   assert.equal(fs.existsSync(path.join(h.state, 'ask-day.lock')), false);
 });
 

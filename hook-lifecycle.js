@@ -37,7 +37,7 @@
  * Copilot CLI denies every tool call when the command fails, and the recorded runtime can
  * disappear. For the same reason Windows without PowerShell 7, which Copilot CLI starts for
  * "powershell", keeps an "exec" entry (cmd.exe and token-alert.cmd), and preToolUse has a second,
- * "powershell" entry for VS Code's Local agent alone: see VSCODE_ONLY.
+ * "powershell" entry for VS Code's Local agent alone: see VSCODE_ONLY and CHAT_STOP_EXPIRES.
  */
 
 const fs = require('fs');
@@ -410,6 +410,12 @@ function system32(...parts) {
  * CLI 1.0.125 takes "windows" as a command of its own, and 1.0.67 does not know it.
  */
 const VSCODE_ONLY = 'token-alert-vscode-local-agent-only';
+/**
+ * Set by that entry's command. The Local agent has no userPromptSubmitted command in such a
+ * registration, so a new prompt cannot lift a Stop chosen in chat: the hook lets it end after a few
+ * minutes instead (stopHeld in token-alert.js).
+ */
+const CHAT_STOP_EXPIRES = "$env:TOKEN_ALERT_CHAT_STOP_EXPIRES = '1'; ";
 
 /** Whether PowerShell 7, which Copilot CLI starts for a "powershell" hook, is on PATH. */
 function hasPwsh() {
@@ -491,7 +497,7 @@ function buildRegistration(o) {
         : { type: 'command', exec: BASH, args: [bashScript, event] };
     }
     hooks[event] = [{ ...entry, timeoutSec }];
-    if (win && o.format === 'exec' && event === 'preToolUse') hooks[event].push({ type: 'command', matcher: VSCODE_ONLY, powershell, timeoutSec });
+    if (win && o.format === 'exec' && event === 'preToolUse') hooks[event].push({ type: 'command', matcher: VSCODE_ONLY, powershell: CHAT_STOP_EXPIRES + powershell, timeoutSec });
   }
   return { version: 1, hooks };
 }
@@ -668,7 +674,7 @@ function hookStatus(opts) {
     return result('outdated', `${p.json} registers a PowerShell command, but PowerShell 7 (pwsh.exe) was not found; without it Copilot CLI can block every tool call. Install PowerShell 7, or install the hook again.`);
   }
   if (!shell && pwsh && Object.values(registered.hooks || {}).flat().some((/** @type {any} */ e) => e && typeof e.exec === 'string')) {
-    return result('outdated', `${p.json} registers the hook with "exec", which VS Code Chat ignores: there the hook runs before tool calls at most, or not at all. Install the hook again.`);
+    return result('outdated', `${p.json} registers the hook with "exec", which Local agent sessions in VS Code ignore: there the hook runs before tool calls at most, or not at all. Install the hook again.`);
   }
   if (!shell && !(win && matches('exec'))) {
     return result('outdated', `${p.json} does not match the hook registration this extension writes.`);
@@ -697,7 +703,7 @@ function hookStatus(opts) {
 }
 
 /** The limit of an "exec" registration. */
-const NO_PWSH = 'PowerShell 7 (pwsh.exe) was not found, so in the Local agent of VS Code Chat the hook runs only before tool calls (hard stops work); for the other events install PowerShell 7 and then the hook again.';
+const NO_PWSH = 'PowerShell 7 (pwsh.exe) was not found, so in Local agent sessions in VS Code the hook runs only before tool calls (hard stops work); for the other events install PowerShell 7 and then the hook again.';
 
 /** What to do about a home inside WSL. */
 const WSL_HINT = 'This Copilot CLI home is inside WSL, where the hook cannot be installed from Windows: run `copilot-meter install-hook` inside WSL.';
@@ -795,7 +801,7 @@ function selfTest(copilotHome, o = {}) {
       ? { file: system32('WindowsPowerShell', 'v1.0', 'powershell.exe'), args: ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-Command', command] }
       : { file: '/bin/sh', args: ['-c', command] }),
     input: JSON.stringify({ timestamp: new Date().toISOString(), hook_event_name: 'SubagentStop', session_id: 'self-test', cwd: copilotHome }),
-    as: ' (started as VS Code Chat does)',
+    as: ' (started as a Local agent session does)',
   });
   if (typeof e.exec === 'string') {
     runs.push({ file: e.exec, args: Array.isArray(e.args) ? e.args : [], input: cliPayload, as: '' });

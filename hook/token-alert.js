@@ -60,9 +60,11 @@ const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
 const HARD_CACHE_SEC = 15; // preToolUse runs before every tool call
 const HOOK_BUDGET_SEC = 110; // preToolUse timeoutSec in token-alert.json is 120
+const CHAT_STOP_SEC = 300; // how long a Stop holds in a chat whose prompts the hook never sees (see stopHeld)
 const MONTH_LEVELS = [50, 75, 90, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
 const DAY_LEVELS = [100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000];
 const AGENT_LOOKUP_ROWS = 20000; // a sub-agent without a map file is looked up in this many recent rows
+const UNANSWERED = 'unanswered\n'; // content of stopped-<sid> when nobody answered (empty: the user chose Stop)
 const LOCK_HEARTBEAT_MS = 2000; // the owner of a dialog lock renews it this often
 const LOCK_STALE_MS = 15000; // a dialog lock not renewed for this long is abandoned, whatever its pid
 // Written only by the test harness into its scratch hook folder; the installer removes it.
@@ -265,7 +267,7 @@ const pango = (/** @type {string} */ s) => s.replace(/&/g, '&amp;').replace(/</g
 
 /**
  * @typedef {{ file: string, args: string[], env?: Record<string, string> }} Command
- * @typedef {'allow'|'stop'|'failed'} Answer
+ * @typedef {'allow'|'stop'|'unanswered'|'failed'} Answer
  * @typedef {{ osascript?: string, powershell?: string, zenity?: string, kdialog?: string, notifySend?: string }} Tools
  */
 
@@ -307,7 +309,7 @@ function uiCommands(platform, tools) {
     },
     /**
      * The hard-stop dialog: Stop (default) or Allow. `answer` maps the dialog's output to the choice;
-     * an unanswered dialog is Stop. Output or an exit code the program never gives for an answer means
+     * `unanswered` blocks like Stop but is not reported as the user's choice. Output or an exit code the program never gives for an answer means
      * it did not run (PowerShell in Constrained Language Mode, no desktop session): `failed`, which
      * blocks the call but is not a choice the user made.
      * @param {{ title: string, message: string, allowLabel: string, timeoutSec: number }} o
@@ -322,7 +324,8 @@ function uiCommands(platform, tools) {
           args: ['-e', osaDialog(o.timeoutSec), o.title, o.message, o.allowLabel],
           answer: (out) => {
             if (!/button returned:|gave up:true/.test(out)) return 'failed';
-            return /button returned:Allow/.test(out) && !/gave up:true/.test(out) ? 'allow' : 'stop';
+            if (/gave up:true/.test(out)) return 'unanswered';
+            return /button returned:Allow/.test(out) ? 'allow' : 'stop';
           },
         };
       }
@@ -335,7 +338,7 @@ function uiCommands(platform, tools) {
           file: tools.powershell,
           args: [...PS_ARGS, PS_POPUP],
           env: { SPEND_GUARD_KIND: 'dialog', SPEND_GUARD_TITLE: o.title, SPEND_GUARD_TEXT: text, SPEND_GUARD_TIMEOUT: timeout, SPEND_GUARD_FLAGS: String(4 + 48 + 256 + 4096) },
-          answer: (out) => (out.trim() === '6' ? 'allow' : ['7', '-1'].includes(out.trim()) ? 'stop' : 'failed'),
+          answer: (out) => (/** @type {Record<string, Answer>} */ ({ 6: 'allow', 7: 'stop', '-1': 'unanswered' })[out.trim()] || 'failed'),
         };
       }
       if (tools.zenity) {
@@ -344,7 +347,7 @@ function uiCommands(platform, tools) {
           // Without --default-cancel Enter would press Allow.
           args: ['--question', '--default-cancel', '--no-markup', '--title', o.title, '--text', o.message, '--ok-label', o.allowLabel, '--cancel-label', 'Stop', '--timeout', timeout],
           // 1 Stop or closed, 5 timed out.
-          answer: (_out, code) => (code === 0 ? 'allow' : code === 1 || code === 5 ? 'stop' : 'failed'),
+          answer: (_out, code) => (code === 0 ? 'allow' : code === 1 ? 'stop' : code === 5 ? 'unanswered' : 'failed'),
         };
       }
       if (tools.kdialog) {
@@ -501,9 +504,9 @@ function writeAtomic(/** @type {string} */ file, /** @type {string} */ text) {
     }
   }
 }
-function touch(/** @type {string} */ file) {
+function touch(/** @type {string} */ file, text = '') {
   try {
-    fs.writeFileSync(file, '');
+    fs.writeFileSync(file, text);
   } catch {
     // ignore
   }
@@ -841,8 +844,10 @@ class Hook {
     this.exitCode = 0;
     /** sessionId of the payload: a session id, or a sub-agent's agent id. */
     this.raw = '';
-    /** agentId of the payload (subagentStart / subagentStop / userPromptSubmitted). */
+    /** agentId of the payload: the new sub-agent on subagentStart, the caller itself on its tool calls. */
     this.agentField = '';
+    /** parentAgentId of the payload: the agent, or for a direct sub-agent the session, that started agentField. */
+    this.parentField = '';
     /**
      * Who sent the payload: 'cli', 'chat' (VS Code Chat's field names), or '' when it is unreadable.
      * @type {''|'cli'|'chat'}
@@ -855,6 +860,8 @@ class Hook {
     /** The session the call belongs to, and the sub-agent id when it comes from one. */
     this.sessionId = '';
     this.agentId = '';
+    /** The agents between the caller and sessionId, the caller first. @type {string[]} */
+    this.lineage = [];
   }
 
   get ui() {
@@ -910,6 +917,7 @@ class Hook {
   readPayload() {
     this.raw = '';
     this.agentField = '';
+    this.parentField = '';
     this.cwd = '';
     this.host = '';
     if (this.event === 'report' || this.event === 'popup') return;
@@ -934,6 +942,7 @@ class Hook {
     this.host = typeof o.hook_event_name === 'string' && (o.sessionId ?? null) === null ? 'chat' : 'cli';
     this.raw = id(o.sessionId ?? o.session_id);
     this.agentField = id(o.agentId ?? o.agent_id);
+    this.parentField = id(o.parentAgentId ?? o.parent_agent_id);
     if (typeof o.cwd === 'string' && o.cwd.length <= 4096) this.cwd = o.cwd;
   }
 
@@ -943,7 +952,10 @@ class Hook {
     switch (this.event) {
       case 'subagentStart':
         // Sub-agent tool calls carry the agent id as sessionId; remember which session it belongs to.
-        if (agent && raw && agent !== raw) writeAtomic(path.join(state, `agent-${agent}`), `${raw}\n`);
+        // For a sub-agent of a sub-agent, sessionId here is an internal id that is neither the session
+        // nor the parent (seen in runtime 1.0.125); parentAgentId is right at every depth.
+        if (agent && this.parentField && this.parentField !== agent) this.saveParent(agent, this.follow(this.parentField, [agent]).top, this.parentField);
+        else if (agent && raw && agent !== raw) writeAtomic(path.join(state, `agent-${agent}`), `${raw}\n`);
         return true;
       case 'subagentStop':
         if (agent) rm(path.join(state, `agent-${agent}`), path.join(state, `hard-${agent}`));
@@ -966,16 +978,94 @@ class Hook {
     }
   }
 
-  /** Resolves a sub-agent id to its session from the map written on subagentStart. */
+  /**
+   * state/agent-<id>: line 1 is the session of a sub-agent, or the nearest ancestor known when it was
+   * written; line 2 is the parentAgentId it was derived from. Without line 2 it comes from an earlier
+   * version or a runtime without parentAgentId, and is wrong for a sub-agent of a sub-agent.
+   * @param {string} id
+   */
+  readParent(id) {
+    const [top, via] = readText(path.join(this.state, `agent-${id}`)).split('\n').map((l) => l.trim());
+    return { top: ID_RE.test(top) ? top : '', via: via && ID_RE.test(via) ? via : '' };
+  }
+  /** @param {string} id @param {string} top @param {string} via */
+  saveParent(id, top, via) {
+    const old = this.readParent(id);
+    if (old.top !== top || old.via !== via) writeAtomic(path.join(this.state, `agent-${id}`), `${top}\n${via}\n`);
+  }
+  /**
+   * Follows the map from `start` to the last ancestor it knows. A cycle ends at `start`.
+   * @param {string} start @param {string[]} below The agents below it.
+   */
+  follow(start, below) {
+    const lineage = [...below];
+    let top = start;
+    for (;;) {
+      if (lineage.includes(top)) return { top: start, lineage };
+      const next = this.readParent(top).top;
+      if (!next) return { top, lineage };
+      lineage.push(top);
+      top = next;
+    }
+  }
+  /** parentAgentId of a sub-agent's own call, or ''. */
+  ownParent() {
+    return this.raw && this.agentField === this.raw && this.parentField !== this.raw ? this.parentField : '';
+  }
+
+  /** Resolves a sub-agent id to its session from the payload's parentAgentId and the map. */
   resolveFromMap() {
     this.sessionId = this.raw;
     this.agentId = '';
+    this.lineage = [];
     if (!this.raw) return;
-    const parent = readText(path.join(this.state, `agent-${this.raw}`)).split('\n')[0].trim();
-    if (ID_RE.test(parent) && parent !== this.raw) {
-      this.sessionId = parent;
-      this.agentId = this.raw;
+    const own = this.readParent(this.raw);
+    const parent = this.ownParent();
+    // The map can know more than the payload (an ancestor that has ended is no longer in it), but
+    // only when it was derived from this parent.
+    const start = parent && own.via !== parent ? parent : own.top;
+    if (!start || start === this.raw) return;
+    const r = this.follow(start, [this.raw]);
+    this.sessionId = r.top;
+    this.agentId = this.raw;
+    this.lineage = r.lineage;
+  }
+
+  /**
+   * Checks the session found by resolveFromMap against the store. One the store does not know can
+   * be a parent that nothing mapped or a wrong entry of an earlier version: then the path from
+   * parentAgentId is tried, and then the calls the store has of this sub-agent and its ancestors,
+   * whose rows carry the session at every depth. Never a guess from the folder: a sub-agent of an
+   * unknown parent keeps that parent, and only the day and month limits can apply to it.
+   * @param {Store} store @param {number} maxId
+   */
+  confirmSession(store, maxId) {
+    const known = (/** @type {string} */ id) => store.hasSession(id) || store.isSession(id);
+    const parent = this.ownParent();
+    let found = known(this.sessionId) ? this.sessionId : '';
+    if (!found) {
+      const agents = [...this.lineage];
+      if (parent) {
+        const r = this.follow(parent, [this.raw]);
+        if (known(r.top)) found = r.top;
+        for (const a of [...r.lineage, r.top]) if (!agents.includes(a)) agents.push(a);
+      }
+      for (const a of agents) {
+        if (found) break;
+        const s = store.sessionOfAgent(a, maxId);
+        if (ID_RE.test(s) && s !== this.raw) found = s;
+      }
     }
+    if (found) {
+      this.sessionId = found;
+      if (parent) this.saveParent(this.raw, found, parent);
+      else if (this.readParent(this.raw).top !== found) writeAtomic(path.join(this.state, `agent-${this.raw}`), `${found}\n`);
+      return;
+    }
+    const marker = path.join(this.state, `unknown-${this.raw}`);
+    if (this.event !== 'preToolUse' || this.chat || exists(marker)) return;
+    touch(marker);
+    this.log(`sub-agent ${this.raw}: the store has no session for it or for its parent ${this.sessionId}; only the day and month limits apply until it does`);
   }
 
   /**
@@ -1075,6 +1165,7 @@ class Hook {
       }
       const maxId = store.maxId();
       const t = store.totals(maxId, p);
+      if (this.agentId) this.confirmSession(store, maxId);
       // A sub-agent id with no map file is looked up once among recent rows and remembered.
       if (this.raw && !this.agentId && !exists(path.join(this.state, `sess-${this.raw}.json`)) && !store.hasSession(this.raw)) {
         const parent = store.sessionOfAgent(this.raw, maxId);
@@ -1082,7 +1173,7 @@ class Hook {
           this.sessionId = parent;
           this.agentId = this.raw;
           writeAtomic(path.join(this.state, `agent-${this.raw}`), `${parent}\n`);
-        } else if (this.event === 'preToolUse' && !this.chat && !store.isSession(this.raw)) {
+        } else if (this.event === 'preToolUse' && !this.chat && !this.parentField && !store.isSession(this.raw)) {
           unknown = !this.placeUnknown(store, maxId);
         }
       }
@@ -1202,8 +1293,8 @@ class Hook {
   /**
    * Asks the hard-stop question in VS Code: writes state/vscode-ask-<id>.json and polls for
    * state/vscode-answer-<id>.json, {"id","answer":"stop"|"allow"}, until the question expires.
-   * Anything but a valid answer is ignored, so an unanswered or wrongly answered question is Stop,
-   * like the system dialog. `gone`: VS Code was closed meanwhile. The caller removes both files.
+   * Anything but a valid answer is ignored, so a wrongly answered question ends as unanswered,
+   * like a system dialog that times out. `gone`: VS Code was closed meanwhile. The caller removes both files.
    * @param {string} id @param {string} text @param {string} allow The Allow button's label.
    * @returns {Promise<Answer|'gone'>}
    */
@@ -1227,13 +1318,38 @@ class Hook {
         // malformed
       }
       if (o && typeof o === 'object' && o.id === id && (o.answer === 'allow' || o.answer === 'stop')) return o.answer;
-      if (over) return 'stop';
+      if (over) return 'unanswered';
       // One unreadable heartbeat may be a write in progress; two in a row are not.
       const alive = this.vscodeAlive();
       missed = alive === 'unreadable' ? missed + 1 : 0;
       if (alive === 'no' || missed >= 2) return 'gone';
       await sleep(ASK_POLL_MS);
     }
+  }
+
+  /**
+   * Whether a Stop recorded in this file still holds. It does until the next prompt removes it, with
+   * one exception: on Windows without PowerShell 7 the registration cannot give VS Code's Local agent
+   * a userPromptSubmitted command, so nothing would ever remove a chat's Stop. The command it does
+   * get sets TOKEN_ALERT_CHAT_STOP_EXPIRES (hook-lifecycle.js), and there a Stop ends after
+   * CHAT_STOP_SEC: the next call over the limit asks again. token-alert.sh never runs on Windows and
+   * has no such rule.
+   * @param {string} file
+   */
+  stopHeld(file) {
+    if (!exists(file)) return false;
+    if (!this.chatStopExpires()) return true;
+    try {
+      if (Math.abs(Date.now() - fs.lstatSync(file).mtimeMs) < CHAT_STOP_SEC * 1000) return true;
+    } catch {
+      return exists(file);
+    }
+    rm(file);
+    this.log(`hard stop: the Stop in chat ${this.raw || '(no id)'} ended after ${CHAT_STOP_SEC / 60} minutes; the hook does not see new prompts there`);
+    return false;
+  }
+  chatStopExpires() {
+    return this.host === 'chat' && process.env.TOKEN_ALERT_CHAT_STOP_EXPIRES === '1';
   }
 
   /** @param {NonNullable<ReturnType<Hook['query']>>} u */
@@ -1291,11 +1407,18 @@ class Hook {
       this.writeCache(text, seconds);
       this.deny(text);
     };
-    const msgStopped = `${TITLE} hard stop: ${reason} The user chose Stop. Do not retry; stop working and tell the user.`;
     const msgBusy = `${TITLE} hard stop: ${reason} A confirmation dialog is open. Stop working and tell the user.`;
+    const msgNoTime = `${TITLE} hard stop: ${reason} There was no time left to ask the user during this call. Stop working and tell the user.`;
+    // stopped-<sid> is empty when the user chose Stop and holds UNANSWERED when nobody answered. Both
+    // block alike; only the words differ.
+    const denyStopped = () => {
+      const who = readText(stopped).startsWith(UNANSWERED) ? 'Nobody answered the confirmation question in time.' : 'The user chose Stop.';
+      const again = this.chatStopExpires() ? ` The user can be asked again ${CHAT_STOP_SEC / 60} minutes later.` : '';
+      return denyFor(`${TITLE} hard stop: ${reason} ${who} Do not retry; stop working and tell the user.${again}`, HARD_CACHE_SEC);
+    };
 
     // A Stop holds until the user sends the next prompt in this session (or the limit no longer applies).
-    if (exists(stopped)) return denyFor(msgStopped, HARD_CACHE_SEC);
+    if (this.stopHeld(stopped)) return denyStopped();
 
     const stepCr = cfg.repeat;
     const forever = !(stepCr > 0);
@@ -1375,7 +1498,7 @@ class Hook {
         // the open question counts as Stop for its session, as onSignal below records it.
         const dead = lockOwner(stale);
         if (dead && dead.sid && dead.sid !== 'none' && !pidAlive(dead.pid)) {
-          touch(path.join(state, `stopped-${dead.sid}`));
+          touch(path.join(state, `stopped-${dead.sid}`), UNANSWERED);
           this.log(`hard stop: the hook that asked in session ${dead.sid} was ended before an answer; recorded as Stop`);
         }
         rm(stale);
@@ -1396,7 +1519,7 @@ class Hook {
     const allowNow = () => this.writeCache('', HARD_CACHE_SEC);
     if (!owned) {
       if (allowed(scope)) return allowNow();
-      if (exists(stopped)) return denyFor(msgStopped, HARD_CACHE_SEC);
+      if (this.stopHeld(stopped)) return denyStopped();
       return denyFor(msgBusy, 5);
     }
 
@@ -1421,8 +1544,8 @@ class Hook {
     // ends the process without running this; the next hook to take the lock records the Stop.
     const onSignal = () => {
       release();
-      touch(stopped);
-      this.deny(msgStopped);
+      touch(stopped, UNANSWERED);
+      denyStopped();
       writeOut(1, this.out);
       process.exit(0);
     };
@@ -1440,9 +1563,9 @@ class Hook {
     try {
       // Re-check with the lock held: the dialog that just closed may have answered for this scope.
       if (allowed(scope)) return allowNow();
-      if (exists(stopped)) return denyFor(msgStopped, HARD_CACHE_SEC);
+      if (this.stopHeld(stopped)) return denyStopped();
       // Not enough time left before Copilot CLI's hook timeout to show a full dialog.
-      if (!(HOOK_BUDGET_SEC - this.elapsed() > cfg.askTimeout)) return denyFor(msgBusy, 5);
+      if (!(HOOK_BUDGET_SEC - this.elapsed() > cfg.askTimeout)) return denyFor(msgNoTime, 5);
 
       if (inVsCode && this.vscodeAlive() !== 'yes') return blockNoVsCode();
 
@@ -1465,7 +1588,7 @@ class Hook {
           } catch {
             // ignore
           }
-          finish('stop');
+          finish('unanswered');
         }, (cfg.askTimeout + 5) * 1000);
         try {
           child = spawnCommand(dialog, { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -1506,9 +1629,9 @@ class Hook {
         this.log(`hard stop: the dialog could not be shown (${failure}); blocking without asking (${scope}, session ${sid})`);
         return blockUnasked('The confirmation dialog could not be shown. ');
       }
-      touch(stopped);
-      this.log(`hard stop: stopped (${scope}, session ${sid})`);
-      return denyFor(msgStopped, HARD_CACHE_SEC);
+      touch(stopped, answer === 'unanswered' ? UNANSWERED : '');
+      this.log(`hard stop: ${answer === 'unanswered' ? 'no answer, ' : ''}stopped (${scope}, session ${sid})`);
+      return denyStopped();
     } finally {
       for (const s of signals) process.removeListener(s, onSignal);
       process.removeListener('exit', release);
@@ -1603,7 +1726,7 @@ class Hook {
 
   /** sessionEnd: drop the session's state. */
   endSession() {
-    if (this.event !== 'sessionEnd' || !this.sessionId) return;
+    if (this.event !== 'sessionEnd' || !this.sessionId || this.agentId) return;
     const s = this.sessionId;
     const f = (/** @type {string} */ n) => path.join(this.state, n);
     rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));

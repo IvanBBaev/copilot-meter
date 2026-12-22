@@ -370,13 +370,16 @@ dialog_program() {
 read -r -d '' PARSE_SQL <<'SQL'
 '),
 j(j) AS (SELECT CASE WHEN json_valid(x) AND json_type(x) = 'object' THEN x END FROM p),
-v(sid, aid, cwd, host) AS (SELECT
+v(sid, aid, pid, cwd, host) AS (SELECT
   CASE WHEN COALESCE(json_type(j, '$.sessionId'), 'null') <> 'null'
        THEN CASE WHEN json_type(j, '$.sessionId') = 'text' THEN json_extract(j, '$.sessionId') END
        WHEN json_type(j, '$.session_id') = 'text' THEN json_extract(j, '$.session_id') END,
   CASE WHEN COALESCE(json_type(j, '$.agentId'), 'null') <> 'null'
        THEN CASE WHEN json_type(j, '$.agentId') = 'text' THEN json_extract(j, '$.agentId') END
        WHEN json_type(j, '$.agent_id') = 'text' THEN json_extract(j, '$.agent_id') END,
+  CASE WHEN COALESCE(json_type(j, '$.parentAgentId'), 'null') <> 'null'
+       THEN CASE WHEN json_type(j, '$.parentAgentId') = 'text' THEN json_extract(j, '$.parentAgentId') END
+       WHEN json_type(j, '$.parent_agent_id') = 'text' THEN json_extract(j, '$.parent_agent_id') END,
   CASE WHEN json_type(j, '$.cwd') = 'text' AND length(json_extract(j, '$.cwd')) <= 4096 THEN json_extract(j, '$.cwd') END,
   CASE WHEN j IS NULL THEN ''
        WHEN json_type(j, '$.hook_event_name') = 'text' AND COALESCE(json_type(j, '$.sessionId'), 'null') = 'null' THEN 'chat'
@@ -385,6 +388,7 @@ v(sid, aid, cwd, host) AS (SELECT
 SELECT
   CASE WHEN sid GLOB '*[^A-Za-z0-9-]*' OR length(sid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(sid, '') END,
   CASE WHEN aid GLOB '*[^A-Za-z0-9-]*' OR length(aid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(aid, '') END,
+  CASE WHEN pid GLOB '*[^A-Za-z0-9-]*' OR length(pid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(pid, '') END,
   COALESCE(hex(cwd), ''),
   host
 FROM v;
@@ -395,7 +399,8 @@ case "$EVENT" in
   *) [ -n "$PAYLOAD_READ" ] || [ -t 0 ] || payload="$(cat 2>/dev/null)" ;;
 esac
 raw_id=""
-agent_field=""
+agent_field=""    # agentId: the new sub-agent on subagentStart, the caller itself on its tool calls
+parent_field=""   # parentAgentId: the agent, or for a direct sub-agent the session, that started it
 cwd_hex=""
 host=""   # who sent the payload: cli, chat (VS Code Chat's field names), or empty when it is unreadable
 chat=0    # 1: a VS Code Chat session, after looking in the store: no session numbers exist for it
@@ -403,9 +408,10 @@ if [ -n "$payload" ] && [ -x "$SQLITE" ]; then
   q="'"
   parsed="$( { printf '%s' "WITH p(x) AS (SELECT '"; printf '%s' "${payload//$q/$q$q}"; printf '%s\n' "$PARSE_SQL"; } \
     | "$SQLITE" -safe -batch -noheader -list -separator '|' :memory: 2>/dev/null)"
-  IFS='|' read -r raw_id agent_field cwd_hex host <<< "$parsed"
+  IFS='|' read -r raw_id agent_field parent_field cwd_hex host <<< "$parsed"
   [[ "$raw_id" =~ $ID_RE ]] || raw_id=""
   [[ "$agent_field" =~ $ID_RE ]] || agent_field=""
+  [[ "$parent_field" =~ $ID_RE ]] || parent_field=""
   [[ "$cwd_hex" =~ ^[0-9A-F]*$ ]] && [ ${#cwd_hex} -le 32768 ] || cwd_hex=""
   case "$host" in cli|chat) ;; *) host="" ;; esac
 fi
@@ -434,11 +440,43 @@ lock_stale() { # LOCK
   (( $(date +%s) - t > LOCK_STALE_SEC ))
 }
 
+# state/agent-<id>: line 1 is the session of a sub-agent, or the nearest ancestor known when it was
+# written; line 2 is the parentAgentId it was derived from. Without line 2 it comes from an earlier
+# version or a runtime without parentAgentId, and is wrong for a sub-agent of a sub-agent.
+read_parent() { # ID: sets parent_top and parent_via
+  parent_top=""; parent_via=""
+  [ -r "$STATE_DIR/agent-$1" ] && { read -r parent_top; read -r parent_via; } < "$STATE_DIR/agent-$1"
+  [[ "$parent_top" =~ $ID_RE ]] || parent_top=""
+  [[ "$parent_via" =~ $ID_RE ]] || parent_via=""
+}
+save_parent() { # ID TOP VIA (may be empty)
+  read_parent "$1"
+  [ "$parent_top" = "$2" ] && [ "$parent_via" = "$3" ] && return 0
+  write_state "$STATE_DIR/agent-$1" "$2${3:+$'\n'$3}"
+}
+# Follows the map from START to the last ancestor it knows; a cycle ends at START. Sets top, and
+# lineage: the agents below it, BELOW first, with a space around each.
+follow() { # START BELOW
+  top="$1"; lineage=" $2 "
+  while :; do
+    case "$lineage" in *" $top "*) top="$1"; return 0 ;; esac
+    read_parent "$top"
+    [ -n "$parent_top" ] || return 0
+    lineage="$lineage$top "
+    top="$parent_top"
+  done
+}
+
 # Events that only maintain state: no usage query.
 case "$EVENT" in
   subagentStart)
     # Sub-agent tool calls carry the agent id as sessionId; remember which session it belongs to.
-    if [ -n "$agent_field" ] && [ -n "$raw_id" ] && [ "$agent_field" != "$raw_id" ]; then
+    # For a sub-agent of a sub-agent, sessionId here is an internal id that is neither the session
+    # nor the parent (seen in runtime 1.0.125); parentAgentId is right at every depth.
+    if [ -n "$agent_field" ] && [ -n "$parent_field" ] && [ "$parent_field" != "$agent_field" ]; then
+      follow "$parent_field" "$agent_field"
+      save_parent "$agent_field" "$top" "$parent_field"
+    elif [ -n "$agent_field" ] && [ -n "$raw_id" ] && [ "$agent_field" != "$raw_id" ]; then
       write_state "$STATE_DIR/agent-$agent_field" "$raw_id"
     fi
     exit 0
@@ -464,18 +502,27 @@ case "$EVENT" in
     ;;
 esac
 
-# Resolve a sub-agent id to its session from the map written on subagentStart.
+# Resolve a sub-agent id to its session from the payload's parentAgentId and the map. The map can
+# know more than the payload (an ancestor that has ended is no longer in it), but only when it was
+# derived from this parent.
 session_id="$raw_id"
 agent_id=""
-if [ -n "$raw_id" ] && [ -r "$STATE_DIR/agent-$raw_id" ]; then
-  parent=""
-  IFS= read -r parent < "$STATE_DIR/agent-$raw_id"
-  if [[ "${parent:-}" =~ $ID_RE ]] && [ "$parent" != "$raw_id" ]; then session_id="$parent"; agent_id="$raw_id"; fi
+own_parent=""   # parentAgentId of a sub-agent's own call
+lineage=""
+if [ -n "$raw_id" ]; then
+  [ "$agent_field" = "$raw_id" ] && [ "$parent_field" != "$raw_id" ] && own_parent="$parent_field"
+  read_parent "$raw_id"
+  start="$parent_top"
+  [ -n "$own_parent" ] && [ "$parent_via" != "$own_parent" ] && start="$own_parent"
+  if [ -n "$start" ] && [ "$start" != "$raw_id" ]; then
+    follow "$start" "$raw_id"
+    session_id="$top"; agent_id="$raw_id"
+  fi
 fi
 
 # sessionEnd: drop the session's state.
 end_session() {
-  [ "$EVENT" = sessionEnd ] && [ -n "$session_id" ] || return 0
+  [ "$EVENT" = sessionEnd ] && [ -n "$session_id" ] && [ -z "$agent_id" ] || return 0
   local s="$session_id"
   rm -f "$STATE_DIR/max-$s" "$STATE_DIR/hard-$s" "$STATE_DIR/hard-notified-$s" "$STATE_DIR/allow-session-$s" \
     "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
@@ -681,6 +728,47 @@ read_usage() {
 }
 read_usage
 [[ "$effort" =~ ^[a-z-]{1,16}$ ]] || effort="-"
+# The session of a known sub-agent has no calls in the store: a parent that nothing mapped, or a
+# wrong entry of an earlier version. Try the path from parentAgentId, and then the calls the store
+# has of this sub-agent and its ancestors, whose rows carry the session at every depth. Never a guess
+# from the folder: a sub-agent of an unknown parent keeps that parent, and only the day and month
+# limits can apply to it.
+if [ -n "$agent_id" ]; then
+  found=""
+  if [ "${sess_calls:-0}" != 0 ]; then
+    found="$session_id"
+  elif [ "$no_store" = 0 ]; then
+    sessions="(1, '$session_id')"
+    agents="$lineage"
+    if [ -n "$own_parent" ]; then
+      follow "$own_parent" "$raw_id"
+      sessions="$sessions, (2, '$top')"
+      agents="$agents$lineage$top"
+    fi
+    rows=""; n=0
+    for a in $agents; do n=$(( n + 1 )); rows="$rows${rows:+, }($n, '$a')"; done
+    found="$("$SQLITE" -safe -readonly -batch -noheader -cmd '.timeout 2000' "$DB" "
+      WITH c(n, id) AS (VALUES $sessions), g(n, id) AS (VALUES $rows)
+      SELECT COALESCE(
+        (SELECT id FROM c WHERE EXISTS (SELECT 1 FROM assistant_usage_events WHERE session_id = c.id)
+                             OR EXISTS (SELECT 1 FROM sessions WHERE id = c.id) ORDER BY n LIMIT 1),
+        (SELECT e.session_id FROM assistant_usage_events e JOIN g ON g.id = e.agent_id
+         WHERE e.id > $max_id - $AGENT_LOOKUP_ROWS AND e.session_id <> '$raw_id' ORDER BY g.n, e.id DESC LIMIT 1), '');" 2>/dev/null)"
+    [[ "$found" =~ $ID_RE ]] || found=""
+    if [ -n "$found" ] && [ "$found" != "$session_id" ]; then
+      session_id="$found"
+      read_usage
+      [[ "$effort" =~ ^[a-z-]{1,16}$ ]] || effort="-"
+    fi
+  fi
+  if [ -n "$found" ]; then
+    if [ -n "$own_parent" ]; then save_parent "$raw_id" "$found" "$own_parent"
+    else read_parent "$raw_id"; [ "$parent_top" = "$found" ] || write_state "$STATE_DIR/agent-$raw_id" "$found"; fi
+  elif [ "$EVENT" = preToolUse ] && [ "$host" != chat ] && [ ! -e "$STATE_DIR/unknown-$raw_id" ]; then
+    : > "$STATE_DIR/unknown-$raw_id"
+    log "sub-agent $raw_id: the store has no session for it or for its parent $session_id; only the day and month limits apply until it does"
+  fi
+fi
 if [ -z "$agent_id" ] && [ "$resolved" != "-" ] && [[ "$resolved" =~ $ID_RE ]] && [ "$resolved" != "$raw_id" ]; then
   session_id="$resolved"; agent_id="$raw_id"
   write_state "$STATE_DIR/agent-$raw_id" "$session_id"
@@ -691,7 +779,7 @@ fi
 # model call was stored). Measured against the session with the latest call in the same folder;
 # without one only the day and month limits can apply (its session total is 0). Logged once per id.
 # Never for VS Code Chat: its session is known to be none of these.
-if [ "$EVENT" = preToolUse ] && [ "$host" != chat ] && [ -n "$raw_id" ] && [ -z "$agent_id" ] && [ "${sess_calls:-0}" = 0 ]; then
+if [ "$EVENT" = preToolUse ] && [ "$host" != chat ] && [ -n "$raw_id" ] && [ -z "$agent_id" ] && [ -z "$parent_field" ] && [ "${sess_calls:-0}" = 0 ]; then
   cwd_sql="''"
   [ -n "$cwd_hex" ] && cwd_sql="CAST(X'$cwd_hex' AS TEXT)"
   known="$("$SQLITE" -safe -readonly -batch -noheader -separator ' ' -cmd '.timeout 2000' "$DB" "
@@ -806,11 +894,19 @@ if [ "$EVENT" = "preToolUse" ]; then
     emit_deny "$1"
     exit 0
   }
-  msg_stopped="$TITLE hard stop: $reason The user chose Stop. Do not retry; stop working and tell the user."
   msg_busy="$TITLE hard stop: $reason A confirmation dialog is open. Stop working and tell the user."
+  msg_no_time="$TITLE hard stop: $reason There was no time left to ask the user during this call. Stop working and tell the user."
+  # stopped-<sid> is empty when the user chose Stop and holds "unanswered" when nobody answered. Both
+  # block alike; only the words differ.
+  deny_stopped() {
+    local who="The user chose Stop." line=""
+    { read -r line < "$stopped"; } 2>/dev/null
+    [ "$line" = unanswered ] && who="Nobody answered the confirmation question in time."
+    deny "$TITLE hard stop: $reason $who Do not retry; stop working and tell the user." "$HARD_CACHE_SEC"
+  }
 
   # A Stop holds until the user sends the next prompt in this session (or the limit no longer applies).
-  [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
+  [ -e "$stopped" ] && deny_stopped
 
   step_cr="$HARD_REPEAT"
   forever=0
@@ -851,8 +947,8 @@ if [ "$EVENT" = "preToolUse" ]; then
   }
   # Asks the hard-stop question in VS Code: writes state/vscode-ask-<id>.json and polls for
   # state/vscode-answer-<id>.json, {"id","answer":"stop"|"allow"}, until the question expires.
-  # Anything but a valid answer is ignored, so an unanswered or wrongly answered question is Stop,
-  # like the system dialog. Sets answer; "gone": VS Code was closed meanwhile. release removes both
+  # Anything but a valid answer is ignored, so a wrongly answered question ends as unanswered,
+  # like a system dialog that times out. Sets answer; "gone": VS Code was closed meanwhile. release removes both
   # files.
   ask_vscode() { # text, label of the Allow button
     local at expires missed=0 polls=0 over alive
@@ -869,7 +965,7 @@ if [ "$EVENT" = "preToolUse" ]; then
       { (( $(date +%s) >= expires )) || (( polls >= HARD_ASK_TIMEOUT * 2 )); } && over=1
       answer="$(vscode_answer "$answer_json" "$ask_id")"
       case "$answer" in allow|stop) return 0 ;; esac
-      answer=stop
+      answer=unanswered
       [ "$over" = 1 ] && return 0
       # One unreadable heartbeat may be a write in progress; two in a row are not.
       vscode_alive; alive=$?
@@ -934,7 +1030,7 @@ if [ "$EVENT" = "preToolUse" ]; then
       # records it.
       read_owner "$lock.stale.$$"
       if [ -n "$owner_sid" ] && [ "$owner_sid" != none ] && ! pid_alive "$owner_pid"; then
-        : > "$STATE_DIR/stopped-$owner_sid"
+        echo unanswered > "$STATE_DIR/stopped-$owner_sid"
         log "hard stop: the hook that asked in session $owner_sid was ended before an answer; recorded as Stop"
       fi
       rm -rf "$lock.stale.$$"
@@ -955,7 +1051,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   allow_now() { write_state "$cache" "$(( $(date +%s) + HARD_CACHE_SEC ))|"; exit 0; }
   if [ "$owned" != 1 ]; then
     allowed "$scope" && allow_now
-    [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
+    [ -e "$stopped" ] && deny_stopped
     deny "$msg_busy" 5
   fi
 
@@ -981,15 +1077,15 @@ if [ "$EVENT" = "preToolUse" ]; then
   }
   trap release EXIT
   # Copilot CLI ends a hook that runs too long: take the dialog down and count it as Stop.
-  trap 'release; trap - EXIT; : > "$stopped"; emit_deny "$msg_stopped"; exit 0' TERM INT HUP
+  trap 'release; trap - EXIT; echo unanswered > "$stopped"; deny_stopped' TERM INT HUP
   ( while sleep "$LOCK_HEARTBEAT_SEC"; do touch "$owner_file" 2>/dev/null || exit 0; done ) </dev/null >/dev/null 2>&1 &
   beat=$!
 
   # Re-check with the lock held: the dialog that just closed may have answered for this scope.
   allowed "$scope" && allow_now
-  [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
+  [ -e "$stopped" ] && deny_stopped
   # Not enough time left before Copilot CLI's hook timeout to show a full dialog.
-  (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny "$msg_busy" 5
+  (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny "$msg_no_time" 5
   [ "$in_vscode" = 0 ] || vscode_alive || block_no_vscode
 
   log "hard stop asked ($scope, session $sid): $reason $spent"
@@ -1018,13 +1114,13 @@ if [ "$EVENT" = "preToolUse" ]; then
     case "$program" in
       osascript)
         out="$(cat "$answer_file" 2>/dev/null)"
-        case "$out" in *"gave up:true"*) answer=stop ;; *"button returned:Allow"*) answer=allow ;; *"button returned:"*) answer=stop ;; esac
+        case "$out" in *"gave up:true"*) answer=unanswered ;; *"button returned:Allow"*) answer=allow ;; *"button returned:"*) answer=stop ;; esac
         ;;
-      zenity) case "$code" in 0) answer=allow ;; 1|5) answer=stop ;; esac ;;    # 1 Stop or closed, 5 timed out
+      zenity) case "$code" in 0) answer=allow ;; 1) answer=stop ;; 5) answer=unanswered ;; esac ;;    # 1 Stop or closed, 5 timed out
       kdialog) case "$code" in 0) answer=allow ;; 1|2) answer=stop ;; esac ;;
     esac
     # Ended by the timer above: unanswered.
-    [ "$answer" = failed ] && (( SECONDS - asked_at >= HARD_ASK_TIMEOUT )) && answer=stop
+    [ "$answer" = failed ] && (( SECONDS - asked_at >= HARD_ASK_TIMEOUT )) && answer=unanswered
     code="exit code $code"
   fi
 
@@ -1047,9 +1143,14 @@ if [ "$EVENT" = "preToolUse" ]; then
     log "hard stop: the dialog could not be shown ($code); blocking without asking ($scope, session $sid)"
     block_unasked "The confirmation dialog could not be shown. "
   fi
-  : > "$stopped"
-  log "hard stop: stopped ($scope, session $sid)"
-  deny "$msg_stopped" "$HARD_CACHE_SEC"
+  if [ "$answer" = unanswered ]; then
+    echo unanswered > "$stopped"
+    log "hard stop: no answer, stopped ($scope, session $sid)"
+  else
+    : > "$stopped"
+    log "hard stop: stopped ($scope, session $sid)"
+  fi
+  deny_stopped
 fi
 
 pct() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.0f", (b > 0 ? a * 100 / b : 0) }'; }

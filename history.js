@@ -355,11 +355,10 @@ function chatCredits(r) {
 }
 
 /**
- * Token usage and cost of VS Code Copilot Chat requests.
+ * Every VS Code Chat session file with the folder of its workspace.
  * @param {string} vscodeUserDir e.g. %APPDATA%\Code\User or ~/.config/Code/User
- * @param {Row[]} out Rows are appended here.
  */
-async function importVscodeChat(vscodeUserDir, out) {
+function listChatFiles(vscodeUserDir) {
   /** @type {Array<{file: string, workspace: string}>} */
   const files = [];
   const wsRoot = path.join(vscodeUserDir, 'workspaceStorage');
@@ -381,11 +380,19 @@ async function importVscodeChat(vscodeUserDir, out) {
   if (fs.existsSync(empty)) {
     for (const f of fs.readdirSync(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
   }
+  return files;
+}
 
+/**
+ * Token usage and cost of VS Code Copilot Chat requests.
+ * @param {string} vscodeUserDir
+ * @param {Row[]} out Rows are appended here.
+ */
+async function importVscodeChat(vscodeUserDir, out) {
   let requests = 0;
   let sessions = 0;
   let skipped = 0;
-  for (const { file, workspace } of files) {
+  for (const { file, workspace } of listChatFiles(vscodeUserDir)) {
     let state;
     try {
       if (!isFile(file)) continue;
@@ -601,4 +608,4 @@ function buildHistory(opts) {
   return db.runTask('history', { ...opts });
 }
 
-module.exports = { buildHistory, buildHistoryInline, loadChatSession };
+module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatCredits };

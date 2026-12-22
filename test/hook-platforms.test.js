@@ -208,11 +208,11 @@ test('WIN-6: PowerShell that gives no answer blocks the call without recording S
 test('WIN-6: which outputs are an answer, per program', () => {
   const o = { title: 't', message: 'm', allowLabel: 'Allow', timeoutSec: 60 };
   const win = uiCommands('win32', { powershell: 'p' }).dialog(o);
-  assert.deepEqual(['6', '7', '-1', '', '1'].map((s) => win?.answer(s, 0)), ['allow', 'stop', 'stop', 'failed', 'failed']);
+  assert.deepEqual(['6', '7', '-1', '', '1'].map((s) => win?.answer(s, 0)), ['allow', 'stop', 'unanswered', 'failed', 'failed']);
   const mac = uiCommands('darwin', { osascript: 'o' }).dialog(o);
-  assert.deepEqual([ALLOW, STOP, 'button returned:, gave up:true', ''].map((s) => mac?.answer(s, 0)), ['allow', 'stop', 'stop', 'failed']);
+  assert.deepEqual([ALLOW, STOP, 'button returned:, gave up:true', ''].map((s) => mac?.answer(s, 0)), ['allow', 'stop', 'unanswered', 'failed']);
   const zen = uiCommands('linux', { zenity: 'z' }).dialog(o);
-  assert.deepEqual([0, 1, 5, 255, null].map((c) => zen?.answer('', c)), ['allow', 'stop', 'stop', 'failed', 'failed']);
+  assert.deepEqual([0, 1, 5, 255, null].map((c) => zen?.answer('', c)), ['allow', 'stop', 'unanswered', 'failed', 'failed']);
   const kde = uiCommands('linux', { kdialog: 'k' }).dialog(o);
   assert.deepEqual([0, 1, 2, 254, null].map((c) => kde?.answer('', c)), ['allow', 'stop', 'stop', 'failed', 'failed']);
 });

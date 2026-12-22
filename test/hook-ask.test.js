@@ -23,7 +23,8 @@ function setup() {
 test('hard-stop question: one window asks, the focused one first', () => {
   const s = setup();
   s.put();
-  const [a, b, c] = [new ask.AskWatcher(), new ask.AskWatcher(), new ask.AskWatcher()];
+  const isAlive = () => true;
+  const [a, b, c] = [1, 2, 3].map((pid) => new ask.AskWatcher({ pid, isAlive }));
   const poll = (/** @type {any} */ w, /** @type {boolean} */ focused, ms = 0) => w.poll({ stateDir: s.stateDir, alertDir: s.alertDir, focused, now: NOW + ms }).map((/** @type {any} */ x) => x.id);
   assert.deepEqual(poll(a, false), [], 'an unfocused window waits');
   assert.deepEqual(poll(b, true), [ID]);
@@ -32,6 +33,27 @@ test('hard-stop question: one window asks, the focused one first', () => {
   s.put({}, 'second-question-01');
   assert.deepEqual(poll(c, false, 6000), []);
   assert.deepEqual(poll(c, false, 10000), ['second-question-01'], 'no window is focused: ask after four seconds');
+});
+
+test('HS-4: a question moves to another window when the one showing it is closed, or when the user is elsewhere', () => {
+  const s = setup();
+  s.put();
+  /** @type {Set<number>} */
+  const closed = new Set();
+  const [a, b, c] = [1, 2, 3].map((pid) => new ask.AskWatcher({ pid, isAlive: (p) => !closed.has(p) }));
+  const poll = (/** @type {any} */ w, /** @type {boolean} */ focused, /** @type {number} */ ms) => w.poll({ stateDir: s.stateDir, alertDir: s.alertDir, focused, now: NOW + ms }).length;
+  assert.deepEqual([poll(b, false, 0), poll(c, false, 0), poll(a, true, 0)], [0, 0, 1]);
+  for (let ms = 2000; ms <= 20000; ms += 2000) assert.deepEqual([poll(a, false, ms), poll(b, false, ms)], [0, 0], 'the lease is renewed');
+  closed.add(1);
+  assert.equal(poll(b, false, 22000), 1, 'its window is gone: another one takes over at once');
+  assert.equal(poll(c, false, 24000), 0);
+  assert.equal(poll(c, false, 31000), 1, 'a window that hangs loses the lease');
+  const d = new ask.AskWatcher({ pid: 4, isAlive: () => true });
+  assert.equal(poll(d, true, 32000), 1, 'the focused window shows it in any case');
+  assert.equal(poll(d, true, 34000), 0, 'once');
+  ask.answerAsk(s.stateDir, ID, 'stop', NOW + 35000);
+  for (const w of [c, d]) assert.equal(poll(w, true, 36000), 0);
+  assert.deepEqual(fs.readdirSync(s.alertDir), [], 'the lease is removed');
 });
 
 test('hard-stop question: the answer is written once, whole, and only while the question is open', () => {

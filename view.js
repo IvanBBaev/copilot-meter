@@ -427,7 +427,7 @@ function spendCharts(m) {
   const budget = num(cfg.monthlyBudget);
   const parts = [];
   const chatNote = d.vscode.daily.some((r) => num(r.credits) > 0)
-    ? `<p class="muted">${d.period === 'today' ? 'Without VS Code Chat, whose cost is known per day only.' : 'Cost includes VS Code Chat where VS Code recorded it; calls are Copilot CLI only.'}</p>` : '';
+    ? `<p class="muted">${d.period === 'today' ? 'Without Local chat, whose cost is known per day only.' : 'Cost includes Local chat where VS Code recorded it; calls are Copilot CLI only.'}</p>` : '';
 
   if (d.period === 'today') {
     const byHour = new Map(d.hourly.map((r) => [num(r.hour), r]));
@@ -557,7 +557,7 @@ function budgetHtml(m) {
   /** @param {string} key */
   const chatPart = (key) => {
     const c = num(/** @type {Record<string, any>} */ (summary)[key]);
-    return c > 0 ? `<br>${$(c)} of it VS Code Chat` : '';
+    return c > 0 ? `<br>${$(c)} of it Local chat` : '';
   };
   /** @type {'' | 'warn' | 'bad'} */
   const levelCls = status.level === 'error' ? 'bad' : status.level === 'warning' ? 'warn' : '';
@@ -642,7 +642,7 @@ function dataHtml(m) {
   } else {
     const vscodeTotal = num(d.vscode.totals?.credits);
     const keyTiles = [
-      ...(vscodeTotal > 0 ? [tile('Cost with VS Code Chat', $(total + vscodeTotal), `${$(total)} Copilot CLI + ${$(vscodeTotal)} chat`)] : []),
+      ...(vscodeTotal > 0 ? [tile('Cost with Local chat', $(total + vscodeTotal), `${$(total)} Copilot CLI + ${$(vscodeTotal)} chat`)] : []),
       tile(vscodeTotal > 0 ? 'Copilot CLI cost' : 'Cost', $(total), `${int(total)} credits${c ? `<br>${deltaHtml(total, c.previous.credits, 'before')}` : ''}`),
       tile('Model calls', int(calls), `${int(sessions)} sessions${c ? `<br>${deltaHtml(calls, c.previous.calls, 'before')}` : ''}`),
       tile('Prompts', int(prompts), prompts ? `${dec1(calls / prompts)} calls per prompt` : ''),
@@ -743,7 +743,7 @@ function dataHtml(m) {
     return `<td class="n">${c.cost}${c.coverage ? ` <span class="muted">(${c.coverage} requests)</span>` : ''}</td>`;
   };
   const vscodeHtml = num(vt.requests) === 0
-    ? '<p class="muted">No VS Code Chat requests with token data in this period.</p>'
+    ? '<p class="muted">No Local chat requests with token data in this period.</p>'
     : `<div class="tiles">
         ${tile('Requests', int(vt.requests), `${int(vt.sessions)} chat sessions`)}
         ${tile('Recorded cost', chatTotal.cost, chatCostSub)}
@@ -754,11 +754,11 @@ function dataHtml(m) {
         ${tile('Avg response time', duration(vt.avgElapsedMs), `${e(localTime(vt.firstAt))} – ${e(localTime(vt.lastAt))}`)}
       </div>
       <div class="grid2">
-        <section><h2>VS Code Chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', '#Recorded cost', ''],
+        <section><h2>Local chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', '#Recorded cost', ''],
           v.byModel.map((r) => `<tr><td>${e(r.model)}</td><td class="n">${int(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byModel, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'model')}</section>
-        <section><h2>VS Code Chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', '#Recorded cost', ''],
+        <section><h2>Local chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', '#Recorded cost', ''],
           v.byWorkspace.map((r) => `<tr data-match="${e(r.workspace)}"><td>${e(path.basename(String(r.workspace || '')) || r.workspace)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byWorkspace, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'repo')}</section>
-        <section><h2>VS Code Chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', '#Recorded cost', ''],
+        <section><h2>Local chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', '#Recorded cost', ''],
           v.daily.map((r) => `<tr><td>${e(r.day)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.daily, 'promptTokens'), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`), 'day')}</section>
       </div>`;
 
@@ -767,7 +767,7 @@ function dataHtml(m) {
   const historyNote = !cfg.importHistory
     ? 'Importing older sessions is off (copilotMeter.importHistory in VS Code Settings).'
     : (history
-      ? `History: ${int(history.cliCalls)} older Copilot CLI calls from ${int(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int(history.vscodeRequests)} VS Code Chat requests from ${int(history.vscodeSessions)} sessions; rebuilt ${e(localTime(history.builtAt))}.${num(history.skipped) ? ` ${int(history.skipped)} unreadable records were left out.` : ''}`
+      ? `History: ${int(history.cliCalls)} older Copilot CLI calls from ${int(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int(history.vscodeRequests)} Local chat requests from ${int(history.vscodeSessions)} sessions; rebuilt ${e(localTime(history.builtAt))}.${num(history.skipped) ? ` ${int(history.skipped)} unreadable records were left out.` : ''}`
       : historyError ? '' : 'History of older sessions is being imported…')
       + (historyError ? ` <strong>The last history import failed:</strong> ${e(historyError)}` : '');
 

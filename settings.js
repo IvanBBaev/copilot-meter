@@ -83,11 +83,11 @@ const SETTINGS = [
  * @type {SettingDef[]}
  */
 const ADVANCED_SETTINGS = [
-  { key: 'refreshSeconds', group: 'Advanced', type: 'number', default: 30, min: 5, max: 3600, step: 5, integer: true, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
+  { key: 'refreshSeconds', group: 'Advanced', type: 'number', default: 30, min: 5, max: 3600, step: 5, integer: true, label: 'Refresh every (seconds)', description: 'How often the usage data is read again, including the cost of Local agent sessions in VS Code for the budget and limits.' },
   { key: 'hookThrottleSeconds', group: 'Advanced', type: 'number', default: 60, min: 5, max: 3600, step: 5, integer: true, label: 'Check at most every (seconds)', description: 'Minimum time between two budget checks the Copilot CLI hook makes after tool calls.' },
   { key: 'topN', group: 'Advanced', type: 'number', default: 15, min: 5, max: 200, step: 5, integer: true, label: 'Rows in "most expensive" tables', description: 'How many sessions, prompts and repositories the "most expensive" tables list.' },
-  { key: 'importHistory', group: 'Advanced', type: 'boolean', default: true, label: 'Import older sessions and VS Code Chat', description: 'Import Copilot CLI sessions that exist only as events.jsonl, and requests of Local agent sessions in VS Code, into the extension\'s own history database. Off deletes that database, and the cost of Local sessions then no longer counts toward the budget and limits.' },
-  { key: 'historyRebuildMinutes', group: 'Advanced', type: 'number', default: 15, min: 1, max: 1440, step: 5, integer: true, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt. The cost of Local agent sessions in VS Code is updated with it.' },
+  { key: 'importHistory', group: 'Advanced', type: 'boolean', default: true, label: 'Import older sessions and Local chats', description: 'Import Copilot CLI sessions that exist only as events.jsonl, and requests of Local agent sessions in VS Code, into the extension\'s own history database. Off deletes that database and the saved cost of chat requests, and the cost of Local sessions then no longer counts toward the budget and limits.' },
+  { key: 'historyRebuildMinutes', group: 'Advanced', type: 'number', default: 15, min: 1, max: 1440, step: 5, integer: true, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt. The details view and exports read older sessions and Local agent sessions in VS Code from it; the budget and limits do not wait for it.' },
 ];
 
 /** Every setting the extension reads: the form's and the advanced ones. */

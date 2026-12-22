@@ -9,7 +9,8 @@
  *   allow-day            <YYYY-MM-DD>|<credits>  daily limit lifted that day, all sessions
  *   allow-month          <cycle key>|<credits>   monthly limit lifted that billing month, all sessions
  *   allow-effort-<sid>   1                       max-effort block lifted for that session
- *   stopped-<sid>        (empty)                 the user chose Stop; held until the next prompt
+ *   stopped-<sid>        (empty) or "unanswered" the user chose Stop, or nobody answered in time; both
+ *                                                block the same and are held until the next prompt
  *
  * Everything is validated the way the hook validates it; anything else counts as absent.
  */
@@ -28,7 +29,7 @@ const FOREVER_CREDITS = 999999999999;
  * @property {number | null} day Credits below which today's limit is lifted.
  * @property {number | null} month Credits below which this billing month's limit is lifted.
  * @property {boolean} effort The max-effort block is lifted for the session.
- * @property {boolean} stopped The user chose Stop in the session.
+ * @property {boolean} stopped The session is stopped: the user chose Stop or did not answer in time.
  */
 
 /** @returns {HookOverrides} */

@@ -285,7 +285,7 @@ function markdownReport(d, ctx) {
   if (ctx.budget) {
     const b = ctx.budget;
     summary.push(['Monthly budget', $(b.budgetCredits)], ['Budget used', pctText(b.usedPct)]);
-    if (num(b.chatCredits) > 0) summary.push(['VS Code Chat, counted in the budget', $(b.chatCredits)]);
+    if (num(b.chatCredits) > 0) summary.push(['Local chat, counted in the budget', $(b.chatCredits)]);
     if (b.forecastCredits !== undefined) summary.push(['Forecast to the end of the cycle', $(b.forecastCredits)]);
     if (num(b.overCredits) > 0) summary.push(['Over budget', $(b.overCredits)]);
   }

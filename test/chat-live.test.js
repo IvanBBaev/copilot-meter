@@ -1,0 +1,105 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { tempDir } = require('./helpers');
+const { readChatNow, readChatNowInline } = require('../chat-live');
+const { chatSpend } = require('../chat-budget');
+const { openWritable } = require('../db');
+
+const NOW = new Date(2026, 11, 22, 12).getTime();
+const HOUR = 3600 * 1000;
+const DAY = 24 * HOUR;
+
+function setup() {
+  const dir = tempDir();
+  const chats = path.join(dir, 'User', 'workspaceStorage', 'h1', 'chatSessions');
+  fs.mkdirSync(chats, { recursive: true });
+  const o = { vscodeUserDir: path.join(dir, 'User'), ledgerPath: path.join(dir, 'storage', 'chat-spend.json'), dbPath: path.join(dir, 'session-store.db'), historyPath: '', cycleStartDay: 1, now: NOW };
+  const file = (/** @type {string} */ id) => path.join(chats, `${id}.jsonl`);
+  const req = (/** @type {string} */ requestId, /** @type {number} */ timestamp, /** @type {number | null} */ credits) => ({ requestId, timestamp, message: { text: 'secret prompt' }, result: credits === null ? {} : { details: `Model • ${credits} credits` } });
+  const write = (/** @type {string} */ id, /** @type {any[]} */ requests) => fs.writeFileSync(file(id), `${JSON.stringify({ kind: 0, v: { sessionId: id, requests } })}\n`);
+  const append = (/** @type {string} */ id, /** @type {any} */ r) => fs.appendFileSync(file(id), `${JSON.stringify({ kind: 2, k: ['requests'], v: [r] })}\n`);
+  const figures = async (/** @type {Record<string, any>} */ over = {}) => {
+    const r = await readChatNowInline({ ...o, ...over });
+    return [r.chatMonthCredits, r.chatWeekCredits, r.chatDayCredits, r.chatHourCredits];
+  };
+  return { dir, o, file, req, write, append, figures };
+}
+
+test('HS-1: a request is counted as soon as its chat file changes, in every period it falls in', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW - HOUR / 2, 10), s.req('b', NOW - 5 * HOUR, 20), s.req('c', NOW - 3 * DAY, 40), s.req('d', NOW - 15 * DAY, 80), s.req('e', NOW - 40 * DAY, 160), s.req('running', NOW, null)]);
+  assert.deepEqual(await s.figures(), [150, 70, 30, 10]);
+  s.append('c1', s.req('f', NOW - 1000, 5000));
+  assert.deepEqual(await s.figures(), [5150, 5070, 5030, 5010]);
+  assert.deepEqual(await s.figures({ cycleStartDay: 10 }), [5070, 5070, 5030, 5010], 'the billing month can start later');
+});
+
+test('HS-1: unchanged files, and files older than the period, are not read again', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10)]);
+  s.write('old', [s.req('z', NOW, 999)]);
+  const at = new Date(NOW - 60 * DAY);
+  fs.utimesSync(s.file('old'), at, at);
+  assert.equal((await s.figures())[0], 10);
+  // Same size and time, other content: only a second read would notice.
+  const st = fs.statSync(s.file('c1'));
+  fs.writeFileSync(s.file('c1'), fs.readFileSync(s.file('c1'), 'utf8').replace('10 credits', '99 credits'));
+  fs.utimesSync(s.file('c1'), st.atime, st.mtime);
+  assert.equal(fs.statSync(s.file('c1')).mtimeMs === st.mtimeMs ? (await s.figures())[0] : 10, 10);
+});
+
+test('HS-2: without a readable Copilot CLI store chat is still counted; CLI sessions are left out when there is one', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10)]);
+  s.write('cli', [s.req('b', NOW, 100)]);
+  assert.equal((await s.figures())[2], 110, 'no store');
+  fs.writeFileSync(s.o.dbPath, 'not a database');
+  assert.equal((await s.figures())[2], 110, 'damaged store');
+  fs.rmSync(s.o.dbPath);
+  const conn = openWritable(s.o.dbPath);
+  conn.exec("CREATE TABLE sessions (id TEXT); INSERT INTO sessions VALUES ('cli'); CREATE TABLE assistant_usage_events (renamed TEXT)");
+  conn.close();
+  assert.equal((await s.figures())[2], 10, 'a renamed column elsewhere does not matter');
+});
+
+test('HS-9: a deleted chat, an undone request and a restart keep what was spent; the ledger has no text', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10), s.req('b', NOW, 20)]);
+  s.write('c2', [s.req('a', NOW, 5)]);
+  assert.equal((await s.figures())[2], 35);
+  s.write('c1', [s.req('a', NOW, 12)]);
+  fs.rmSync(s.file('c2'));
+  assert.equal((await s.figures())[2], 37, 'a corrected amount replaces the earlier one');
+  const text = fs.readFileSync(s.o.ledgerPath, 'utf8');
+  assert.doesNotMatch(text, /secret|Model/);
+  // A new worker knows only the ledger.
+  const r = await readChatNow({ ...s.o });
+  assert.equal(r.chatDayCredits, 37);
+  assert.equal((await s.figures({ now: NOW + DAY }))[2], 0, 'the next day starts at zero');
+  await s.figures({ now: NOW + 70 * DAY });
+  assert.deepEqual(JSON.parse(fs.readFileSync(s.o.ledgerPath, 'utf8')).requests, {}, 'old requests are dropped');
+  fs.writeFileSync(s.o.ledgerPath, '{"requests":{"x":[1,2],"[\\"c\\",1]":"y"}}');
+  assert.equal((await s.figures())[2], 12, 'a damaged ledger is rebuilt from the chats');
+});
+
+test('an unreadable chat file keeps its last known cost and is reported', async () => {
+  const s = setup();
+  const file = s.file('c1').replace(/l$/, '');
+  fs.writeFileSync(file, JSON.stringify({ sessionId: 'c1', requests: [s.req('a', NOW, 10)] }));
+  await s.figures();
+  fs.writeFileSync(file, '{"sessionId":"c1","requ');
+  const r = await readChatNowInline(s.o);
+  assert.deepEqual([r.chatDayCredits, r.unread], [10, 1]);
+});
+
+test('HS-8: the date passed to the hook is of the same clock reading as the amounts', async () => {
+  const s = setup();
+  const late = new Date(2026, 11, 22, 23, 59, 59, 900).getTime();
+  s.write('c1', [s.req('a', late - HOUR, 900)]);
+  const r = await readChatNowInline({ ...s.o, now: late });
+  assert.deepEqual(chatSpend(/** @type {any} */ (r), new Date(r.at)), { month: 900, day: 900, date: 20261222 });
+});

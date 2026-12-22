@@ -158,7 +158,7 @@ nodeTest('preToolUse through token-alert.sh: SIGTERM during the dialog is passed
   const r = await run.done;
   assert.equal(r.status, 0);
   assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
-  assert.match(r.stdout, /The user chose Stop/);
+  assert.match(r.stdout, /Nobody answered the confirmation question in time/);
   assert.ok(fs.existsSync(path.join(h.state, `sess-${SESSION}.json`)), 'the Node.js hook answered, not the bash fallback');
   assert.doesNotMatch(h.log(), /hook runtime failed/);
 });

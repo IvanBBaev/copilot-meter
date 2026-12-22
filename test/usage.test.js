@@ -42,7 +42,7 @@ const close = (/** @type {number} */ a, /** @type {number} */ b) => assert.ok(Ma
 test('an empty store gives zeros, not NaN or a rejection', async () => {
   const dbPath = createStore(tempDir());
   const s = await getSummary(dbPath);
-  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0, lastSession: null });
+  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0, importedMonthCredits: 0, importedDayCredits: 0, lastSession: null });
   const d = await getDetails(dbPath, 'all');
   assert.equal(d.totals.calls, 0);
   assert.equal(d.totals.credits, 0);
@@ -394,6 +394,32 @@ test('getSummary: a chat session that is also a CLI session is not counted twice
   const s = await getSummary(dbPath, historyPath);
   assert.deepEqual(chatFigures(s), [8, 8, 8, 8]);
   close(s.monthCredits, 11);
+});
+
+test('HS-7: getSummary names the part of the CLI figures that the store does not have', async () => {
+  const dir = tempDir();
+  const now = new Date();
+  const cycleStartDay = Math.min(28, now.getDate());
+  const cycle = usage.billingCycle(cycleStartDay, now).start.getTime();
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dbPath = createStore(dir, { events: [{ session_id: 'both', credits: 5 }] });
+  const historyPath = await chatHistory(dir, [{ session: 'only-log', at: now.getTime(), credits: 64 }, { at: now.getTime(), credits: 2 }]);
+  const conn = openDb(historyPath);
+  const row = (/** @type {string} */ id, /** @type {number} */ credits, /** @type {number} */ at) => ({ session_id: id, total_nano_aiu: credits * 1e9, created_at: new Date(at).toISOString() });
+  insertRows(conn, 'extra_usage', [
+    row('only-log', 700, now.getTime()), row('only-log', 7.5, midnight), row('only-log', 1000, Math.min(midnight, cycle) - 1000),
+    row('both', 5, now.getTime()), // the store has gained this session since the import
+  ]);
+  conn.close();
+  const s = await getSummary(dbPath, historyPath, { cycleStartDay });
+  close(Number(s.importedDayCredits), 707.5);
+  close(Number(s.importedMonthCredits), 707.5);
+  close(s.dayCredits, 712.5);
+  assert.equal(s.chatDayCredits, 2, 'and its chat twin is in neither part twice');
+  // What the hook can see (the store) plus what it is told (chat and imported) is what VS Code shows.
+  const store = await getSummary(dbPath);
+  close(store.dayCredits + Number(s.chatDayCredits) + Number(s.importedDayCredits), s.dayCredits + Number(s.chatDayCredits));
+  assert.deepEqual([store.importedMonthCredits, store.importedDayCredits], [0, 0]);
 });
 
 test('getSummary: chat credits are 0 without a usable history database', async () => {

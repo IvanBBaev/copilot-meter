@@ -146,7 +146,7 @@ function tooltipMarkdown(summary, status, cfg, live) {
   md += `| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${int(summary.weekCredits)} | |\n`;
   md += `| This month | ${usd(month, cfg)} | ${int(month)} | ${int(status.monthPct)}% of ${int(budget)} |\n`;
   const chat = num(/** @type {any} */ (summary).chatMonthCredits);
-  if (chat > 0) md += `| of it VS Code Chat | ${usd(chat, cfg)} | ${int(chat)} | where VS Code recorded a cost |\n`;
+  if (chat > 0) md += `| of it Local chat | ${usd(chat, cfg)} | ${int(chat)} | where VS Code recorded a cost |\n`;
   if (status.overBudgetCredits > 0) {
     md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int(status.overBudgetCredits)} | above your monthly budget |\n`;
   } else {
@@ -264,7 +264,7 @@ function hardStopState(o) {
   const allowedText = allowed.length ? `Hard stop reached (${allowed.join('; ')})` : '';
   if (blocking.length) {
     const action = ov.stopped
-      ? 'you chose Stop, so Copilot CLI blocks tool calls in this session until you send it a new prompt'
+      ? 'you chose Stop or did not answer in time, so Copilot CLI blocks tool calls in this session until you send it a new prompt'
       : `Copilot CLI ${cfg.hardStopAskToContinue ? 'asks before' : 'blocks'} the next tool call`;
     return {
       state: ov.stopped ? 'stopped' : 'reached',
@@ -277,10 +277,14 @@ function hardStopState(o) {
   return { state: 'armed', blocking, allowed, text: `Hard stops are armed (Copilot CLI hook version ${o.hookVersion ?? '?'})` };
 }
 
+/** Several refreshes without a successful read of the chat files. */
+const CHAT_STALE_MS = 10 * 60 * 1000;
+
 /**
  * The four lamps left of the amount.
  * @param {{ summary: Summary, status: Status, cfg: Record<string, any>, live: boolean, now?: number, pausedUntil?: number,
- *   hook: HookStatus | null, problem: HookProblem | null, overrides?: HookOverrides }} o
+ *   hook: HookStatus | null, problem: HookProblem | null, overrides?: HookOverrides, chatAt?: number }} o
+ *   chatAt: epoch ms of the last read of the VS Code Chat cost, 0 when it is not read.
  * @returns {{ budget: LampModel, effort: LampModel, stop: LampModel, live: LampModel }}
  */
 function lampStates(o) {
@@ -316,6 +320,12 @@ function lampStates(o) {
     stopColor = hs.state === 'reached' || hs.state === 'stopped' ? 'error'
       : stopProblem || hs.state === 'paused' || hs.state === 'allowed' ? 'warning' : '';
     stopTip = stopProblem ? `${hs.text}. Warning: ${stopProblem.text}${fixHint}` : hs.text;
+  }
+  // The hook compares chat amounts this extension last read; say how old they are (HS-1).
+  if (cfg.hardStopEnabled && num(o.chatAt) > 0) {
+    const old = (o.now ?? Date.now()) - num(o.chatAt) > CHAT_STALE_MS;
+    if (old && stopColor === '') stopColor = 'warning';
+    stopTip += `. Local chat cost ${old ? 'could not be read since' : 'as of'} ${new Date(num(o.chatAt)).toLocaleTimeString()}; a running chat request counts only once VS Code records its cost`;
   }
   const stopWord = stopProblem && stopProblem.level === 'error' && hs.state !== 'off' ? 'not enforced' : hs.state;
 

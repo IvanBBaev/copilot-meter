@@ -14,12 +14,14 @@
 const fs = require('fs');
 const path = require('path');
 const { plainText } = require('./format');
-const { claim } = require('./alerts');
+const { acquireLock, releaseLock } = require('./owner-lock');
 
 const POLL_MS = 2000;
 const HEARTBEAT_MS = 10000;
 /** An unfocused window leaves the question to the focused one for this long. */
 const UNFOCUSED_WAIT_MS = 4000;
+/** A window that has not renewed its lease for this long no longer shows the question. */
+const LEASE_MS = 8000;
 /** The longest a question may stay open; the hook waits about a minute. */
 const MAX_OPEN_SEC = 600;
 const STOP = 'Stop';
@@ -121,31 +123,46 @@ function answerAsk(stateDir, id, answer, now) {
   }
 }
 
-/** One window's side of the exchange: the heartbeat, and which questions this window asks. */
+/**
+ * One window's side of the exchange: the heartbeat, and which questions this window shows. The
+ * window that shows a question holds a lease on it and renews it with every poll. When that window
+ * is closed or reloaded the lease lapses and another one shows the question. A focused window shows
+ * it in any case: the user is there, and the first answer counts.
+ */
 class AskWatcher {
-  constructor() {
+  /** @param {{ pid?: number, isAlive?: (pid: number) => boolean }} [owner] For tests; this process by default. */
+  constructor(owner = {}) {
+    this.owner = owner;
     this.lastBeat = 0;
-    /** When this window first saw each question. */
-    /** @type {Map<string, number>} */
+    /** When this window first saw each open question, and whether it has shown it. */
+    /** @type {Map<string, { first: number, shown: boolean }>} */
     this.seen = new Map();
   }
 
   /**
    * @param {{ stateDir: string, alertDir: string, focused: boolean, now: number }} o
-   * @returns {Ask[]} The questions this window must show now; each goes to one window.
+   * @returns {Ask[]} The questions this window must show now.
    */
   poll(o) {
     if (Math.abs(o.now - this.lastBeat) >= HEARTBEAT_MS) {
       heartbeat(o.stateDir, o.now);
       this.lastBeat = o.now;
     }
+    const lease = (/** @type {string} */ id) => path.join(o.alertDir, `ask-${id}`);
     const open = openAsks(o.stateDir, o.now);
-    for (const id of this.seen.keys()) if (!open.some((a) => a.id === id)) this.seen.delete(id);
+    for (const id of this.seen.keys()) {
+      if (open.some((a) => a.id === id)) continue;
+      this.seen.delete(id);
+      releaseLock(lease(id), this.owner.pid);
+    }
     return open.filter((a) => {
-      const first = this.seen.get(a.id) ?? o.now;
-      this.seen.set(a.id, first);
-      if (!o.focused && o.now - first < UNFOCUSED_WAIT_MS) return false;
-      return claim(o.alertDir, `ask-${a.id}`);
+      const s = this.seen.get(a.id) || { first: o.now, shown: false };
+      this.seen.set(a.id, s);
+      if (!s.shown && !o.focused && o.now - s.first < UNFOCUSED_WAIT_MS) return false;
+      const mine = acquireLock(lease(a.id), { ...this.owner, staleMs: LEASE_MS, now: o.now });
+      if (s.shown || (!mine && !o.focused)) return false;
+      s.shown = true;
+      return true;
     });
   }
 }

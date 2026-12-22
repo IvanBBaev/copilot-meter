@@ -14,6 +14,7 @@ const TASKS = {
   summary: (a) => require('./usage').summarySync(a.dbPath, a.historyPath, a.opts),
   details: (a) => require('./usage').detailsSync(a.dbPath, a.period, a.historyPath, a.opts),
   query: (a) => require('./usage').querySync(a.dbPath, a.sql, a.historyPath),
+  chat: (a) => require('./chat-live').readChatNowInline(a),
   history: (a) => require('./history').buildHistoryInline(a),
 };
 

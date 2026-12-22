@@ -296,6 +296,10 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {number} [chatWeekCredits]
  * @property {number} [chatDayCredits]
  * @property {number} [chatHourCredits]
+ * @property {number} [importedMonthCredits] The part of monthCredits that comes from Copilot CLI sessions kept only as
+ *   events.jsonl. The store does not have it, so the hook and the CLI report cannot see it themselves: whoever
+ *   passes them the chat cost must add this to it. getSummary sets both; 0 without a usable history database.
+ * @property {number} [importedDayCredits] The same part of dayCredits.
  * @property {LastSession|null} lastSession
  */
 
@@ -325,6 +329,22 @@ function chatCredits(conn, bounds) {
   } catch {
     return NO_CHAT_CREDITS;
   }
+}
+
+/**
+ * The part of the CLI month and day figures that the view ev takes from the history database.
+ * @param {any} conn A connection with the history database attached.
+ * @param {string} bounds As for chatCredits.
+ */
+function importedCredits(conn, bounds) {
+  const r = conn.prepare(`WITH ${bounds}
+    SELECT
+      COALESCE(SUM(CASE WHEN x.created_at >= b.m THEN x.total_nano_aiu END), 0) ${CR} AS importedMonthCredits,
+      COALESCE(SUM(CASE WHEN x.created_at >= b.d THEN x.total_nano_aiu END), 0) ${CR} AS importedDayCredits
+    FROM b CROSS JOIN h.extra_usage x
+    WHERE x.created_at >= min(b.m, b.d)
+      AND NOT EXISTS (SELECT 1 FROM main.assistant_usage_events m WHERE m.session_id = x.session_id)`).get() || {};
+  return { importedMonthCredits: Number(r.importedMonthCredits || 0), importedDayCredits: Number(r.importedDayCredits || 0) };
 }
 
 /**
@@ -369,6 +389,7 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
       monthCalls: Number(t.monthCalls || 0),
       dayCalls: Number(t.dayCalls || 0),
       ...(hasHistory ? chatCredits(conn, bounds) : NO_CHAT_CREDITS),
+      ...(hasHistory ? importedCredits(conn, bounds) : { importedMonthCredits: 0, importedDayCredits: 0 }),
       lastSession: l
         ? /** @type {LastSession} */ ({ ...l, credits: Number(l.credits || 0), calls: Number(l.calls || 0), contextTokens: Number(l.contextTokens || 0) })
         : null,

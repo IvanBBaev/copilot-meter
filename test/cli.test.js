@@ -436,7 +436,7 @@ test('the summary and watch add the VS Code Chat cost that the extension left in
   const r = h.run('report');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /This month\s+\$1\.00/);
-  assert.match(r.stdout, /include VS Code Chat, as VS Code last reported it: \$0\.20 today, \$0\.55 this month/);
+  assert.match(r.stdout, /include usage that is not in the Copilot CLI store \(Local chats in VS Code, and CLI sessions kept only as logs\), as VS Code last reported it: \$0\.20 today, \$0\.55 this month/);
   assert.equal(h.json('report', '--json').summary.monthCredits, 100);
   assert.deepEqual(readHookConfig(path.join(h.hookDir, 'config.env')).unknownKeys, []);
 });

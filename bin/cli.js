@@ -60,7 +60,7 @@ Usage:
                                  seconds (default 10, 1 to 3600); Ctrl-C stops
   copilot-meter --version
 
-The hook warns with desktop notifications when budget thresholds are crossed and can enforce
+The hook warns when budget thresholds are crossed (in VS Code when the extension is installed) and can enforce
 opt-in hard stops. It runs on macOS, Windows and Linux. The Node.js hook needs a runtime with
 node:sqlite: Node.js 22.13 or later, or VS Code 1.101 or later (its Electron runs the hook as
 Node); on macOS and Linux the bash hook stands in when that runtime is gone.

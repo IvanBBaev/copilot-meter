@@ -21,7 +21,7 @@ const onboarding = require('./onboarding');
 const quickpick = require('./quickpick');
 const lifecycle = require('./hook-lifecycle');
 const { acquireLock, releaseLock } = require('./owner-lock');
-const { usd } = require('./format');
+const { usd, num } = require('./format');
 const status = require('./status');
 const { readOverrides } = require('./hook-state');
 const view = require('./view');
@@ -29,7 +29,8 @@ const alerts = require('./alerts');
 const exporter = require('./export');
 const { readHookConfig } = require('./cli-report');
 const hookAsk = require('./hook-ask');
-const { withChat, chatSpend, updateChatLines } = require('./chat-budget');
+const { withChat, chatSpend, updateChatLines, dateNumber } = require('./chat-budget');
+const { readChatNow } = require('./chat-live');
 const { createSessionCommand } = require('./session-view');
 
 /** @typedef {import('./usage').Period} Period */
@@ -95,7 +96,9 @@ function chatInFile(file) {
 }
 
 /**
- * True when config.env is missing, or allows more than the hard-stop limits in the settings.
+ * True when config.env is missing, allows more than the hard-stop settings, or was written by a
+ * window that still runs 0.5.x: that one leaves out TOKEN_ALERT_SYSTEM_ALERTS, and the hook then
+ * takes system notifications and dialogs as on (HS-5).
  * @param {string} file
  * @param {Record<string, any>} cfg
  */
@@ -106,7 +109,11 @@ function hookConfigNeedsRepair(file, cfg) {
   } catch (err) {
     return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT';
   }
+  if (!/^TOKEN_ALERT_SYSTEM_ALERTS=/m.test(text)) return true;
   if (!cfg.hardStopEnabled) return false;
+  const isOn = (/** @type {string} */ name) => new RegExp(`^TOKEN_ALERT_${name}=1$`, 'm').test(text);
+  if (!isOn('HARD_STOP') || (!cfg.hardStopAskToContinue && isOn('HARD_STOP_ASK'))
+    || (cfg.hardStopFailClosed && !isOn('HARD_STOP_FAIL_CLOSED')) || (cfg.hardStopMaxEffort && !isOn('HARD_STOP_MAX_EFFORT'))) return true;
   return [['SESSION', cfg.hardStopSessionCredits], ['DAY', cfg.hardStopDailyCredits], ['MONTH', cfg.hardStopMonthlyCredits]].some(([name, limit]) => {
     const m = new RegExp(`^TOKEN_ALERT_HARD_STOP_${name}=([0-9.]+)$`, 'm').exec(text);
     const inFile = m ? Number(m[1]) : 0;
@@ -193,14 +200,27 @@ function activate(context) {
   let otherHomes = [];
   /** The hook state the install offer was last shown for in this window. */
   let offeredFor = '';
+  /** Cost of sessions kept only as events.jsonl, as of a local date; the hook cannot read it. */
+  let imported = { importedMonthCredits: 0, importedDayCredits: 0, date: 0 };
   /** What VS Code Chat cost, for the hook; known after the first refresh. */
   let chat = { month: 0, day: 0, date: 0 };
+  /** The latest successful read of the chat files; null before it and with importHistory off. */
+  /** @type {import('./chat-live').ChatNow | null} */
+  let chatNow = null;
+  let lastChatError = '';
+  /** @type {Promise<void> | null} */
+  let firstChatRead = null;
+  /** Requests with a cost, kept so that deleting a chat does not lower the budget figures. */
+  const chatLedger = path.join(storageDir, 'chat-spend.json');
   const askWatcher = new hookAsk.AskWatcher();
   let lastAskError = '';
   const hookProblem = () => {
     const problem = status.hookProblem(hook, otherHomes, copilotHome());
+    if (!problem && hook && hook.working && vscode.workspace.isTrusted === false) {
+      return { level: /** @type {const} */ ('warning'), text: 'This workspace is not trusted, so Local agent sessions do not run the hook here; Copilot CLI does.', fix: /** @type {const} */ ('') };
+    }
     if (!problem && hook && hook.working && vscode.workspace.getConfiguration('chat').get('useHooks') === false) {
-      return { level: /** @type {const} */ ('warning'), text: 'The VS Code setting chat.useHooks is off, so VS Code Chat does not run the hook; Copilot CLI does.', fix: /** @type {const} */ ('') };
+      return { level: /** @type {const} */ ('warning'), text: 'The VS Code setting chat.useHooks is off, so agent sessions in VS Code do not run the hook; Copilot CLI in a terminal does.', fix: /** @type {const} */ ('') };
     }
     // Installing from Windows into a WSL home is refused: explain, but offer no button for it.
     return problem && lifecycle.isWslHome(copilotHome()) ? { ...problem, fix: /** @type {const} */ ('') } : problem;
@@ -244,12 +264,25 @@ function activate(context) {
   }
 
   /**
-   * Tells the hook what VS Code Chat cost, which it cannot read itself. Only these values are
-   * changed in an existing config.env, and only when they grew or the day changed.
-   * @param {import('./usage').Summary} summary
+   * Remembers the cost of sessions that the hook cannot see (only in events.jsonl) and passes it on.
+   * @param {import('./usage').Summary} cliSummary
+   * @param {Date} asOf Read before the query: across midnight the amounts are then ignored, not misdated.
    */
-  function syncChatSpend(summary) {
-    chat = chatSpend(summary, new Date());
+  function noteImported(cliSummary, asOf) {
+    if (dateNumber(asOf) !== dateNumber(new Date())) return;
+    imported = { importedMonthCredits: num(cliSummary.importedMonthCredits), importedDayCredits: num(cliSummary.importedDayCredits), date: dateNumber(asOf) };
+    if (chatNow && dateNumber(new Date(chatNow.at)) === imported.date) syncChatSpend(chatNow);
+  }
+
+  /**
+   * Tells the hook what VS Code Chat cost, which it cannot read itself. Only these values are
+   * changed in an existing config.env, and only when they grew or the day changed. The date is of
+   * the clock reading the amounts are based on, so midnight cannot come between them (HS-8).
+   * @param {import('./chat-live').ChatNow} read
+   */
+  function syncChatSpend(read) {
+    const now = new Date(read.at);
+    chat = chatSpend(/** @type {any} */ ({ ...read, ...(imported.date === dateNumber(now) ? imported : {}) }), now);
     const home = copilotHome();
     try {
       const file = lifecycle.hookPaths(home).config;
@@ -258,6 +291,38 @@ function activate(context) {
     } catch (err) {
       logError('Could not write the chat cost for the hook', err);
     }
+  }
+
+  /**
+   * Reads the cost of VS Code Chat and passes it to the hook. Independent of the Copilot CLI store,
+   * which may be missing or unreadable while chat still spends (HS-2).
+   */
+  async function readChat() {
+    if (!cfg.importHistory) return;
+    const { dbPath, billingCycleStartDay } = cfg;
+    try {
+      const read = await readChatNow({ vscodeUserDir, ledgerPath: chatLedger, dbPath, historyPath, cycleStartDay: billingCycleStartDay });
+      // The settings changed meanwhile: these figures are for the old ones.
+      if (!cfg.importHistory || cfg.dbPath !== dbPath || cfg.billingCycleStartDay !== billingCycleStartDay) return;
+      chatNow = read;
+      lastChatError = '';
+      syncChatSpend(read);
+    } catch (err) {
+      if (errText(err) !== lastChatError) logError('Could not read the cost of VS Code Chat', err);
+      lastChatError = errText(err);
+    }
+  }
+
+  /**
+   * The summary with chat in every period: from the chat files, or from the history database until
+   * they have been read once.
+   * @param {import('./usage').Summary} cliSummary
+   */
+  function withChatNow(cliSummary) {
+    if (!cfg.importHistory) return withChat({ ...cliSummary, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0 });
+    if (!chatNow) return withChat(cliSummary);
+    const { chatMonthCredits, chatWeekCredits, chatDayCredits, chatHourCredits } = chatNow;
+    return withChat({ ...cliSummary, chatMonthCredits, chatWeekCredits, chatDayCredits, chatHourCredits });
   }
 
   /**
@@ -279,11 +344,15 @@ function activate(context) {
     }
     for (const a of asks) {
       const text = a.text.startsWith(alerts.PRODUCT) ? a.text : `${alerts.PRODUCT}: ${a.text}`;
-      // An error: VS Code hides a warning after some seconds, buttons or not, while the hook waits.
-      vscode.window.showErrorMessage(text, hookAsk.STOP, a.allow).then((/** @type {string|undefined} */ choice) => {
-        const sent = hookAsk.answerAsk(stateDir, a.id, choice === a.allow ? 'allow' : 'stop', Date.now());
-        if (!sent && choice === a.allow) {
-          vscode.window.showWarningMessage(`${alerts.PRODUCT}: the question had expired, so Copilot CLI was stopped. Send a new prompt to be asked again, or pause hard stops from the status bar menu.`);
+      // A dialog in the middle of the window: a notification is easily missed while the hook waits.
+      const detail = `Copilot is waiting for your answer. Without one by ${new Date(a.expires * 1000).toLocaleTimeString()} it is stopped.`;
+      const stop = { title: hookAsk.STOP, isCloseAffordance: true };
+      const allow = { title: a.allow };
+      vscode.window.showWarningMessage(text, { modal: true, detail }, stop, allow).then((/** @type {vscode.MessageItem|undefined} */ choice) => {
+        const allowed = !!choice && choice.title === a.allow;
+        const sent = hookAsk.answerAsk(stateDir, a.id, allowed ? 'allow' : 'stop', Date.now());
+        if (!sent && allowed) {
+          vscode.window.showWarningMessage(`${alerts.PRODUCT}: the question had expired or was already answered, so this choice was not used. If Copilot was stopped, send a new prompt to be asked again, or pause hard stops from the status bar menu.`);
         }
         refresh();
       }).then(undefined, (/** @type {unknown} */ err) => logError('Could not answer the hard-stop question', err));
@@ -302,18 +371,22 @@ function activate(context) {
   }
 
   /**
-   * Offers to install or update the hook when hard stops are on and it is missing or outdated, and
+   * Offers to install or update the hook when hard stops are on and it is missing or outdated, when
+   * an outdated one may still show system notifications that are off in the settings (HS-6), and
    * always when its registration cannot start (Copilot CLI then blocks every tool call).
    */
   function offerHookInstall() {
     const problem = hookProblem();
-    if (!hook || !problem || !problem.fix || (!cfg.hardStopEnabled && !hook.blocking)) return;
+    const outdated = !!hook && hook.state === 'outdated';
+    if (!hook || !problem || !problem.fix || (!cfg.hardStopEnabled && !hook.blocking && !(outdated && !cfg.hookSystemAlerts))) return;
     const key = `${hook.state}:${hook.installedVersion}:${hook.bundledVersion}:${hook.home}`;
     if (offeredFor === key) return;
     offeredFor = key;
     if (Date.now() < Number(context.globalState.get(HOOK_OFFER_SNOOZE_KEY, 0))) return;
     const action = hook.blocking ? 'Install hook again' : problem.fix === 'install' ? 'Install hook' : 'Update hook';
-    const lead = hook.blocking ? 'The Copilot CLI hook cannot start.' : problem.fix === 'install' ? 'Hard stops are on, but nothing enforces them.' : 'Hard stops are on, but the Copilot CLI hook is outdated.';
+    const lead = hook.blocking ? 'The Copilot CLI hook cannot start.' : problem.fix === 'install' ? 'Hard stops are on, but nothing enforces them.'
+      : cfg.hardStopEnabled ? 'Hard stops are on, but the Copilot CLI hook is outdated. Until you update it, Local agent sessions may not be stopped or counted, and alerts may still appear as system notifications.'
+        : 'The Copilot CLI hook is outdated. Until you update it, its alerts may still appear as system notifications.';
     const choices = hook.blocking ? [action, 'Remove hook', 'Later'] : [action, 'Later'];
     vscode.window.showWarningMessage(`Copilot Spend Guard: ${lead} ${problem.text}`, ...choices).then(async (/** @type {string|undefined} */ a) => {
       if (a === action) await installHookCommand();
@@ -339,7 +412,7 @@ function activate(context) {
     await renderSafe();
     // A custom copilotMeter.dbPath puts the hook where only sessions with that COPILOT_HOME find it.
     const elsewhere = !paths.samePath(home, lifecycle.defaultCopilotHome())
-      ? ` Copilot CLI uses it only in sessions started with COPILOT_HOME=${home}, and the Local agent of VS Code Chat reads only ~/.copilot/hooks.`
+      ? ` Copilot CLI uses it only in sessions started with COPILOT_HOME=${home}, and the Local agent in VS Code reads only ~/.copilot/hooks.`
       : '';
     vscode.window.showInformationMessage(`Copilot Spend Guard: hook installed in ${r.hooksDir}. It takes effect in the next Copilot CLI session; run /env there to confirm.${elsewhere}`);
   }
@@ -529,12 +602,13 @@ function activate(context) {
   function dropHistory() {
     historyStats = null;
     historyError = '';
+    chatNow = null;
     try {
       releaseLock(historyLock);
     } catch {
       // Not ours.
     }
-    for (const f of [historyPath, `${historyPath}-wal`, `${historyPath}-shm`, `${historyPath}-journal`]) {
+    for (const f of [historyPath, `${historyPath}-wal`, `${historyPath}-shm`, `${historyPath}-journal`, chatLedger]) {
       try {
         if (fs.existsSync(f)) {
           fs.rmSync(f, { force: true });
@@ -572,7 +646,7 @@ function activate(context) {
     try {
       historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath, vscodeUserDir });
       historyError = '';
-      log.info(`History rebuilt: ${historyStats.cliCalls} older Copilot CLI calls, ${historyStats.vscodeRequests} VS Code Chat requests, ${historyStats.skipped} skipped`);
+      log.info(`History rebuilt: ${historyStats.cliCalls} older Copilot CLI calls, ${historyStats.vscodeRequests} Local chat requests, ${historyStats.skipped} skipped`);
     } catch (err) {
       // Only the first line: SQLite errors can quote the statement that failed.
       historyError = errText(err).slice(0, 200);
@@ -663,7 +737,7 @@ function activate(context) {
     const overrides = cfg.hardStopEnabled
       ? readOverrides(lifecycle.hookPaths(copilotHome()).state, sid, { cycleStartDay: cfg.billingCycleStartDay })
       : undefined;
-    const m = status.lampStates({ summary, status: st, cfg, live, pausedUntil: pausedUntil(), hook, problem: hookProblem(), overrides });
+    const m = status.lampStates({ summary, status: st, cfg, live, pausedUntil: pausedUntil(), hook, problem: hookProblem(), overrides, chatAt: cfg.importHistory && chatNow ? chatNow.at : 0 });
     setLamp(lamps.budget, m.budget);
     setLamp(lamps.effort, m.effort);
     setLamp(lamps.stop, m.stop);
@@ -690,6 +764,12 @@ function activate(context) {
     checkHook();
     syncHookConfig(true);
     offerHookInstall();
+    // The first read can take seconds with many chats; the amount does not wait for it.
+    if (chatNow || !cfg.importHistory) await readChat();
+    else if (!firstChatRead) {
+      firstChatRead = readChat().finally(() => { firstChatRead = null; });
+      firstChatRead.then(() => { if (chatNow) refresh(); });
+    }
     if (!fs.existsSync(cfg.dbPath)) {
       lastGood = null;
       const m = status.noStoreItem(cfg.dbPath);
@@ -699,9 +779,10 @@ function activate(context) {
       return;
     }
     try {
+      const asOf = new Date();
       const cliSummary = await getSummary(cfg.dbPath, history(), queryOpts());
-      syncChatSpend(cliSummary);
-      const summary = withChat(cliSummary);
+      noteImported(cliSummary, asOf);
+      const summary = withChatNow(cliSummary);
       const st = computeStatus(summary, toBudget(cfg));
       const live = status.isLive(summary);
       /** @type {import('./status').ItemModel} */
@@ -788,7 +869,7 @@ function activate(context) {
       return null;
     });
     const [cliSummary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
-    const summary = withChat(cliSummary);
+    const summary = withChatNow(cliSummary);
     return { ...baseModel(), summary, status: computeStatus(summary, toBudget(cfg)), details, comparison: await comparison };
   }
 
@@ -947,6 +1028,8 @@ function activate(context) {
       }
       // The month's chat cost belongs to the old billing month; the refresh below adds the new one.
       if (cfg.billingCycleStartDay !== prev.billingCycleStartDay) chat = { ...chat, month: 0 };
+      // Chat no longer counts: the amounts in config.env would otherwise block until midnight (HS-9).
+      if (!cfg.importHistory && prev.importHistory) chat = { month: 0, day: 0, date: dateNumber(new Date()) };
       syncHookConfig();
       offeredFor = '';
       schedule();

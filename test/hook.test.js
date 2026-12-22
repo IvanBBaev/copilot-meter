@@ -151,6 +151,143 @@ test('HOOK-1: subagentStart maps a sub-agent that has no model calls yet', (impl
   assert.equal(fs.existsSync(path.join(h.state, `agent-${AGENT}`)), false);
 });
 
+// Sub-agents of sub-agents, with the payloads Copilot CLI's runtime 1.0.125 sends: a tool call has the
+// agent's id as sessionId and agentId; subagentStart of a nested one has an internal id as sessionId.
+const CHAIN = ['0958c03e-0000-4000-8000-000000000001', '0958c03e-0000-4000-8000-000000000002', '0958c03e-0000-4000-8000-000000000003'];
+const parentOf = (/** @type {number} */ depth) => (depth === 1 ? SESSION : CHAIN[depth - 2]);
+const agentCall = (/** @type {number} */ depth, more = {}) => ({
+  sessionId: CHAIN[depth - 1], timestamp: Date.now(), cwd: '/work/repo', toolCallId: 'call_1', toolName: 'bash', toolArgs: { command: 'ls' },
+  agentId: CHAIN[depth - 1], agentType: 'general-purpose', parentAgentId: parentOf(depth), ...more,
+});
+const agentStart = (/** @type {number} */ depth) => ({
+  sessionId: depth === 1 ? SESSION : `8dc8268c-0000-4000-8000-00000000000${depth}`, timestamp: Date.now(), cwd: '/work/repo', transcriptPath: '',
+  agentName: 'general-purpose', agentId: CHAIN[depth - 1], agentType: 'general-purpose', parentAgentId: parentOf(depth),
+});
+/** A session at 500 credits with sub-agents three deep, and a busy unrelated session in the same folder. */
+function nestedHome(/** @type {'bash'|'node'} */ impl, /** @type {Record<string, string|number>} */ config = {}) {
+  const h = hookHome({ impl });
+  for (const id of [SESSION, 'sess-unrelated']) h.addSession(id, '/work/repo');
+  h.addUsage(SESSION, 500);
+  h.addUsage('sess-unrelated', 9000, { effort: 'max' });
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0, ...config });
+  return h;
+}
+const mapped = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {number} */ depth) => h.stateFile(`agent-${CHAIN[depth - 1]}`);
+const reasonOf = (/** @type {{ stdout: string }} */ r) => decision(r.stdout)?.permissionDecisionReason || '';
+
+test('nested sub-agents, 2 and 3 deep: the session limit, a held Stop and Allow are those of the session', (impl) => {
+  const h = nestedHome(impl, { HARD_STOP_ASK: 1, HARD_STOP_REPEAT_CREDITS: 50 });
+  for (const depth of [1, 2, 3]) {
+    h.run('subagentStart', agentStart(depth));
+    assert.equal(mapped(h, depth), `${SESSION}\n${parentOf(depth)}\n`);
+  }
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3), { STUB_ANSWER: STOP })), /This session has used 500 AI credits.*The user chose Stop/);
+  assert.notEqual(h.stateFile(`stopped-${SESSION}`), null, 'recorded for the session');
+  for (const depth of [2, 3]) {
+    h.expireCache();
+    assert.match(reasonOf(h.run('preToolUse', agentCall(depth), { STUB_ANSWER: ALLOW })), /The user chose Stop/);
+  }
+  assert.equal(h.dialogs(), 1, 'a held Stop asks nobody again');
+  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+  h.expireCache();
+  assert.equal(h.run('preToolUse', agentCall(2), { STUB_ANSWER: ALLOW }).stdout, '');
+  assert.equal(h.stateFile(`allow-session-${SESSION}`), '550.00\n');
+  assert.equal(h.run('preToolUse', agentCall(3), { STUB_ANSWER: STOP }).stdout, '', 'the Allow counts at every depth');
+  assert.equal(h.dialogs(), 2);
+  h.addUsage(SESSION, 60, { agent: CHAIN[2] });
+  h.expireCache();
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3), { STUB_ANSWER: STOP })), /has used 560/, 'and ends for all of them');
+});
+
+test('nested sub-agents: max effort is the agent\'s own, and allowed for the session', (impl) => {
+  const h = nestedHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_MAX_EFFORT: 1 });
+  for (const depth of [1, 2, 3]) h.run('subagentStart', agentStart(depth));
+  h.addUsage(SESSION, 1, { agent: CHAIN[1], effort: 'max' });
+  assert.match(reasonOf(h.run('preToolUse', agentCall(2))), /reasoning effort max/);
+  assert.equal(h.run('preToolUse', agentCall(3)).stdout, '', 'another agent, on high');
+  h.addUsage(SESSION, 1, { agent: CHAIN[2], effort: 'max' });
+  h.expireCache();
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3))), /reasoning effort max/);
+  fs.writeFileSync(path.join(h.state, `allow-effort-${SESSION}`), '1\n');
+  h.expireCache();
+  assert.equal(h.run('preToolUse', agentCall(3)).stdout, '');
+});
+
+test('nested sub-agents: a tool call before subagentStart, and after an ancestor has ended', (impl) => {
+  const h = nestedHome(impl);
+  h.run('subagentStart', agentStart(1));
+  assert.match(reasonOf(h.run('preToolUse', agentCall(2))), /has used 500/, 'its own start was not seen');
+  assert.equal(mapped(h, 2), `${SESSION}\n${CHAIN[0]}\n`, 'remembered');
+  h.run('subagentStop', { ...agentStart(1), agentId: CHAIN[0] });
+  assert.equal(mapped(h, 1), null);
+  h.expireCache();
+  assert.match(reasonOf(h.run('preToolUse', agentCall(2))), /has used 500/, 'a background agent outlives its parent');
+  h.run('subagentStart', agentStart(3));
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3))), /has used 500/);
+
+  // No start was seen at all: the store's rows of the parent carry the session.
+  const late = nestedHome(impl);
+  late.addUsage(SESSION, 1, { agent: CHAIN[1] });
+  assert.match(reasonOf(late.run('preToolUse', agentCall(3))), /has used 501/);
+  assert.equal(mapped(late, 3), `${SESSION}\n${CHAIN[1]}\n`);
+});
+
+test('nested sub-agents: map files of the earlier version, with the wrong parent, are corrected', (impl) => {
+  const h = nestedHome(impl);
+  fs.mkdirSync(h.state, { recursive: true });
+  fs.writeFileSync(path.join(h.state, `agent-${CHAIN[0]}`), `${SESSION}\n`);
+  for (const d of [2, 3]) fs.writeFileSync(path.join(h.state, `agent-${CHAIN[d - 1]}`), `${agentStart(d).sessionId}\n`);
+  // Depth 3 first: its parent's file is still wrong, so the store has to tell.
+  h.addUsage(SESSION, 1, { agent: CHAIN[1] });
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3))), /has used 501/);
+  assert.match(reasonOf(h.run('preToolUse', agentCall(2))), /has used 501/);
+  for (const d of [2, 3]) assert.equal(mapped(h, d), `${SESSION}\n${parentOf(d)}\n`);
+
+  // A start below a wrong file inherits it; it is corrected as soon as the parent's file is.
+  const g = nestedHome(impl);
+  g.run('subagentStart', agentStart(1));
+  fs.writeFileSync(path.join(g.state, `agent-${CHAIN[1]}`), `${agentStart(2).sessionId}\n`);
+  g.run('subagentStart', agentStart(3));
+  g.run('preToolUse', agentCall(2));
+  assert.match(reasonOf(g.run('preToolUse', agentCall(3))), /has used 500/);
+});
+
+test('nested sub-agents: an unknown parent or a cycle ends, and is never measured against another session', (impl) => {
+  const h = nestedHome(impl);
+  for (const [depth, more] of /** @type {[number, object][]} */ ([[3, {}], [2, { parentAgentId: CHAIN[1] }]])) {
+    const r = h.run('preToolUse', agentCall(depth, more));
+    assert.deepEqual([r.status, r.stdout], [0, ''], 'only the day and month limits');
+  }
+  fs.writeFileSync(path.join(h.state, `agent-${CHAIN[0]}`), `${CHAIN[2]}\n${CHAIN[2]}\n`);
+  fs.writeFileSync(path.join(h.state, `agent-${CHAIN[1]}`), `${CHAIN[0]}\n${CHAIN[0]}\n`);
+  h.expireCache();
+  h.run('subagentStart', agentStart(3));
+  for (const depth of [2, 3]) assert.deepEqual([h.run('preToolUse', agentCall(depth)).stdout], ['']);
+  assert.doesNotMatch(h.log(), /measured against|error:/);
+  assert.equal(h.log().match(new RegExp(`sub-agent ${CHAIN[2]}: the store has no session`, 'g'))?.length, 1, 'logged once');
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0, HARD_STOP_DAY: 200 });
+  h.expireCache();
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3))), /Today's usage/);
+  // The store learns the agent's session: the cycle no longer matters.
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  h.addUsage(SESSION, 1, { agent: CHAIN[2] });
+  h.expireCache();
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3))), /has used 501/);
+});
+
+test('nested sub-agents: parentAgentId counts at the top level of an agent\'s own call only', (impl) => {
+  const h = nestedHome(impl);
+  // Written by the model, or about someone else.
+  h.run('preToolUse', { sessionId: 'sess-unrelated', toolArgs: { agentId: 'sess-unrelated', parentAgentId: SESSION } });
+  h.run('preToolUse', { sessionId: 'sess-unrelated', agentId: CHAIN[0], parentAgentId: SESSION });
+  assert.equal(h.stateFile('agent-sess-unrelated'), null);
+  h.run('subagentStart', agentStart(1));
+  h.run('sessionEnd', { sessionId: CHAIN[0] });
+  fs.writeFileSync(path.join(h.state, `stopped-${SESSION}`), '');
+  h.run('sessionEnd', { sessionId: CHAIN[0] });
+  assert.notEqual(h.stateFile(`stopped-${SESSION}`), null, 'the end of a sub-agent does not clear the session\'s Stop');
+});
+
 test('HOOK-1: max effort of a sub-agent is its own latest call', (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 1, { effort: 'high' });
@@ -187,13 +324,23 @@ test('HOOK-7: Stop holds until the next user prompt, without a new dialog', (imp
   assert.equal(h.dialogs(), 2, 'asks again after the user prompt');
 });
 
-test('an unanswered dialog counts as Stop', (impl) => {
+test('HS-4: an unanswered dialog blocks like Stop, but is not called the user\'s choice', (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   const d = decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW, STUB_GAVE_UP: '1' }).stdout);
   assert.equal(d?.permissionDecision, 'deny');
-  assert.equal(fs.existsSync(path.join(h.state, `stopped-${SESSION}`)), true);
+  assert.match(d.permissionDecisionReason, /Nobody answered the confirmation question in time\. Do not retry/);
+  assert.equal(h.stateFile(`stopped-${SESSION}`), 'unanswered\n');
+  assert.match(h.log(), /hard stop: no answer, stopped \(day, session /);
+  h.expireCache();
+  const again = decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout);
+  assert.deepEqual(again, d, 'held, with the same words');
+  assert.equal(h.dialogs(), 1, 'and not asked again before the next prompt');
+  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+  assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP }).stdout)?.permissionDecision, 'deny');
+  assert.equal(h.stateFile(`stopped-${SESSION}`), '', 'a chosen Stop');
+  assert.match(h.log(), /hard stop: stopped \(day, session /);
 });
 
 test('SEC-8 / UX-2: Allow lifts only the reached limit, by the configured step', (impl) => {
@@ -527,7 +674,7 @@ test('WIN-12: a hook killed while it asks counts as Stop, until the next prompt'
   h.expireCache();
   const d = decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout);
   assert.equal(d?.permissionDecision, 'deny');
-  assert.match(d.permissionDecisionReason, /The user chose Stop/);
+  assert.match(d.permissionDecisionReason, /Nobody answered the confirmation question in time/);
   assert.equal(h.dialogs(), 1, 'not asked again in the same turn');
   assert.match(h.log(), /was ended before an answer; recorded as Stop/);
   h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
@@ -833,7 +980,7 @@ test('VS Code question: no answer, and answers that are not valid, end as Stop w
     const r = await run.done;
     assert.equal(r.status, 0, name);
     assert.ok(Date.now() / 1000 >= q.expires, `${name}: waits until it expires`);
-    assert.match(decision(r.stdout)?.permissionDecisionReason || '', /The user chose Stop/, name);
+    assert.match(decision(r.stdout)?.permissionDecisionReason || '', /Nobody answered the confirmation question in time/, name);
     assert.ok(stopped(h), name);
     assertClean(h);
     if (name === 'a symlink') assert.ok(fs.existsSync(path.join(h.home, 'answer.json')), 'the target is not removed');
@@ -1179,6 +1326,74 @@ test('chat: the question in VS Code works, with Stop and Allow kept per chat ses
   assertClean(h);
 });
 
+/** Makes the recorded Stop of a session `minutes` old. */
+const ageStop = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string} */ sid, /** @type {number} */ minutes) => {
+  const t = new Date(Date.now() - minutes * 60000);
+  fs.utimesSync(path.join(h.state, `stopped-${sid}`), t, t);
+};
+
+nodeTest('HS-3: where the hook never sees a chat prompt, a Stop in chat ends after 5 minutes and the question returns', async () => {
+  const h = vscodeHome('node', { HARD_STOP_SESSION: 0, HARD_STOP_DAY: 100 });
+  const env = { TOKEN_ALERT_CHAT_STOP_EXPIRES: '1' };
+  for (const session_id of [CHAT, undefined]) {
+    const sid = session_id || 'none';
+    let run = h.start('preToolUse', chatTool({ session_id }), env);
+    let [q] = await questions(h);
+    answer(h, q.id, { id: q.id, answer: 'stop' });
+    assert.match(chatReads(await run.done), /^deny: .*The user chose Stop\. .* The user can be asked again 5 minutes later\.$/);
+    ageStop(h, sid, 4.5);
+    h.expireCache();
+    assert.match(chatReads(h.run('preToolUse', chatTool({ session_id }), env)), /^deny: .*The user chose Stop/, 'still held');
+    ageStop(h, sid, 5.1);
+    h.expireCache();
+    alive(h);
+    run = h.start('preToolUse', chatTool({ session_id }), env);
+    [q] = await questions(h);
+    assert.equal(h.stateFile(`stopped-${sid}`), null);
+    answer(h, q.id, { id: q.id, answer: 'stop' });
+    assert.match(chatReads(await run.done), /^deny: /, 'an ended Stop asks; it never allows by itself');
+    assert.match(h.log(), new RegExp(`the Stop in chat ${session_id || '\\(no id\\)'} ended after 5 minutes`));
+    h.expireCache();
+  }
+  assertClean(h);
+});
+
+test('HS-3: everywhere else a Stop waits for the next prompt, however old it is', (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_DAY: 100 });
+  for (const sid of [CHAT, SESSION]) {
+    fs.writeFileSync(path.join(h.state, `stopped-${sid}`), '');
+    ageStop(h, sid, 600);
+  }
+  // The variable is for the Local agent's command: a Copilot CLI payload does not heed it.
+  assert.match(decision(h.run('preToolUse', { sessionId: SESSION }, { TOKEN_ALERT_CHAT_STOP_EXPIRES: '1' }).stdout)?.permissionDecisionReason, /The user chose Stop.*tell the user\.$/);
+  assert.match(chatReads(h.run('preToolUse', chatTool())), /^deny: .*The user chose Stop.*tell the user\.$/);
+  assert.ok(stopped(h) && h.stateFile(`stopped-${CHAT}`) !== null);
+  assert.deepEqual(asks(h), []);
+});
+
+test('HS-10: a call that waited for another question and has no time left to ask says so', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_DAY: 100, HARD_STOP_ASK_TIMEOUT: 90 });
+  const first = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  const second = h.start('preToolUse', { sessionId: 'sess-other' });
+  const beat = setInterval(() => alive(h), 2000);
+  await new Promise((r) => setTimeout(r, (110 - 90 + 2) * 1000));
+  answer(h, q.id, { id: q.id, answer: 'stop' });
+  assert.match(decision((await first.done).stdout)?.permissionDecisionReason, /The user chose Stop/);
+  const d = decision((await second.done).stdout);
+  clearInterval(beat);
+  assert.equal(d?.permissionDecision, 'deny');
+  assert.match(d.permissionDecisionReason, /There was no time left to ask the user during this call\. Stop working and tell the user\.$/);
+  assert.equal(h.stateFile('stopped-sess-other'), null, 'nothing is recorded: the next call asks');
+  h.expireCache();
+  alive(h);
+  const next = h.start('preToolUse', { sessionId: 'sess-other' });
+  const [again] = await questions(h);
+  answer(h, again.id, { id: again.id, answer: 'allow' });
+  assert.equal((await next.done).stdout, '');
+  assertClean(h);
+});
+
 test('chat: a tool call without a session id is limited too, and a prompt lifts its Stop', async (impl) => {
   const h = vscodeHome(impl, { HARD_STOP_DAY: 100 });
   const run = h.start('preToolUse', chatTool({ session_id: undefined }));
@@ -1196,6 +1411,6 @@ test('chat: SIGTERM (VS Code\'s timeout or cancel) while asking is a deny with e
   const run = h.start('preToolUse', chatTool());
   await questions(h);
   run.child.kill('SIGTERM');
-  assert.match(chatReads(await run.done), /^deny: /);
+  assert.match(chatReads(await run.done), /^deny: .*Nobody answered the confirmation question in time/);
   assertClean(h);
 });

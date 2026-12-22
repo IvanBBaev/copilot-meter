@@ -38,19 +38,28 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
   "Continue all sessions" are gone.
 - After **Stop** the session stays blocked until you send it a new prompt.
 - Sub-agent tool calls count toward the session that started them.
+- With several VS Code windows, the question moves to another window when the one showing it is closed. It can
+  stay visible in a second window after it was answered; the first answer counts.
 - New setting `hardStopFailClosed` (off by default): refuse tool calls when usage cannot be read. In either
   case you are warned.
 - "Copilot" sessions in VS Code run the hook in the same way as Copilot CLI. Hook runs in them have been seen
   on macOS; refusing a tool call there has not been tried yet with this version.
 - Experimental: the hook is written to stop tool calls of Local agent sessions in VS Code too, at the daily and
   monthly limits. It needs `chat.useHooks`, a preview feature of VS Code, and has not been confirmed in a
-  running VS Code.
+  running VS Code. The hard-stop lamp says when `chat.useHooks` is off or the workspace is not trusted.
 
 ### Cost of Local agent sessions in VS Code
 
 - The cost VS Code recorded for Local sessions counts toward the budget, the alerts and the daily and monthly
-  limits. VS Code records it for some requests only. A request counts after it has finished, with a delay.
+  limits. VS Code records it for some requests only.
+- For the budget and the limits it is read at every refresh (`refreshSeconds`). VS Code saves chats about once a
+  minute and seems to record the cost of a request only when it ends, so one long request can pass a limit.
+- The daily and monthly limits count it also without any Copilot CLI data. The status bar amount, the budget
+  alerts in VS Code and the details view still need that data.
+- A cost that was read keeps counting after the chat is deleted. For this the extension keeps the ids, time and
+  credits of each request for 62 days in `chat-spend.json`, without any text.
 - The details view shows it by model, workspace and day, with "not recorded" where there is none.
+  This view and the exports use the imported history, so they can lag behind the budget.
 
 ### Budget and settings
 
@@ -61,7 +70,10 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
 - Every setting is a user setting. Values in a workspace are ignored, so a repository cannot change budgets,
   hard stops or the data path. `dbPath` must be absolute.
 - The price per credit must be above 0. Refresh and re-import intervals have an upper bound.
-- `importHistory` off now deletes the imported data.
+- `importHistory` off now deletes the imported data, including `chat-spend.json`, and stops counting Local
+  sessions.
+- The extension offers the hook update also with hard stops off, while `hookSystemAlerts` is off: an outdated hook
+  may still show system notifications.
 - `statusBarPriority` and `showLiveIndicator` no longer do anything. Settings for fine-tuning are only in VS Code's own
   Settings, no longer in the form.
 

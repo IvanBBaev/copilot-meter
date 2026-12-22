@@ -85,6 +85,7 @@
     "alerts.js",
     "export.js",
     "chat-budget.js",
+    "chat-live.js",
     "hook-ask.js",
     "analytics.js",
     "session-view.js",
@@ -412,7 +413,7 @@
         "copilotMeter.refreshSeconds": {
           "type": "integer",
           "default": 30,
-          "description": "How often the status bar re-reads the usage data.",
+          "description": "How often the usage data is read again, including the cost of Local agent sessions in VS Code for the budget and limits.",
           "scope": "application",
           "minimum": 5,
           "maximum": 3600
@@ -436,13 +437,13 @@
         "copilotMeter.importHistory": {
           "type": "boolean",
           "default": true,
-          "description": "Import Copilot CLI sessions that exist only as events.jsonl, and requests of Local agent sessions in VS Code, into the extension's own history database. Off deletes that database, and the cost of Local sessions then no longer counts toward the budget and limits.",
+          "description": "Import Copilot CLI sessions that exist only as events.jsonl, and requests of Local agent sessions in VS Code, into the extension's own history database. Off deletes that database and the saved cost of chat requests, and the cost of Local sessions then no longer counts toward the budget and limits.",
           "scope": "application"
         },
         "copilotMeter.historyRebuildMinutes": {
           "type": "integer",
           "default": 15,
-          "description": "How often the history database is rebuilt. The cost of Local agent sessions in VS Code is updated with it.",
+          "description": "How often the history database is rebuilt. The details view and exports read older sessions and Local agent sessions in VS Code from it; the budget and limits do not wait for it.",
           "scope": "application",
           "minimum": 1,
           "maximum": 1440

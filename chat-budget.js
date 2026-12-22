@@ -54,14 +54,20 @@ function rowsWithChat(rows, chatDaily, key) {
 }
 
 /**
- * What the hook is told about chat: it cannot read it itself.
+ * What the hook is told about cost it cannot read itself: chat, and Copilot CLI sessions that exist
+ * only as events.jsonl. The latter are already part of monthCredits and dayCredits, so withChat
+ * must not add them.
  * @param {Summary} summary
  * @param {Date} now
  * @returns {ChatSpend}
  */
 function chatSpend(summary, now) {
   const s = withChat(summary);
-  return { month: Math.round(s.chatMonthCredits), day: Math.round(s.chatDayCredits), date: dateNumber(now) };
+  return {
+    month: Math.round(s.chatMonthCredits + Math.max(0, num(summary.importedMonthCredits))),
+    day: Math.round(s.chatDayCredits + Math.max(0, num(summary.importedDayCredits))),
+    date: dateNumber(now),
+  };
 }
 
 /**

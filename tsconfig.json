@@ -10,5 +10,5 @@
     "types": ["node", "vscode"],
     "skipLibCheck": true
   },
-  "include": ["extension.js", "format.js", "status.js", "hook-state.js", "view.js", "usage.js", "stats.js", "history.js", "db.js", "worker.js", "paths.js", "settings.js", "compare.js", "cli-report.js", "cli-doctor.js", "cli-watch.js", "analytics.js", "session-view.js", "alerts.js", "export.js", "chat-budget.js", "hook-ask.js", "settings-migration.js", "onboarding.js", "quickpick.js", "hook-lifecycle.js", "owner-lock.js", "hook/token-alert.js", "bin/cli.js", "scripts/*.js", "test/*.js"]
+  "include": ["extension.js", "format.js", "status.js", "hook-state.js", "view.js", "usage.js", "stats.js", "history.js", "db.js", "worker.js", "paths.js", "settings.js", "compare.js", "cli-report.js", "cli-doctor.js", "cli-watch.js", "analytics.js", "session-view.js", "alerts.js", "export.js", "chat-budget.js", "chat-live.js", "hook-ask.js", "settings-migration.js", "onboarding.js", "quickpick.js", "hook-lifecycle.js", "owner-lock.js", "hook/token-alert.js", "bin/cli.js", "scripts/*.js", "test/*.js"]
 }

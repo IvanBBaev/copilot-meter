@@ -88,6 +88,7 @@ const load = /** @type {any} */ (Module)._load;
 const usage = require('../usage');
 const historyModule = require('../history');
 const lifecycle = require('../hook-lifecycle');
+const { num } = require('../format');
 
 /** @type {any} */
 let nextSummary = null;
@@ -109,6 +110,16 @@ usage.getDetails = async (/** @type {string} */ _db, /** @type {any} */ period, 
 /** @type {any[]} */
 const historyCalls = [];
 historyModule.buildHistory = async (/** @type {any} */ opts) => { historyCalls.push(opts); return { cliSessions: 0, cliCalls: 0, vscodeSessions: 0, vscodeRequests: 0, skipped: 0, builtAt: new Date().toISOString() }; };
+
+/** The chat figures come from nextSummary; an Error makes the read fail. */
+/** @type {Error | null} */
+let chatFails = null;
+let chatAt = 0;
+require('../chat-live').readChatNow = async () => {
+  if (chatFails) throw chatFails;
+  const s = nextSummary || {};
+  return { at: chatAt || Date.now(), chatMonthCredits: s.chatMonthCredits || 0, chatWeekCredits: s.chatWeekCredits || 0, chatDayCredits: s.chatDayCredits || 0, chatHourCredits: s.chatHourCredits || 0, unread: 0 };
+};
 
 const ext = require('../extension');
 const state = new Map();
@@ -367,7 +378,7 @@ test('extension wiring', async (t) => {
     nextSummary = summary({ chatMonthCredits: 50, chatDayCredits: 30 });
     await commands['copilotMeter.refresh']();
     assert.equal(item().text, '$10.00');
-    assert.match(item().tooltip.value, /VS Code Chat \| \$0\.50/);
+    assert.match(item().tooltip.value, /Local chat \| \$0\.50/);
     const env = () => fs.readFileSync(paths.config, 'utf8');
     assert.match(env(), /^TOKEN_ALERT_CHAT_MONTH=50$/m);
     await setSettings({ workdays: 20 });
@@ -380,14 +391,126 @@ test('extension wiring', async (t) => {
     await setSettings({ billingCycleStartDay: undefined });
   });
 
+  await t.test('HS-7: sessions kept only as events.jsonl reach the hook, and are not added to the budget twice', async () => {
+    const value = (/** @type {string} */ k) => (new RegExp(`^TOKEN_ALERT_CHAT_${k}=(.*)$`, 'm').exec(fs.readFileSync(lifecycle.hookPaths(home).config, 'utf8')) || [])[1];
+    const before = { month: Number(value('MONTH')), day: Number(value('DAY')) };
+    nextSummary = summary({ chatMonthCredits: before.month + 100, chatDayCredits: before.day + 100, importedMonthCredits: 20, importedDayCredits: 10 });
+    await commands['copilotMeter.refresh']();
+    assert.deepEqual([value('MONTH'), value('DAY')], [String(before.month + 120), String(before.day + 110)]);
+    assert.equal(item().text, `$${((num(summary().monthCredits) + before.month + 100) / 100).toFixed(2)}`);
+    nextSummary = summary();
+    await commands['copilotMeter.refresh']();
+  });
+
+  await t.test('HS-2: chat reaches the hook without a Copilot CLI store and when the store cannot be read', async () => {
+    const chatDay = () => (/^TOKEN_ALERT_CHAT_DAY=(.*)$/m.exec(fs.readFileSync(lifecycle.hookPaths(home).config, 'utf8')) || [])[1];
+    fs.renameSync(db, `${db}.away`);
+    nextSummary = summary({ chatMonthCredits: 5000, chatDayCredits: 5000 });
+    await commands['copilotMeter.refresh']();
+    assert.equal(chatDay(), '5000');
+    fs.renameSync(`${db}.away`, db);
+    failWith = new Error('no such column: model');
+    nextSummary = summary({ chatMonthCredits: 6000, chatDayCredits: 6000 });
+    await commands['copilotMeter.refresh']();
+    failWith = null;
+    assert.equal(chatDay(), '6000');
+  });
+
+  await t.test('HS-9: turning importHistory off takes chat out of the limits at once', async () => {
+    const file = lifecycle.hookPaths(home).config;
+    fs.writeFileSync(path.join(storage, 'chat-spend.json'), '{}');
+    await setSettings({ importHistory: false });
+    assert.match(fs.readFileSync(file, 'utf8'), /^TOKEN_ALERT_CHAT_MONTH=0\nTOKEN_ALERT_CHAT_DAY=0$/m);
+    assert.equal(fs.existsSync(path.join(storage, 'chat-spend.json')), false);
+    assert.equal(item().text, '$9.50');
+    nextSummary = summary();
+    await setSettings({ importHistory: undefined });
+  });
+
+  await t.test('an "Allow" is compared with totals that include VS Code Chat, and the lamp tells the age of the chat cost', async () => {
+    const stateDir = lifecycle.hookPaths(home).state;
+    fs.mkdirSync(stateDir, { recursive: true });
+    const now = new Date();
+    const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    fs.writeFileSync(path.join(stateDir, 'allow-day'), `${day}|300\n`);
+    // An earlier subtest left a Stop for sess-1.
+    const other = { lastSession: { ...summary().lastSession, id: 'sess-2' } };
+    // 120 credits of Copilot CLI and 100, then 200, of chat; limit 200, lifted until 300.
+    nextSummary = summary({ chatMonthCredits: 100, chatDayCredits: 100, ...other });
+    await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 2 });
+    assert.match(lamp('stop').tooltip, /Hard stop reached \(daily, allowed until \$3\.00 today\)/);
+    nextSummary = summary({ chatMonthCredits: 200, chatDayCredits: 200, ...other });
+    await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /Hard stop reached \(daily\): .*Local chat cost as of /);
+    fs.rmSync(path.join(stateDir, 'allow-day'));
+    nextSummary = summary(other);
+    chatAt = Date.now() - 11 * 60 * 1000;
+    await commands['copilotMeter.refresh']();
+    chatAt = 0;
+    chatFails = new Error('disk error');
+    await commands['copilotMeter.refresh']();
+    await commands['copilotMeter.refresh']();
+    chatFails = null;
+    assert.match(lamp('stop').tooltip, /Local chat cost could not be read since/);
+    assert.equal(lamp('stop').color.id, 'charts.yellow');
+    assert.equal(logged.filter((l) => /disk error/.test(l)).length, 1, 'logged once');
+    nextSummary = summary();
+    await setSettings({ hardStopEnabled: false, hardStopDailyUsd: undefined });
+  });
+
+  await t.test('HS-5: the refresh repairs a config.env written by a 0.5.x window', async () => {
+    const file = lifecycle.hookPaths(home).config;
+    const drop = (/** @type {RegExp} */ re, by = '') => fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(re, by));
+    drop(/^TOKEN_ALERT_SYSTEM_ALERTS=.*\n/m);
+    await commands['copilotMeter.refresh']();
+    assert.match(fs.readFileSync(file, 'utf8'), /^TOKEN_ALERT_SYSTEM_ALERTS=0$/m, 'also with hard stops off');
+    await setSettings({ hardStopEnabled: true, hardStopAskToContinue: false });
+    for (const [line, looser] of [['HARD_STOP=1', 'HARD_STOP=0'], ['HARD_STOP_ASK=0', 'HARD_STOP_ASK=1']]) {
+      drop(new RegExp(`^TOKEN_ALERT_${line}$`, 'm'), `TOKEN_ALERT_${looser}`);
+      await commands['copilotMeter.refresh']();
+      assert.match(fs.readFileSync(file, 'utf8'), new RegExp(`^TOKEN_ALERT_${line}$`, 'm'));
+    }
+    await setSettings({ hardStopEnabled: false, hardStopAskToContinue: undefined });
+    drop(/^TOKEN_ALERT_SYSTEM_ALERTS=0$/m, 'TOKEN_ALERT_SYSTEM_ALERTS=1');
+    await commands['copilotMeter.refresh']();
+    assert.match(fs.readFileSync(file, 'utf8'), /^TOKEN_ALERT_SYSTEM_ALERTS=1$/m, 'another editor\'s choice is left alone');
+    await setSettings({});
+  });
+
+  await t.test('HS-6: an outdated hook is offered for update with hard stops off, unless system notifications are wanted', async () => {
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: lifecycle.ownRuntime() }).ok, true);
+    const { script, nodeScript } = lifecycle.hookPaths(home);
+    for (const f of [script, nodeScript]) if (fs.existsSync(f)) fs.appendFileSync(f, '\n');
+    const offers = () => warnings.filter((w) => /hook is outdated/.test(w.m));
+    warnings.length = 0;
+    await setSettings({ hookSystemAlerts: true });
+    assert.equal(offers().length, 0);
+    await setSettings({ hookSystemAlerts: undefined });
+    assert.equal(offers().length, 1);
+    assert.match(offers()[0].m, /alerts may still appear as system notifications/);
+    await setSettings({ hardStopEnabled: true });
+    assert.match(offers()[1].m, /Local agent sessions may not be stopped or counted/);
+    await setSettings({ hardStopEnabled: false });
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: lifecycle.ownRuntime() }).ok, true);
+  });
+
+  await t.test('HS-11: the stop lamp says when the workspace is not trusted', async () => {
+    await setSettings({ hardStopEnabled: true });
+    /** @type {any} */ (vscode.workspace).isTrusted = false;
+    await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /not trusted, so Local agent sessions do not run the hook/);
+    delete /** @type {any} */ (vscode.workspace).isTrusted;
+    await setSettings({ hardStopEnabled: false });
+  });
+
   await t.test('a hard-stop question is asked in VS Code and answered through the state folder', async () => {
     const paths = lifecycle.hookPaths(home);
     await setSettings({ hardStopEnabled: true, hardStopDailyUsd: 20 });
-    const { showErrorMessage } = vscode.window;
+    const { showWarningMessage } = vscode.window;
     /** @type {any[]} */
     const asked = [];
     let click = true;
-    vscode.window.showErrorMessage = async (/** @type {any[]} */ ...a) => { asked.push(a); return click ? a[2] : undefined; };
+    vscode.window.showWarningMessage = async (/** @type {any[]} */ ...a) => { if (!a[1]?.modal) return undefined; asked.push(a); return click ? a[3] : undefined; };
     const at = Math.floor(Date.now() / 1000);
     const put = (/** @type {string} */ q) => fs.writeFileSync(path.join(paths.state, `vscode-ask-${q}.json`), JSON.stringify({ id: q, at, expires: at + 60, text: 'Daily limit reached', allow: 'Allow $20 more' }));
     const answerFile = (/** @type {string} */ q) => path.join(paths.state, `vscode-answer-${q}.json`);
@@ -398,7 +521,10 @@ test('extension wiring', async (t) => {
     const id = 'question-from-the-hook';
     put(id);
     assert.deepEqual(await answered(id), { id, answer: 'allow' });
-    assert.deepEqual(asked, [['Copilot Spend Guard: Daily limit reached', 'Stop', 'Allow $20 more']]);
+    const [text, options, stop, allow] = asked[0];
+    assert.equal(asked.length, 1);
+    assert.deepEqual([text, options.modal, stop, allow], ['Copilot Spend Guard: Daily limit reached', true, { title: 'Stop', isCloseAffordance: true }, { title: 'Allow $20 more' }]);
+    assert.match(options.detail, /Without one by .+ it is stopped/);
     assert.ok(Date.now() / 1000 - Number(fs.readFileSync(path.join(paths.state, 'vscode-alive'), 'utf8')) < 30);
     click = false;
     put('question-that-is-closed');
@@ -410,7 +536,7 @@ test('extension wiring', async (t) => {
     await tick(2500);
     assert.equal(asked.length, 2);
     assert.equal(fs.existsSync(path.join(paths.state, 'vscode-alive')), false);
-    vscode.window.showErrorMessage = showErrorMessage;
+    vscode.window.showWarningMessage = showWarningMessage;
     await setSettings({ hookSystemAlerts: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });
   });
 
@@ -419,7 +545,7 @@ test('extension wiring', async (t) => {
     await setSettings({ hardStopEnabled: true });
     settings.useHooks = false;
     await commands['copilotMeter.refresh']();
-    assert.match(lamp('stop').tooltip, /chat\.useHooks is off, so VS Code Chat does not run the hook/);
+    assert.match(lamp('stop').tooltip, /chat\.useHooks is off, so agent sessions in VS Code do not run the hook/);
     delete settings.useHooks;
     await commands['copilotMeter.refresh']();
     assert.doesNotMatch(lamp('stop').tooltip, /useHooks/);
