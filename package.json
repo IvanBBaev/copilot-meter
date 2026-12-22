@@ -364,7 +364,7 @@
   },
   "scripts": {
     "package": "bash scripts/package.sh",
-    "check": "node --check extension.js && node --check usage.js && node --check history.js && node --check settings.js && node --check bin/cli.js && bash -n hook/token-alert.sh",
+    "check": "node --check extension.js && node --check usage.js && node --check history.js && node --check settings.js && node --check bin/cli.js && bash -n hook/token-alert.sh && node --test test/forecast.test.js",
     "sync-settings": "node scripts/sync-settings.js",
     "install-hook": "bash scripts/install-hook.sh",
     "vsce:package": "vsce package --target darwin-arm64 && vsce package --target darwin-x64"

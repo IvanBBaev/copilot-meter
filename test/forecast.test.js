@@ -1,0 +1,42 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { computeStatus } = require('../usage');
+
+process.env.TZ = 'Europe/Sofia';
+
+/**
+ * @param {string} localTime
+ * @param {number} credits
+ * @param {{cycleStartDay?: number, billingCycleStartDay?: number}} [options]
+ */
+function forecast(localTime, credits, options = {}) {
+  return computeStatus(
+    { monthCredits: credits, weekCredits: 1, dayCredits: 1, hourCredits: 0, monthCalls: 1, dayCalls: 1, lastSession: null },
+    { monthlyBudget: 100, workdays: 20, ...options },
+    new Date(localTime)
+  ).forecastCredits;
+}
+
+test('VS Code and CLI use the same billing cycle across New Year', () => {
+  for (const options of [{ billingCycleStartDay: 20 }, { cycleStartDay: 20 }]) {
+    assert.equal(forecast('2027-01-03T12:00:00', 15, options), 31);
+    assert.equal(forecast('2027-01-20T00:00:00', 1, options), 31);
+  }
+});
+
+test('the next billing day starts exactly at local midnight', () => {
+  assert.equal(forecast('2026-12-21T23:59:59', 21), 31);
+  assert.equal(forecast('2026-12-22T00:00:00', 22), 31);
+});
+
+test('short and long days do not change the local day count', () => {
+  assert.equal(forecast('2026-03-30T00:15:00', 30), 31);
+  assert.equal(forecast('2026-10-25T23:45:00', 25), 31);
+});
+
+test('a cycle starting in February respects leap years', () => {
+  assert.equal(forecast('2028-03-01T12:00:00', 3, { cycleStartDay: 28 }), 29);
+  assert.equal(forecast('2027-03-01T12:00:00', 2, { cycleStartDay: 28 }), 28);
+});

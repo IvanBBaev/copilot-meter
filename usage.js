@@ -360,7 +360,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
  * @typedef {Object} Budget
  * @property {number} monthlyBudget Included AI credits per month.
  * @property {number} workdays Working days used to derive the daily budget.
- * @property {number} [cycleStartDay] Billing cycle start day (1-28).
+ * @property {number} [cycleStartDay] CLI billing cycle start day (1-28).
+ * @property {number} [billingCycleStartDay] VS Code billing cycle start day (1-28).
  * @property {'month'|'day'|'off'} [colorBy] Which budget drives the warning level.
  * @property {number} [warningAtPercent]
  * @property {number} [errorAtPercent]
@@ -387,10 +388,13 @@ function computeStatus(summary, budget, now = new Date()) {
   const dayBudget = budget.monthlyBudget / budget.workdays;
   const dayPct = dayBudget > 0 ? (summary.dayCredits / dayBudget) * 100 : 0;
   const monthPct = budget.monthlyBudget > 0 ? (summary.monthCredits / budget.monthlyBudget) * 100 : 0;
-  const cycle = billingCycle(budget.cycleStartDay, now);
-  const DAY_MS = 86400000;
-  const daysElapsed = Math.max(1, Math.ceil((now.getTime() - cycle.start.getTime()) / DAY_MS));
-  const daysInCycle = Math.max(1, Math.round((cycle.end.getTime() - cycle.start.getTime()) / DAY_MS));
+  const cycle = billingCycle(budget.billingCycleStartDay ?? budget.cycleStartDay, now);
+  // Count local calendar dates, including today, even across 23- and 25-hour days.
+  /** @param {Date} date */
+  const dayNumber = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+  const firstDay = dayNumber(cycle.start);
+  const daysElapsed = dayNumber(now) - firstDay + 1;
+  const daysInCycle = dayNumber(cycle.end) - firstDay;
   const forecastCredits = (summary.monthCredits / daysElapsed) * daysInCycle;
   const overBudgetCredits = Math.max(0, summary.monthCredits - budget.monthlyBudget);
 
