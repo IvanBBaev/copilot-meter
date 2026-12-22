@@ -123,3 +123,25 @@ test('detail percentiles use the median and nearest-rank p95 of each non-null sa
     durationP50: 10.5, durationP95: 19, ttftP95: 20, contextP50: 1100, contextP95: 2000,
   });
 });
+
+test('missing token counts in a journal do not hide measured snapshot usage', async (t) => {
+  const f = fixture(t);
+  const snapshot = { sessionId: 'one', requests: [
+    { requestId: 'shared', result: { metadata: { promptTokens: 32, outputTokens: 8 } } },
+  ] };
+  const journal = { sessionId: 'one', requests: [
+    { requestId: 'shared', result: { metadata: { promptTokens: null, outputTokens: null } } },
+    { requestId: 'bad', result: { metadata: { promptTokens: -50, outputTokens: 0.5 } } },
+    { requestId: 'zero', result: { metadata: { promptTokens: 0, outputTokens: null } } },
+    { requestId: 'partial', result: { metadata: { promptTokens: -10, outputTokens: '4' } } },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  await f.rebuild();
+  const rows = await runQuery(f.outPath, 'SELECT request_id, prompt_tokens, output_tokens FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows, [
+    { request_id: 'partial', prompt_tokens: null, output_tokens: 4 },
+    { request_id: 'shared', prompt_tokens: 32, output_tokens: 8 },
+    { request_id: 'zero', prompt_tokens: 0, output_tokens: null },
+  ]);
+});

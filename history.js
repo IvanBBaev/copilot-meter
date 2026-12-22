@@ -207,6 +207,12 @@ function chatTimestamp(value) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
+/** @param {unknown} value */
+function tokenCount(value) {
+  const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
 /**
  * Token usage of VS Code Copilot Chat requests.
  * @param {string} vscodeUserDir e.g. ~/Library/Application Support/Code/User
@@ -253,7 +259,9 @@ async function importVscodeChat(vscodeUserDir, out) {
     const seen = sessions.get(sessionId) ?? new Set();
     for (const r of reqs) {
       const m = r?.result?.metadata || {};
-      if (m.promptTokens === undefined && m.outputTokens === undefined) continue;
+      const promptTokens = tokenCount(m.promptTokens);
+      const outputTokens = tokenCount(m.outputTokens);
+      if (promptTokens === null && outputTokens === null) continue;
       // Without a stable request id even identical token counts can be separate calls.
       if (typeof r.requestId === 'string' && r.requestId.length > 0) {
         if (seen.has(r.requestId)) continue;
@@ -268,8 +276,8 @@ async function importVscodeChat(vscodeUserDir, out) {
         model: m.resolvedModel || r.modelId || null,
         details,
         multiplier: mult ? Number(mult[1]) : null,
-        prompt_tokens: m.promptTokens ?? null,
-        output_tokens: m.outputTokens ?? null,
+        prompt_tokens: promptTokens,
+        output_tokens: outputTokens,
         tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
         elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
         agent: m.agentId || null,
