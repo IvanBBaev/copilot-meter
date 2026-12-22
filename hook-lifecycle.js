@@ -26,12 +26,18 @@
  * /usr/bin/sqlite3.
  *
  * Some Copilot CLI versions (1.0.67 was tested) set no environment variable for the hooks
- * directory, so the registration holds absolute paths resolved at install time. It uses "exec" (no
- * shell chosen by Copilot CLI): on macOS and Linux /bin/bash runs token-alert.sh, which starts the
- * recorded runtime, or, when that runtime has gone away, enforces the same limits in bash. On
- * Windows cmd.exe runs token-alert.cmd (PowerShell would cost hundreds of milliseconds per tool
- * call). Both launchers exist because Copilot CLI denies every tool call when the registered
- * program cannot start, and the recorded runtime can disappear.
+ * directory, so the registration holds absolute paths resolved at install time.
+ *
+ * Two programs read it: Copilot CLI (also behind "Copilot" sessions in VS Code) and the Local agent
+ * of VS Code Chat. The second (read in VS Code 1.151) takes only shell commands and drops an entry
+ * with "exec"; Copilot CLI refuses an entry with "exec" and any shell command. So the entries use
+ * "bash" on macOS and Linux and "powershell" on Windows, one entry per event: each program runs it
+ * once. bash runs token-alert.sh, which starts the recorded runtime, or, when that has gone away,
+ * enforces the same limits itself. PowerShell runs token-alert.cmd. The launchers exist because
+ * Copilot CLI denies every tool call when the command fails, and the recorded runtime can
+ * disappear. For the same reason Windows without PowerShell 7, which Copilot CLI starts for
+ * "powershell", keeps an "exec" entry (cmd.exe and token-alert.cmd): VS Code's Local agent then
+ * does not run the hook.
  */
 
 const fs = require('fs');
@@ -387,13 +393,39 @@ function hookEvents(root) {
 
 /** A POSIX shell word. */
 const shellQuote = (/** @type {string} */ s) => `'${s.replace(/'/g, "'\\''")}'`;
-/** A PowerShell single-quoted string. */
-const psQuote = (/** @type {string} */ s) => `'${s.replace(/'/g, "''")}'`;
+/** A PowerShell single-quoted string. PowerShell ends one at a typographic quote, too. */
+const psQuote = (/** @type {string} */ s) => `'${s.replace(/['\u2018-\u201b]/g, '$&$&')}'`;
 
-/** cmd.exe by absolute path. */
-function cmdExe() {
+/** A program in System32 by absolute path. @param {string[]} parts */
+function system32(...parts) {
   const root = process.env.SystemRoot || '';
-  return path.win32.join(path.win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', 'cmd.exe');
+  return path.win32.join(path.win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', ...parts);
+}
+
+/** Whether PowerShell 7, which Copilot CLI starts for a "powershell" hook, is on PATH. */
+function hasPwsh() {
+  return String(process.env.PATH || '').split(';').some((dir) => {
+    try {
+      // lstat: the Microsoft Store version is a link that cannot be followed.
+      return dir !== '' && !fs.lstatSync(path.win32.join(dir, 'pwsh.exe')).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The command VS Code's Local agent takes from a hook entry, by the rules of its parser ('' = it
+ * drops the entry).
+ * @param {any} entry
+ * @param {string} platform
+ * @returns {string}
+ */
+function vscodeCommand(entry, platform) {
+  if (!entry || entry.type !== 'command') return '';
+  const keys = platform === 'win32' ? ['windows', 'powershell'] : [platform === 'darwin' ? 'osx' : 'linux', 'bash'];
+  for (const k of [...keys, 'command']) if (typeof entry[k] === 'string' && entry[k]) return entry[k];
+  return '';
 }
 
 /**
@@ -408,10 +440,10 @@ function cmdCanCall(launcher) {
 }
 
 /**
- * The registration Copilot CLI reads. format "exec" (default) runs without a shell; "shell" uses
- * the bash / powershell keys, for Copilot CLI versions without "exec" (on Windows it needs
- * PowerShell 7). A Windows home whose path cmd.exe cannot take (cmdCanCall) is registered without
- * the launcher: the runtime runs token-alert.js directly, as every Windows install did before.
+ * The registration Copilot CLI and VS Code Chat read. format "shell" (default) uses the bash /
+ * powershell keys; "exec" is for Windows without PowerShell 7 (see the top of this file). A Windows
+ * home whose path cmd.exe cannot take (cmdCanCall) is registered without the launcher: the runtime
+ * runs token-alert.js directly.
  * @param {{ root: string, hookDir: string, runtime?: Runtime, platform?: string, format?: 'exec' | 'shell' }} o
  *   runtime: needed on Windows only, where the registration names it; on macOS and Linux
  *   token-alert.sh reads the recorded runtime itself.
@@ -435,14 +467,16 @@ function buildRegistration(o) {
   for (const [event, timeoutSec] of hookEvents(o.root)) {
     /** @type {Record<string, unknown>} */
     let entry;
-    if (o.format === 'shell') {
+    if (o.format !== 'exec') {
       entry = win
-        // PowerShell does not wait for a GUI program (Code.exe) unless its output is piped; cmd.exe does.
-        ? { type: 'command', powershell: `${psEnv}& ${launch ? `${psQuote(launcher)} ${event}` : `${psQuote(rt.path)} ${psQuote(script)} ${event} | Write-Output`}; exit $LASTEXITCODE` }
+        // $input: PowerShell may read stdin itself, so the payload is passed on. PowerShell does not
+        // wait for a GUI program (Code.exe) unless its output is piped; cmd.exe does. exit 0: a
+        // failure to start anything must not deny the tool call.
+        ? { type: 'command', powershell: `${psEnv}$input | & ${launch ? `${psQuote(launcher)} ${event}` : `${psQuote(rt.path)} ${psQuote(script)} ${event} | Write-Output`}; exit 0` }
         : { type: 'command', bash: `exec ${BASH} ${shellQuote(bashScript)} ${event}` };
     } else {
       entry = win
-        ? { type: 'command', ...(launch ? { exec: cmdExe(), args: ['/d', '/v:off', '/c', 'call', launcher, event] } : { exec: rt.path, args: [script, event] }), ...(Object.keys(env).length ? { env } : {}) }
+        ? { type: 'command', ...(launch ? { exec: system32('cmd.exe'), args: ['/d', '/v:off', '/c', 'call', launcher, event] } : { exec: rt.path, args: [script, event] }), ...(Object.keys(env).length ? { env } : {}) }
         : { type: 'command', exec: BASH, args: [bashScript, event] };
     }
     hooks[event] = [{ ...entry, timeoutSec }];
@@ -502,7 +536,8 @@ function sameRegistration(a, b, win) {
  * implementation: a recorded runtime means the Node.js hook runs. Cheap by default (file reads
  * only); checkRuntime starts the recorded runtime once (~20-60 ms), selfTest runs the registered
  * subagentStop command once.
- * @param {{ root: string, copilotHome: string, now?: number, platform?: string, checkRuntime?: boolean, selfTest?: boolean }} opts now in epoch seconds.
+ * @param {{ root: string, copilotHome: string, now?: number, platform?: string, checkRuntime?: boolean, selfTest?: boolean, pwsh?: boolean }} opts now in epoch seconds.
+ *   pwsh: whether PowerShell 7 is there (default: looked up on PATH; Windows only).
  * @returns {HookStatus}
  */
 function hookStatus(opts) {
@@ -615,7 +650,15 @@ function hookStatus(opts) {
   if (win && !runtime) return result('outdated', `No runtime is recorded for the hook in ${p.runtimeFile}. Install the hook again.`);
   const matches = (/** @type {'exec' | 'shell'} */ format) =>
     sameRegistration(registered, buildRegistration({ root: opts.root, hookDir: p.dir, runtime: runtime || undefined, platform, format }), win);
-  if (!matches('exec') && !matches('shell')) {
+  const shell = matches('shell');
+  const pwsh = !win || (opts.pwsh ?? hasPwsh());
+  if (shell && !pwsh) {
+    return result('outdated', `${p.json} registers a PowerShell command, but PowerShell 7 (pwsh.exe) was not found; without it Copilot CLI can block every tool call. Install PowerShell 7, or install the hook again.`);
+  }
+  if (!shell && pwsh && Object.values(registered.hooks || {}).flat().some((/** @type {any} */ e) => e && typeof e.exec === 'string')) {
+    return result('outdated', `${p.json} registers the hook with "exec", which VS Code Chat ignores: the hook runs in Copilot CLI only. Install the hook again.`);
+  }
+  if (!shell && !(win && matches('exec'))) {
     return result('outdated', `${p.json} does not match the hook registration this extension writes.`);
   }
   if (runtime && !isFile(runtime.path)) {
@@ -638,8 +681,11 @@ function hookStatus(opts) {
     if (!st.ok) return result('failing', `The installed hook does not run: ${st.error}`);
   }
 
-  return health(`The Copilot CLI hook (version ${installedVersion}, ${label}) is installed in ${p.hooksDir}.`);
+  return health(`The Copilot CLI hook (version ${installedVersion}, ${label}) is installed in ${p.hooksDir}.${shell ? '' : ` ${NO_PWSH}`}`);
 }
+
+/** The limit of an "exec" registration. */
+const NO_PWSH = 'PowerShell 7 (pwsh.exe) was not found, so the hook runs in Copilot CLI but not in the Local agent of VS Code Chat; install PowerShell 7 and then the hook again.';
 
 /** What to do about a home inside WSL. */
 const WSL_HINT = 'This Copilot CLI home is inside WSL, where the hook cannot be installed from Windows: run `copilot-meter install-hook` inside WSL.';
@@ -690,7 +736,7 @@ function unstartable(registered, platform) {
       files = [e.exec, ...(typeof arg === 'string' ? [arg] : [])];
     } else if (win && typeof e.powershell === 'string') {
       const m = /& '((?:[^']|'')*)'(?: '((?:[^']|'')*)')?/.exec(e.powershell);
-      if (m) files = m.slice(1).filter((x) => x !== undefined).map((x) => x.replace(/''/g, "'"));
+      if (m) files = m.slice(1).filter((x) => x !== undefined).map((x) => x.replace(/(['\u2018-\u201b])\1/g, '$1'));
     } else if (!win && typeof e.bash === 'string') {
       const m = /^exec (\/\S+) '((?:[^']|'\\'')*)'/.exec(e.bash);
       if (m) files = [m[1], m[2].replace(/'\\''/g, "'")];
@@ -703,9 +749,10 @@ function unstartable(registered, platform) {
 }
 
 /**
- * Runs the registered subagentStop command once with an empty payload, exactly as Copilot CLI
- * would: proves that the registration, the launcher, the runtime and the script fit together.
- * subagentStop without an agent id changes nothing and shows nothing.
+ * Runs the registered subagentStop command as Copilot CLI would and, for a shell command, once more
+ * as VS Code's Local agent would (its shell, its payload): proves that the registration, the
+ * launcher, the runtime and the script fit together. subagentStop without an agent id changes
+ * nothing and shows nothing. What VS Code itself does with the result is not covered.
  * @param {string} copilotHome
  * @param {{ platform?: string, spawn?: (file: string, args: string[], options: object) => { error?: Error, status: number | null, stderr?: any } }} [o]
  * @returns {SelfTest}
@@ -725,29 +772,45 @@ function selfTest(copilotHome, o = {}) {
   if (!e || (typeof e.exec !== 'string' && typeof e.bash !== 'string' && typeof e.powershell !== 'string')) {
     return { ok: false, ms: 0, error: 'registration has no subagentStop command' };
   }
+  const cliPayload = '{}';
   const started = Date.now();
-  let r;
+  /** @type {Array<{ file: string, args: string[], input: string, as: string }>} */
+  const runs = [];
   if (typeof e.exec === 'string') {
-    r = spawn(e.exec, Array.isArray(e.args) ? e.args : [], { input: '{}', env: { ...process.env, ...(e.env || {}) }, encoding: 'utf8', timeout: 15000, windowsHide: true });
-  } else if (win) {
-    // PowerShell 7, which Copilot CLI runs hooks with; passing with Windows PowerShell 5.1 proves nothing.
-    r = spawn('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', e.powershell], { input: '{}', encoding: 'utf8', timeout: 15000, windowsHide: true });
+    runs.push({ file: e.exec, args: Array.isArray(e.args) ? e.args : [], input: cliPayload, as: '' });
   } else {
-    r = spawn('/bin/sh', ['-c', e.bash], { input: '{}', encoding: 'utf8', timeout: 15000 });
+    const command = vscodeCommand(e, o.platform || process.platform);
+    if (!command) return { ok: false, ms: 0, error: 'the registration has no command for this system' };
+    const input = JSON.stringify({ timestamp: new Date().toISOString(), hook_event_name: 'SubagentStop', session_id: 'self-test', cwd: copilotHome });
+    const as = ' (started as VS Code Chat does)';
+    if (win) {
+      runs.push({ file: 'pwsh.exe', args: ['-NoProfile', '-NonInteractive', '-Command', e.powershell], input: cliPayload, as: '' });
+      runs.push({ file: system32('WindowsPowerShell', 'v1.0', 'powershell.exe'), args: ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-Command', command], input, as });
+    } else {
+      runs.push({ file: BASH, args: ['-c', e.bash], input: cliPayload, as: '' });
+      runs.push({ file: '/bin/sh', args: ['-c', command], input, as });
+    }
   }
-  const ms = Date.now() - started;
-  if (r.error) {
-    const noPwsh = win && typeof e.exec !== 'string' && /** @type {NodeJS.ErrnoException} */ (r.error).code === 'ENOENT';
-    return { ok: false, ms, error: noPwsh ? 'PowerShell 7 (pwsh.exe), which a hook registered with --shell needs, was not found. Install it, or install the hook without --shell.' : r.error.message };
-  }
-  if (r.status !== 0) return { ok: false, ms, error: `exit ${r.status}${r.stderr ? `: ${String(r.stderr).trim().slice(0, 300)}` : ''}` };
-  // The launcher exits 0 when the recorded runtime does not run the hook, and notes it here.
-  const since = Math.floor(started / 1000);
-  if (win && ['runtime-failed', 'runtime-missing'].some((f) => markedAt(path.join(p.state, f)) >= since)) {
-    return { ok: false, ms, error: 'the recorded runtime is missing or failed, so the hook did not run' };
-  }
-  if (markedAt(path.join(p.state, 'runtime-failed')) >= since) {
-    return { ok: false, ms, error: 'the recorded runtime failed, so the bash version of the hook ran instead' };
+  let ms = 0;
+  for (const run of runs) {
+    const r = spawn(run.file, run.args, { input: run.input, env: { ...process.env, ...(e.env || {}) }, encoding: 'utf8', timeout: 15000, windowsHide: true });
+    const took = Date.now() - started;
+    if (!ms) ms = took;
+    /** @param {string} error */
+    const fail = (error) => ({ ok: false, ms: took, error: `${error}${run.as}` });
+    if (r.error) {
+      const noPwsh = run.file === 'pwsh.exe' && /** @type {NodeJS.ErrnoException} */ (r.error).code === 'ENOENT';
+      return fail(noPwsh ? 'PowerShell 7 (pwsh.exe), which Copilot CLI needs for a PowerShell hook, was not found. Install it, or install the hook without --shell.' : r.error.message);
+    }
+    if (r.status !== 0) return fail(`exit ${r.status}${r.stderr ? `: ${String(r.stderr).trim().slice(0, 300)}` : ''}`);
+    // The launcher exits 0 when the recorded runtime does not run the hook, and notes it here.
+    const since = Math.floor(started / 1000);
+    if (win && ['runtime-failed', 'runtime-missing'].some((f) => markedAt(path.join(p.state, f)) >= since)) {
+      return fail('the recorded runtime is missing or failed, so the hook did not run');
+    }
+    if (markedAt(path.join(p.state, 'runtime-failed')) >= since) {
+      return fail('the recorded runtime failed, so the bash version of the hook ran instead');
+    }
   }
   return { ok: true, ms };
 }
@@ -835,7 +898,8 @@ function writeAtomic(to, data, mode) {
  * Installs or updates the hook. state/ and config.env are kept. Both scripts are copied (on
  * Windows token-alert.js and its launcher token-alert.cmd); files first, registration last, so a session that starts in
  * between never finds a hook whose command does not exist yet.
- * @param {{ root: string, copilotHome: string, impl?: HookImpl | 'keep', runtime?: Runtime, platform?: string, format?: 'exec' | 'shell', selfTest?: boolean, requiredBins?: string[] }} opts
+ * @param {{ root: string, copilotHome: string, impl?: HookImpl | 'keep', runtime?: Runtime, platform?: string, format?: 'exec' | 'shell', selfTest?: boolean, requiredBins?: string[], pwsh?: boolean }} opts
+ *   format: default "shell", or "exec" on Windows without PowerShell 7 (pwsh: whether it is there).
  *   impl: 'node' (default) runs token-alert.js with `runtime` (the extension passes its own),
  *   or with the first of runtimeCandidates() that works; 'bash' runs token-alert.sh alone (macOS
  *   and Linux; needs requiredBins, default /usr/bin/sqlite3); 'keep' keeps a recorded runtime that
@@ -891,6 +955,7 @@ function installHook(opts) {
   /** @type {HookImpl} */
   const impl = runtime ? 'node' : 'bash';
   const done = base(impl);
+  const format = opts.format || (win && !(opts.pwsh ?? hasPwsh()) ? 'exec' : 'shell');
   try {
     fs.mkdirSync(p.dir, { recursive: true });
     fs.rmSync(path.join(p.dir, TEST_OVERRIDES), { force: true });
@@ -904,13 +969,13 @@ function installHook(opts) {
     else fs.rmSync(p.runtimeFile, { force: true });
     // A failure of the runtime recorded before says nothing about this one.
     for (const f of ['runtime-failed', 'runtime-failed-logged', 'runtime-missing']) fs.rmSync(path.join(p.state, f), { force: true });
-    const reg = buildRegistration({ root: opts.root, hookDir: p.dir, runtime: runtime || undefined, platform, format: opts.format });
+    const reg = buildRegistration({ root: opts.root, hookDir: p.dir, runtime: runtime || undefined, platform, format });
     writeAtomic(p.json, `${JSON.stringify(reg, null, 2)}\n`, 0o644);
   } catch (err) {
     return { ...done, ok: false, message: `Could not install the hook into ${p.hooksDir}: ${err instanceof Error ? err.message : err}` };
   }
   const how = runtime ? `Node.js hook, run with ${runtime.path}` : 'bash hook';
-  const message = `Installed the token-alert hook (version ${version}, ${how}) into ${p.hooksDir}.`;
+  const message = `Installed the token-alert hook (version ${version}, ${how}) into ${p.hooksDir}.${format === 'exec' && win ? ` ${NO_PWSH}` : ''}`;
   if (opts.selfTest !== false && platform === process.platform) {
     const st = selfTest(opts.copilotHome, { platform });
     if (!st.ok) return { ...done, ok: false, selfTest: st, message: `The hook was installed into ${p.hooksDir} but does not run: ${st.error}` };
@@ -1032,6 +1097,7 @@ module.exports = {
   REQUIRED_BINS,
   BASH,
   shellQuote,
+  vscodeCommand,
   defaultCopilotHome,
   isWslHome,
   hookPaths,

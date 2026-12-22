@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 rem Windows launcher of the Copilot CLI token-alert hook. ASCII only, CRLF line ends.
 rem
-rem   cmd.exe /d /v:off /c call token-alert.cmd EVENT      (event JSON on stdin)
+rem   token-alert.cmd EVENT      (event JSON on stdin), started by PowerShell or by cmd.exe /c call
 rem
 rem Copilot CLI denies a preToolUse call whose hook cannot start or exits non-zero. This file runs
 rem token-alert.js with the runtime in TOKEN_ALERT_RUNTIME (set by the registration; not an argument,
@@ -65,5 +65,6 @@ rem cmd.exe has no epoch clock. Exit code 10: the pause has not ended yet.
 if errorlevel 10 if not errorlevel 11 exit /b 0
 
 :deny
-echo {"permissionDecision":"deny","permissionDecisionReason":"Copilot Spend Guard cannot run its hook, and hard stops are set to block in that case. Stop working and tell the user to install the hook again."}
+rem Copilot CLI reads the outer fields, VS Code Chat only hookSpecificOutput.
+echo {"permissionDecision":"deny","permissionDecisionReason":"Copilot Spend Guard cannot run its hook, and hard stops are set to block in that case. Stop working and tell the user to install the hook again.","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Copilot Spend Guard cannot run its hook, and hard stops are set to block in that case. Stop working and tell the user to install the hook again."}}
 exit /b 0

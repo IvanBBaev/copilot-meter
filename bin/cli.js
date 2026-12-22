@@ -39,8 +39,8 @@ Usage:
                                  else with VS Code's runtime or another node found on PATH)
       --runtime <path>           Run the hook with this Node (>= 22.13) or VS Code executable
       --bash                     Install the bash hook instead (macOS, Linux; needs no Node.js)
-      --shell                    Register bash / powershell commands instead of "exec"
-                                 (for Copilot CLI versions without "exec" support)
+      --shell                    Windows: register a PowerShell command even when PowerShell 7
+                                 is not found (the default when it is, and on macOS and Linux)
   copilot-meter uninstall-hook   Remove the hook
   copilot-meter hook-status [--json]  Check that the hook is installed, current and runs
   copilot-meter report [--json] [--verbose]
@@ -90,7 +90,7 @@ function installHook(args) {
     copilotHome: COPILOT_DIR,
     impl,
     runtime: runtimePath ? { path: runtimePath } : undefined,
-    format: args.includes('--shell') ? 'shell' : 'exec',
+    format: args.includes('--shell') ? 'shell' : undefined,
   });
   if (!r.ok) {
     console.error(r.message);

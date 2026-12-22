@@ -27,7 +27,7 @@ test('the bundled hook declares a version newer than the bash hook of 0.5.x', ()
   assert.equal(lifecycle.scriptVersion('no version'), 0);
 });
 
-test('install writes the hook, the runtime and an exec registration with absolute paths; reports ok', () => {
+test('install writes the hook, the runtime and a shell registration with absolute paths; reports ok', () => {
   const home = tempDir();
   const r = install(home, { selfTest: true });
   assert.equal(r.ok, true, r.message);
@@ -42,11 +42,11 @@ test('install writes the hook, the runtime and an exec registration with absolut
   assert.equal(reg.hooks.preToolUse[0].timeoutSec, 120);
   assert.doesNotMatch(JSON.stringify(reg), /COPILOT_HOOK_DIR|\{\{/);
   if (unix) {
-    assert.deepEqual(reg.hooks.preToolUse[0], { type: 'command', exec: '/bin/bash', args: [p.script, 'preToolUse'], timeoutSec: 120 });
+    assert.deepEqual(reg.hooks.preToolUse[0], { type: 'command', bash: `exec /bin/bash ${lifecycle.shellQuote(p.script)} preToolUse`, timeoutSec: 120 });
     assert.equal(fs.readFileSync(p.script, 'utf8'), fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.sh'), 'utf8'), 'the bash hook is installed next to it');
     assert.ok(fs.statSync(p.script).mode & 0o100, 'token-alert.sh is executable');
   } else {
-    assert.deepEqual(reg.hooks.preToolUse[0], { type: 'command', exec: reg.hooks.preToolUse[0].exec, args: ['/d', '/v:off', '/c', 'call', p.launcher, 'preToolUse'], env: { TOKEN_ALERT_RUNTIME: process.execPath }, timeoutSec: 120 });
+    assert.match(reg.hooks.preToolUse[0].powershell || reg.hooks.preToolUse[0].args.join(' '), /token-alert\.cmd'? preToolUse/);
   }
   assert.deepEqual(fs.readdirSync(p.dir).filter((f) => f.endsWith('.tmp')), [], 'no temp files left');
   const s = status(home, { checkRuntime: true, selfTest: true });
@@ -318,28 +318,116 @@ test('WIN-2: the cmd.exe command line holds no character cmd.exe would act on, f
   }
 });
 
-test('WIN-7: --shell on Windows runs the launcher, and pipes a runtime it starts directly', () => {
+test('Windows: the PowerShell command runs the launcher, and pipes a runtime it starts directly', () => {
   assert.equal(
     winEntry("C:\\Users\\Ann O'Neil\\hooks", undefined, 'shell').powershell,
-    "$env:TOKEN_ALERT_RUNTIME = 'C:\\Users\\Ann O''Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'; $env:ELECTRON_RUN_AS_NODE = '1'; & 'C:\\Users\\Ann O''Neil\\hooks\\token-alert.cmd' preToolUse; exit $LASTEXITCODE",
+    "$env:TOKEN_ALERT_RUNTIME = 'C:\\Users\\Ann O''Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'; $env:ELECTRON_RUN_AS_NODE = '1'; $input | & 'C:\\Users\\Ann O''Neil\\hooks\\token-alert.cmd' preToolUse; exit 0",
   );
   assert.equal(
     winEntry('C:\\R&D', { path: 'C:\\Code.exe', kind: 'electron' }, 'shell').powershell,
-    "$env:ELECTRON_RUN_AS_NODE = '1'; & 'C:\\Code.exe' 'C:\\R&D\\token-alert.js' preToolUse | Write-Output; exit $LASTEXITCODE",
+    "$env:ELECTRON_RUN_AS_NODE = '1'; $input | & 'C:\\Code.exe' 'C:\\R&D\\token-alert.js' preToolUse | Write-Output; exit 0",
   );
 });
 
-test('WIN-7: the self-test of a --shell registration needs PowerShell 7 and says so', () => {
+test('Windows: paths in the PowerShell command are single-quoted words, whatever they contain', () => {
+  for (const user of ['Ann Lee', "O'Neil", 'Ann O\u2019Neil', '$env x', '$(calc) x', 'a`b', 'R & D', '100% x', 'Иван', 'a;b c', 'a"b']) {
+    const hookDir = `C:\\Users\\${user}\\hooks`;
+    const runtime = `C:\\Users\\${user}\\node.exe`;
+    const command = winEntry(hookDir, { path: runtime, kind: 'node' }, 'shell').powershell;
+    // PowerShell's rule: any of ' and U+2018-201B opens and closes; two in a row are one character.
+    /** @type {string[]} */
+    const words = [];
+    const rest = command.replace(/['\u2018-\u201b]((?:[^'\u2018-\u201b]|(['\u2018-\u201b])\2)*)['\u2018-\u201b]/g, (/** @type {string} */ _m, /** @type {string} */ w) => {
+      words.push(w.replace(/(['\u2018-\u201b])\1/g, '$1'));
+      return 'WORD';
+    });
+    if (/\.cmd/.test(command)) {
+      assert.deepEqual(words, [runtime, `${hookDir}\\token-alert.cmd`], user);
+      assert.equal(rest, '$env:TOKEN_ALERT_RUNTIME = WORD; $input | & WORD preToolUse; exit 0', user);
+    } else {
+      assert.deepEqual(words, [runtime, `${hookDir}\\token-alert.js`], user);
+      assert.equal(rest, '$input | & WORD WORD preToolUse | Write-Output; exit 0', user);
+    }
+  }
+});
+
+test('the self-test of a Windows PowerShell hook runs it as Copilot CLI and as VS Code Chat do', () => {
   const home = tempDir();
-  assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: NODE, platform: 'win32', format: 'shell', selfTest: false }).ok, true);
+  assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: NODE, platform: 'win32', pwsh: true, selfTest: false }).ok, true);
   /** @type {any[]} */
   const calls = [];
-  const missing = lifecycle.selfTest(home, { platform: 'win32', spawn: (file, args) => { calls.push([file, args]); return { error: Object.assign(new Error('spawn pwsh.exe ENOENT'), { code: 'ENOENT' }), status: null }; } });
-  assert.equal(calls[0][0], 'pwsh.exe');
-  assert.match(calls[0][1].at(-1), /token-alert\.cmd' subagentStop; exit \$LASTEXITCODE$/);
-  assert.equal(missing.ok, false);
+  const enoent = () => ({ error: Object.assign(new Error('spawn pwsh.exe ENOENT'), { code: 'ENOENT' }), status: null });
+  const missing = lifecycle.selfTest(home, { platform: 'win32', spawn: enoent });
   assert.match(String(missing.error), /PowerShell 7 \(pwsh\.exe\).*was not found/);
-  assert.equal(lifecycle.selfTest(home, { platform: 'win32', spawn: () => ({ status: 0 }) }).ok, true);
+  assert.equal(lifecycle.selfTest(home, { platform: 'win32', spawn: (file, args, o) => { calls.push([file, args, o]); return { status: 0 }; } }).ok, true);
+  assert.deepEqual(calls.map((c) => path.win32.basename(c[0])), ['pwsh.exe', 'powershell.exe']);
+  for (const c of calls) assert.match(c[1].at(-1), /token-alert\.cmd' subagentStop; exit 0$/);
+  assert.equal(JSON.parse(calls[1][2].input).hook_event_name, 'SubagentStop');
+  let n = 0;
+  const second = lifecycle.selfTest(home, { platform: 'win32', spawn: () => ({ status: n++ }) });
+  assert.match(String(second.error), /exit 1 \(started as VS Code Chat does\)/);
+});
+
+test('VS Code Chat takes a command from every registration but "exec"; no entry holds both kinds', () => {
+  for (const platform of ['darwin', 'linux', 'win32']) {
+    const reg = lifecycle.buildRegistration({ root: ROOT, hookDir: '/h', runtime: NODE, platform });
+    for (const [event, entries] of Object.entries(reg.hooks)) {
+      assert.equal(entries.length, 1, 'one entry: the hook runs once per event');
+      const e = /** @type {any} */ (entries[0]);
+      assert.equal('exec' in e, false);
+      assert.equal(lifecycle.vscodeCommand(e, platform), platform === 'win32' ? e.powershell : e.bash);
+      assert.match(lifecycle.vscodeCommand(e, platform), new RegExp(event));
+    }
+  }
+  assert.equal(lifecycle.vscodeCommand(winEntry('C:\\h'), 'win32'), '', 'exec only: dropped');
+  assert.equal(lifecycle.vscodeCommand({ type: 'command', powershell: 'x' }, 'darwin'), '');
+});
+
+test('an exec registration of an earlier version is outdated and upgraded', { skip: !unix && 'POSIX registration' }, () => {
+  const home = tempDir();
+  install(home);
+  const p = lifecycle.hookPaths(home);
+  const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
+  for (const [event, entries] of Object.entries(reg.hooks)) entries[0] = { type: 'command', exec: '/bin/bash', args: [p.script, event], timeoutSec: entries[0].timeoutSec };
+  fs.writeFileSync(p.json, JSON.stringify(reg));
+  const s = status(home);
+  assert.equal(s.state, 'outdated');
+  assert.equal(s.blocking, false);
+  assert.match(s.reason, /"exec", which VS Code Chat ignores/);
+  fs.renameSync(p.script, `${p.script}.bak`);
+  assert.equal(status(home).blocking, true, 'its launcher is still checked');
+  assert.equal(install(home).ok, true);
+  assert.equal(status(home).state, 'ok');
+});
+
+test('Windows: PowerShell 7 decides between a PowerShell and an exec registration', () => {
+  for (const pwsh of [true, false]) {
+    withWindowsInstall(({ home, p }) => {
+      const e = JSON.parse(fs.readFileSync(p.json, 'utf8')).hooks.preToolUse[0];
+      assert.equal('powershell' in e, pwsh);
+      const now = status(home, { platform: 'win32', pwsh });
+      assert.equal(now.state, 'ok', now.reason);
+      assert.equal(/not in the Local agent of VS Code Chat/.test(now.reason), !pwsh);
+      const changed = status(home, { platform: 'win32', pwsh: !pwsh });
+      assert.equal(changed.state, 'outdated');
+      assert.match(changed.reason, pwsh ? /can block every tool call/ : /VS Code Chat ignores/);
+    }, pwsh);
+  }
+});
+
+test('the registered command runs in both shells from a home with special characters', { skip: !unix && 'POSIX shells' }, () => {
+  for (const name of ['with space', "it's", '$HOME $(false)', '`false`', 'R&D; x', '100%PATH%', 'Иван "x"', 'a\\b!*?']) {
+    const home = path.join(tempDir(), name);
+    const r = install(home, { selfTest: true });
+    assert.equal(r.ok, true, `${name}: ${r.message}`);
+    assert.equal(status(home, { selfTest: true }).state, 'ok', name);
+    fs.writeFileSync(lifecycle.hookPaths(home).script, '#!/bin/bash\n[ "$0" = "$HOOK_EXPECT" ] && [ "$1" = preToolUse ] && cat\n');
+    const command = JSON.parse(fs.readFileSync(lifecycle.hookPaths(home).json, 'utf8')).hooks.preToolUse[0].bash;
+    for (const sh of ['/bin/bash', '/bin/sh']) {
+      const x = spawnSync(sh, ['-c', command], { input: 'payload', encoding: 'utf8', env: { ...process.env, HOOK_EXPECT: lifecycle.hookPaths(home).script } });
+      assert.deepEqual([x.status, x.stdout], [0, 'payload'], `${sh} ${name}: ${x.stderr}`);
+    }
+  }
 });
 
 test('WIN-2: the self-test fails when the launcher exits 0 without having run the hook', () => {
@@ -357,8 +445,9 @@ test('WIN-2: the self-test fails when the launcher exits 0 without having run th
 /**
  * An install as on Windows, with every path it registers pointing at a real file of this machine.
  * @param {(o: { home: string, exe: string, cmd: string, p: ReturnType<typeof lifecycle.hookPaths>, install: () => void, edit: (f: (entry: any) => void) => void }) => void} fn
+ * @param {boolean} [pwsh] PowerShell 7 is there.
  */
-function withWindowsInstall(fn) {
+function withWindowsInstall(fn, pwsh = false) {
   const dir = tempDir();
   const home = path.join(dir, 'Home');
   const exe = path.join(dir, 'node.exe');
@@ -375,10 +464,11 @@ function withWindowsInstall(fn) {
     fs.writeFileSync(p.json, JSON.stringify(reg));
   };
   const doInstall = () => {
-    const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: { path: exe, kind: 'node' }, platform: 'win32', selfTest: false });
+    const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: { path: exe, kind: 'node' }, platform: 'win32', pwsh, selfTest: false });
     assert.equal(r.ok, true, r.message);
     // On a POSIX test machine the win32 paths have backslashes: name the real files instead.
-    if (unix) edit((e) => { e.exec = e.exec.replace(/\\/g, '/'); e.args = e.args.map((/** @type {string} */ a) => a.replace(/\\/g, '/')); });
+    if (unix && pwsh) edit((e) => { e.powershell = e.powershell.replace(/\\/g, '/'); });
+    else if (unix) edit((e) => { e.exec = e.exec.replace(/\\/g, '/'); e.args = e.args.map((/** @type {string} */ a) => a.replace(/\\/g, '/')); });
   };
   const before = process.env.SystemRoot;
   process.env.SystemRoot = dir;
@@ -393,7 +483,7 @@ function withWindowsInstall(fn) {
 
 test('WIN-2: status knows the Windows launcher: ok, runtime gone is outdated, launcher or cmd.exe gone blocks', () => {
   withWindowsInstall(({ home, exe, cmd, p, install: again }) => {
-    const win = () => status(home, { platform: 'win32' });
+    const win = () => status(home, { platform: 'win32', pwsh: false });
     assert.equal(win().state, 'ok', win().reason);
     const text = fs.readFileSync(p.launcher, 'latin1');
     assert.equal(text.replace(/\r\n/g, '').includes('\n'), false, 'CRLF only');
@@ -432,9 +522,9 @@ test('WIN-9: status accepts a registration that spells the same Windows paths di
   withWindowsInstall(({ home, edit }) => {
     // The launcher path keeps its case: the file must exist on a case-sensitive test machine too.
     edit((e) => { e.env.TOKEN_ALERT_RUNTIME = e.env.TOKEN_ALERT_RUNTIME.toUpperCase().replace(/\//g, '\\'); });
-    assert.equal(status(home, { platform: 'win32' }).state, 'ok', status(home, { platform: 'win32' }).reason);
+    assert.equal(status(home, { platform: 'win32', pwsh: false }).state, 'ok', status(home, { platform: 'win32', pwsh: false }).reason);
     edit((e) => { e.timeoutSec = 1; });
-    assert.equal(status(home, { platform: 'win32' }).state, 'outdated');
+    assert.equal(status(home, { platform: 'win32', pwsh: false }).state, 'outdated');
   });
 });
 
@@ -445,7 +535,7 @@ test('WIN-8: a WSL home gets no Windows command, only an explanation', () => {
   try {
     const home = '\\\\wsl.localhost\\Ubuntu\\home\\me\\.copilot';
     if (unix) {
-      const win = () => status(home, { platform: 'win32' });
+      const win = () => status(home, { platform: 'win32', pwsh: false });
       assert.equal(win().state, 'missing');
       assert.match(win().reason, /run `copilot-meter install-hook` inside WSL/);
       for (const impl of /** @type {const} */ (['node', 'keep'])) {
@@ -556,15 +646,17 @@ test('WIN-2: token-alert.cmd is plain ASCII, always exits 0 and quotes every pat
   for (const l of lines) assert.doesNotMatch(l.replace(/"[^"]*"/g, ''), /%~dp0|%TOKEN_ALERT_RUNTIME%|%SystemRoot%/, l);
   const deny = JSON.parse(String(/^echo (\{.*\})$/m.exec(code)?.[1]));
   assert.equal(deny.permissionDecision, 'deny');
+  assert.deepEqual(deny.hookSpecificOutput, { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: deny.permissionDecisionReason }, 'the form VS Code Chat reads');
   assert.doesNotMatch(String(/^echo (\{.*\})$/m.exec(code)?.[1]), /[&|<>^%!]/);
 });
 
-test('WIN-2: on Windows, the registered command runs, allows without a runtime and denies with fail closed', { skip: unix && 'needs cmd.exe' }, () => {
+test('WIN-2: on Windows, the registered commands run, allows without a runtime and denies with fail closed', { skip: unix && 'needs cmd.exe' }, () => {
   for (const name of ['plain', 'with space', 'R & D', 'R&D', '100% x', 'Иван']) {
     const home = path.join(tempDir(), name);
-    const r = install(home, { selfTest: true });
-    assert.equal(r.ok, true, `${name}: ${r.message}`);
-    assert.equal(status(home, { selfTest: true }).state, 'ok', name);
+    for (const pwsh of [true, false]) {
+      const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: NODE, pwsh });
+      assert.equal(r.ok, true, `${name}: ${r.message}`);
+    }
     const p = lifecycle.hookPaths(home);
     const e = JSON.parse(fs.readFileSync(p.json, 'utf8')).hooks.preToolUse[0];
     if (!/cmd\.exe$/i.test(e.exec)) continue; // registered without the launcher
@@ -739,7 +831,7 @@ test('install --node: both scripts, a recorded runtime, status ok with impl and 
 
 test('the registered command runs the Node.js hook; SIGTERM reaches it through token-alert.sh', { skip: !unix && 'POSIX signals' }, async () => {
   const h = hookHome({ impl: 'node' });
-  assert.equal(h.registration.hooks.preToolUse[0].exec, '/bin/bash');
+  assert.match(h.registration.hooks.preToolUse[0].bash, /^exec \/bin\/bash /);
   h.addUsage('sess-reg-1', 500);
   h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
   const r = h.run('preToolUse', { sessionId: 'sess-reg-1' });
@@ -904,7 +996,7 @@ test('status: an earlier Windows install (runtime registered directly): outdated
       fs.rmSync(p.launcher);
       edit((e) => { e.exec = exe; e.args = [p.nodeScript, e.args.at(-1)]; delete e.env; });
     };
-    const win = () => status(home, { platform: 'win32' });
+    const win = () => status(home, { platform: 'win32', pwsh: false });
     direct();
     assert.equal(win().state, 'outdated', 'offered as an update');
     assert.equal(win().blocking, false);

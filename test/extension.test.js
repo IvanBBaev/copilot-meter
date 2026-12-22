@@ -13,6 +13,8 @@ const home = tempDir();
 const storage = path.join(home, 'storage');
 const db = path.join(home, 'session-store.db');
 process.env.COPILOT_HOME = home;
+// The extension also looks for a hook in ~/.copilot: never the real one.
+process.env.HOME = process.env.USERPROFILE = path.join(home, 'user');
 
 /** @type {Record<string, any>} */
 const settings = {};
@@ -74,7 +76,7 @@ const vscode = {
     },
   },
   workspace: {
-    getConfiguration: () => ({ inspect: (/** @type {string} */ k) => ({ globalValue: settings[k] }), update: async (/** @type {string} */ k, /** @type {any} */ v) => { settings[k] = v; } }),
+    getConfiguration: () => ({ inspect: (/** @type {string} */ k) => ({ globalValue: settings[k] }), get: (/** @type {string} */ k) => settings[k], update: async (/** @type {string} */ k, /** @type {any} */ v) => { settings[k] = v; } }),
     onDidChangeConfiguration: (/** @type {Function} */ f) => { configListener = f; return { dispose() {} }; },
   },
   commands: { registerCommand: (/** @type {string} */ n, /** @type {Function} */ f) => { commands[n] = f; return { dispose() {} }; }, executeCommand: async () => {} },
@@ -410,6 +412,18 @@ test('extension wiring', async (t) => {
     assert.equal(fs.existsSync(path.join(paths.state, 'vscode-alive')), false);
     vscode.window.showErrorMessage = showErrorMessage;
     await setSettings({ hookSystemAlerts: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });
+  });
+
+  await t.test('the stop lamp says when chat.useHooks is off', async () => {
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin' }).ok, true);
+    await setSettings({ hardStopEnabled: true });
+    settings.useHooks = false;
+    await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /chat\.useHooks is off, so VS Code Chat does not run the hook/);
+    delete settings.useHooks;
+    await commands['copilotMeter.refresh']();
+    assert.doesNotMatch(lamp('stop').tooltip, /useHooks/);
+    await setSettings({ hardStopEnabled: false });
   });
 
   await t.test('WIN-8: a hook problem in a WSL home is explained without an install offer', async () => {

@@ -199,6 +199,9 @@ function activate(context) {
   let lastAskError = '';
   const hookProblem = () => {
     const problem = status.hookProblem(hook, otherHomes, copilotHome());
+    if (!problem && hook && hook.working && vscode.workspace.getConfiguration('chat').get('useHooks') === false) {
+      return { level: /** @type {const} */ ('warning'), text: 'The VS Code setting chat.useHooks is off, so VS Code Chat does not run the hook; Copilot CLI does.', fix: /** @type {const} */ ('') };
+    }
     // Installing from Windows into a WSL home is refused: explain, but offer no button for it.
     return problem && lifecycle.isWslHome(copilotHome()) ? { ...problem, fix: /** @type {const} */ ('') } : problem;
   };
@@ -336,7 +339,7 @@ function activate(context) {
     await renderSafe();
     // A custom copilotMeter.dbPath puts the hook where only sessions with that COPILOT_HOME find it.
     const elsewhere = !paths.samePath(home, lifecycle.defaultCopilotHome())
-      ? ` Copilot CLI uses it only in sessions started with COPILOT_HOME=${home}.`
+      ? ` Copilot CLI uses it only in sessions started with COPILOT_HOME=${home}, and the Local agent of VS Code Chat reads only ~/.copilot/hooks.`
       : '';
     vscode.window.showInformationMessage(`Copilot Spend Guard: hook installed in ${r.hooksDir}. It takes effect in the next Copilot CLI session; run /env there to confirm.${elsewhere}`);
   }
