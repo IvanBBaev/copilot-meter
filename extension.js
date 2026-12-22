@@ -148,14 +148,18 @@ function activate(context) {
   async function rebuildHistory() {
     if (rebuilding || !cfg.importHistory) return;
     rebuilding = true;
+    const { dbPath } = cfg;
     try {
-      historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath });
+      const stats = await buildHistory({ dbPath, copilotDir: path.dirname(dbPath), outPath: historyPath });
+      if (cfg.dbPath !== dbPath || !cfg.importHistory) return;
+      historyStats = stats;
       await refresh();
       if (panel) await renderSafe(panel);
     } catch (err) {
       console.error('Copilot Spend Guard: history rebuild failed', err);
     } finally {
       rebuilding = false;
+      if (cfg.dbPath !== dbPath && cfg.importHistory) void rebuildHistory();
     }
   }
 
@@ -253,6 +257,7 @@ function activate(context) {
   async function refresh() {
     if (refreshing) return;
     refreshing = true;
+    const source = cfg;
     try {
       if (!fs.existsSync(cfg.dbPath)) {
         item.text = '$—';
@@ -262,6 +267,7 @@ function activate(context) {
         return;
       }
       const summary = await getSummary(cfg.dbPath, history(), queryOpts());
+      if (source !== cfg) return;
       const status = computeStatus(summary, cfg);
       const last = summary.lastSession;
       const live = !!last && Date.now() - new Date(last.lastAt).getTime() < LIVE_WINDOW_MS;
@@ -290,12 +296,14 @@ function activate(context) {
       if (cfg.notifyThresholds) notifyThresholds(summary, status);
       if (live && last) warnAboutSession(last);
     } catch (err) {
+      if (source !== cfg) return;
       item.text = '$ ⚠';
       item.tooltip = `Copilot Spend Guard: ${err instanceof Error ? err.message : String(err)}`;
       item.backgroundColor = undefined;
       hideLamps();
     } finally {
       refreshing = false;
+      if (source !== cfg) void refresh();
     }
   }
 
@@ -367,7 +375,9 @@ function activate(context) {
 
   /** @param {vscode.WebviewPanel} p */
   async function renderPanel(p) {
+    const source = cfg;
     const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
+    if (source !== cfg || panel !== p) return;
     p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil());
   }
 
@@ -413,9 +423,11 @@ function activate(context) {
 
   /** @param {vscode.WebviewPanel} p */
   async function renderSafe(p) {
+    const source = cfg;
     try {
       await renderPanel(p);
     } catch (err) {
+      if (source !== cfg || panel !== p) return;
       p.webview.html = `<body><p>${escapeHtml(err instanceof Error ? err.message : err)}</p></body>`;
     }
   }
@@ -434,7 +446,13 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
       const prevPriority = cfg.statusBarPriority;
+      const previousStore = cfg.dbPath;
+      const wasImporting = cfg.importHistory;
       cfg = readConfig();
+      if (cfg.dbPath !== previousStore || cfg.importHistory !== wasImporting) {
+        historyStats = null;
+        if (cfg.importHistory) void rebuildHistory();
+      }
       // Priority is fixed at creation, so the item must be recreated to move it.
       if (cfg.statusBarPriority !== prevPriority) {
         item.dispose();

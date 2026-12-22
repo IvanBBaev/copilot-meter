@@ -328,6 +328,7 @@ async function buildHistory(opts) {
   /** @type {HistoryStats} */
   const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, builtAt };
   stmts.push(insert('meta', { key: 'stats', value: JSON.stringify(stats) }));
+  stmts.push(insert('meta', { key: 'cliStore', value: path.resolve(opts.dbPath) }));
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
   const tmp = `${opts.outPath}.${process.pid}.tmp`;

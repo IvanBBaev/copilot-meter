@@ -8,6 +8,7 @@
  */
 
 const fs = require('fs');
+const path = require('path');
 const { execFile } = require('child_process');
 
 // total_nano_aiu is in billionths of an AI credit; this matches the per-token prices
@@ -69,26 +70,29 @@ const USAGE_COLUMNS = [
  * sqlite3 -cmd arguments that define the unified temp views the queries use:
  * ev (model calls), ses (sessions), trn (user prompts), vsc (VS Code Chat requests).
  * Without a history database the views cover the Copilot store alone.
+ * @param {string} dbPath
  * @param {string|undefined} historyPath
  * @returns {string[]}
  */
-function viewArgs(historyPath) {
+function viewArgs(dbPath, historyPath) {
   const h = !!historyPath && fs.existsSync(historyPath);
   const stmts = [];
   if (h) stmts.push(`ATTACH '${String(historyPath).replace(/'/g, "''")}' AS h`);
+  // The shared history file can still belong to the previous CLI store until a rebuild.
+  const sameStore = `EXISTS (SELECT 1 FROM h.meta WHERE key = 'cliStore' AND value = '${path.resolve(dbPath).replace(/'/g, "''")}')`;
   // The CLI can persist a previously imported session between history rebuilds.
   // Match buildHistory's usage ownership, but prefer live metadata independently.
   const archivedUsage = h ? `
     UNION ALL SELECT ${USAGE_COLUMNS} FROM h.extra_usage
-    WHERE session_id NOT IN (
+    WHERE ${sameStore} AND session_id NOT IN (
       SELECT session_id FROM main.assistant_usage_events WHERE session_id IS NOT NULL
     )` : '';
   const archivedSessions = h ? `
     UNION ALL SELECT id, cwd, repository, branch, summary FROM h.extra_sessions AS a
-    WHERE NOT EXISTS (SELECT 1 FROM main.sessions AS s WHERE s.id = a.id)` : '';
+    WHERE ${sameStore} AND NOT EXISTS (SELECT 1 FROM main.sessions AS s WHERE s.id = a.id)` : '';
   const archivedTurns = h ? `
     UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns AS a
-    WHERE NOT EXISTS (
+    WHERE ${sameStore} AND NOT EXISTS (
       SELECT 1 FROM main.turns AS t WHERE t.session_id = a.session_id AND t.turn_index = a.turn_index
     )` : '';
   stmts.push(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS} FROM main.assistant_usage_events${archivedUsage}`);
@@ -108,7 +112,7 @@ function viewArgs(historyPath) {
  * @returns {Promise<Array<Record<string, any>>>} Result rows.
  */
 function runQuery(dbPath, sql, historyPath) {
-  const args = ['-json', '-readonly', ...(historyPath !== undefined ? viewArgs(historyPath) : []), dbPath, sql];
+  const args = ['-json', '-readonly', ...(historyPath !== undefined ? viewArgs(dbPath, historyPath) : []), dbPath, sql];
   return new Promise((resolve, reject) => {
     execFile('sqlite3', args, { maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout, stderr) => {
       if (err) {

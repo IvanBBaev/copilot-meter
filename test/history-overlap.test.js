@@ -46,6 +46,12 @@ test('live usage takes precedence over imported history without multiplying sess
   const live = { session_id: 'late', summary: 'Live', user_message: 'Live prompt', total_nano_aiu: 1e9 };
   assert.deepEqual(await runQuery(dbPath, query, outPath), [imported, live]);
 
+  // A configuration change can point the extension at another store before the next rebuild.
+  const other = path.join(dir, "another user's store.db");
+  fs.copyFileSync(dbPath, other);
+  const counts = 'SELECT (SELECT COUNT(*) FROM ev) AS calls, (SELECT COUNT(*) FROM ses) AS sessions, (SELECT COUNT(*) FROM trn) AS turns';
+  assert.deepEqual(await runQuery(other, counts, outPath), [{ calls: 0, sessions: 1, turns: 1 }]);
+
   // The CLI can flush its events between two periodic imports.
   write(`INSERT INTO assistant_usage_events (id, session_id, turn_index, total_nano_aiu, created_at)
     VALUES (1, 'late', 0, 2000000000, '${timestamp}'), (2, 'late', 0, 3000000000, '${timestamp}')`);
