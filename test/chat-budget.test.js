@@ -1,6 +1,6 @@
 'use strict';
 
-const test = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { withChat, rowsWithChat, chatSpend, chatFromConfig, updateChatLines } = require('../chat-budget');
 const { hookConfigText } = require('../hook-lifecycle');

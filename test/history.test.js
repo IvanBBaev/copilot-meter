@@ -159,3 +159,152 @@ test('sessions already in the store are not imported again', async () => {
   const d = await getDetails(dbPath, 'all', o.outPath);
   assert.equal(d.totals.credits, 4);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Cost of VS Code Chat requests, sub-agent turns, compactions and repeated events.
+
+const T = '2026-12-01T10:00:00.000Z';
+
+/**
+ * Writes one VS Code Chat session file.
+ * @param {string} dir
+ * @param {Array<Record<string, any>>} requests
+ */
+function writeChat(dir, requests) {
+  const ws = path.join(dir, 'vscode', 'workspaceStorage', 'h1', 'chatSessions');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(path.join(ws, 's.json'), JSON.stringify({ sessionId: 'v1', requests }));
+}
+
+/**
+ * @param {number} credits
+ * @param {Record<string, any>} [data]
+ * @param {Record<string, any>} [used] Extra fields of compactionTokensUsed.
+ */
+const compaction = (credits, data = {}, used = {}) => ({
+  type: 'session.compaction_complete', timestamp: T,
+  data: { success: true, compactionTokensUsed: { model: 'm', inputTokens: 700, outputTokens: 70, duration: 9, copilotUsage: { totalNanoAiu: credits * 1e9 }, ...used }, ...data },
+});
+
+/**
+ * Imports one session's events and returns its usage rows.
+ * @param {Array<object|string>} events
+ * @returns {Promise<{ o: ReturnType<typeof opts>, stats: import('../history').HistoryStats, rows: Array<Record<string, any>> }>}
+ */
+async function importEvents(events) {
+  const dir = tempDir();
+  writeSessionEvents(dir, 's', events);
+  const o = opts(dir);
+  const stats = await buildHistory(o);
+  return { o, stats, rows: query(o.outPath, 'SELECT turn_index, initiator, agent_id, total_nano_aiu / 1e9 AS credits FROM extra_usage ORDER BY rowid') };
+}
+
+test('DATA-1: the credits in the details text are parsed strictly, NULL when not recognised', async () => {
+  /** @type {Array<[unknown, number|null, number|null]>} details, credits, multiplier */
+  const cases = [
+    ['Model 4.5 • 19.0 credits', 19, null],
+    ['Model 4.5 • 1 credit', 1, null],
+    ['Model • 1,234.5 credits', 1234.5, null],
+    ['Model • 1,234,567 credits', 1234567, null],
+    ['Model • 0 credits', 0, null],
+    ['12.25 credits', 12.25, null],
+    ['Model • 0.9x', null, 0.9],
+    ['Model • 3x', null, 3],
+    ['Model 5 credits', null, null],
+    ['Model • 1,5 credits', null, null],
+    ['Model • 12,34 credits', null, null],
+    ['Model • 1.2.3 credits', null, null],
+    ['Model • 1. credits', null, null],
+    ['Model • -3 credits', null, null],
+    ['Model • about 5 credits', null, null],
+    ['Model • credits', null, null],
+    ['Model • 5 credits left', null, null],
+    ['Model', null, null],
+    ['', null, null],
+    [undefined, null, null],
+    [{ credits: 5 }, null, null],
+    [7, null, null],
+  ];
+  const dir = tempDir();
+  writeChat(dir, cases.map(([details], i) => ({ requestId: `r${String(i).padStart(2, '0')}`, timestamp: 1766400000000, result: { details, metadata: { promptTokens: 1 } } })));
+  const o = opts(dir);
+  await buildHistory(o);
+  /** @type {Array<Record<string, any>>} */
+  const rows = query(o.outPath, 'SELECT credits, multiplier FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows.map((r, i) => [cases[i][0], r.credits, r.multiplier]), cases);
+});
+
+test('DATA-1: copilotCredits is used when the text has no cost, and a cost without tokens is kept', async () => {
+  const dir = tempDir();
+  const metadata = { promptTokens: 1 };
+  writeChat(dir, [
+    { requestId: 'a', copilotCredits: 19.04, result: { details: 'M • 19.0 credits', metadata } },
+    { requestId: 'b', copilotCredits: 36.5 },
+    { requestId: 'c', result: { details: 'M • 58.9 credits', metadata: {} } },
+    { requestId: 'd', copilotCredits: -1, result: { metadata } },
+    { requestId: 'e', copilotCredits: '5', result: { metadata } },
+    { requestId: 'f', result: { details: 'M • 2x', metadata: {} } },
+  ]);
+  const o = opts(dir);
+  await buildHistory(o);
+  assert.deepEqual(query(o.outPath, 'SELECT request_id AS id, credits, prompt_tokens AS p FROM vscode_requests ORDER BY id'), [
+    { id: 'a', credits: 19, p: 1 }, { id: 'b', credits: 36.5, p: null }, { id: 'c', credits: 58.9, p: null },
+    { id: 'd', credits: null, p: 1 }, { id: 'e', credits: null, p: 1 },
+  ]);
+});
+
+test('DATA-6: a prompt sent to a sub-agent does not advance the turn', async () => {
+  const user = (/** @type {string} */ content) => ({ type: 'user.message', timestamp: T, data: { content } });
+  const { o, rows } = await importEvents([
+    user('one'), usageRecord(1),
+    { ...user('for the sub-agent'), agentId: 'ag1' }, { ...usageRecord(2, { initiator: 'sub-agent' }), agentId: 'ag1' },
+    user('two'), usageRecord(3),
+  ]);
+  assert.deepEqual(rows.map((r) => [r.turn_index, r.agent_id, r.credits]), [[0, null, 1], [0, 'ag1', 2], [1, null, 3]]);
+  assert.deepEqual(query(o.outPath, 'SELECT turn_index AS i, user_message AS m FROM extra_turns ORDER BY i'), [{ i: 0, m: 'one' }, { i: 1, m: 'two' }]);
+});
+
+test('DATA-7: usage of a compaction is imported as a call with initiator compaction', async () => {
+  const { o, stats, rows } = await importEvents([
+    { type: 'user.message', timestamp: T, data: { content: 'one' } },
+    usageRecord(1, { initiator: 'user' }),
+    compaction(34.5),
+    { type: 'session.compaction_complete', timestamp: T, data: { success: false } },
+    { type: 'session.compaction_complete', timestamp: T, data: { compactionTokensUsed: { inputTokens: 'odd' } } },
+  ]);
+  assert.equal(stats.cliCalls, 2);
+  assert.deepEqual(rows.map((r) => [r.turn_index, r.initiator, r.credits]), [[0, 'user', 1], [0, 'compaction', 34.5]]);
+  assert.deepEqual(query(o.outPath, "SELECT model, input_tokens AS i, output_tokens AS o, duration_ms AS d, created_at AS t FROM extra_usage WHERE initiator = 'compaction'"), [{ model: 'm', i: 700, o: 70, d: 9, t: T }]);
+});
+
+test('DATA-7: a compaction that also has a usage record is counted once', async () => {
+  const same = { inputTokens: 700, outputTokens: 70 };
+  const { rows } = await importEvents([
+    // By request id, the record written first; its rounded cost differs.
+    usageRecord(5.1, { initiator: 'agent', serviceRequestId: 'req-1' }), compaction(5, { serviceRequestId: 'req-1' }),
+    // By amounts, the record written last.
+    compaction(6), usageRecord(6, { ...same, initiator: 'agent' }),
+    // Two equal compactions, one record: the second is a call of its own.
+    compaction(7), compaction(7), usageRecord(7, same),
+    // Same cost, other tokens: an unrelated call.
+    compaction(8), usageRecord(8, { initiator: 'agent' }),
+  ]);
+  const by = (/** @type {number} */ c) => rows.filter((r) => Math.floor(r.credits) === c).map((r) => r.initiator).sort();
+  assert.deepEqual([5, 6, 7, 8].map(by), [['compaction'], ['compaction'], ['compaction', 'compaction'], ['agent', 'compaction']]);
+});
+
+test('DATA-8: repeated events and repeated imports give the same rows', async () => {
+  const events = [
+    { id: 'e1', type: 'user.message', timestamp: T, data: { content: 'one' } },
+    { id: 'e2', ...usageRecord(1, {}, T) },
+    { id: 'e3', ...compaction(2) },
+  ];
+  const { o, stats, rows } = await importEvents([...events, ...events, { id: 'e4', ...usageRecord(1, {}, T) }]);
+  assert.equal(stats.cliCalls, 3, 'equal calls with different event ids are both kept');
+  assert.deepEqual(rows.map((r) => [r.turn_index, r.credits]), [[0, 1], [0, 1], [0, 2]]);
+  assert.equal(query(o.outPath, 'SELECT COUNT(*) AS n FROM extra_turns')[0].n, 1);
+  const dump = () => ['extra_usage', 'extra_turns', 'extra_sessions'].map((t) => query(o.outPath, `SELECT * FROM ${t} ORDER BY rowid`));
+  const first = dump();
+  await buildHistory(o);
+  assert.deepEqual(dump(), first);
+});

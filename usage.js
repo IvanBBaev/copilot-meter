@@ -29,28 +29,34 @@ const CR = '/ 1e9';
 /** @type {Record<Period, string>} */
 const PERIOD_LABELS = { today: 'Today', week: 'Last 7 days', month: 'This month', '30d': 'Last 30 days', all: 'All time' };
 
-// strftime modifiers per period; local-time boundaries converted to UTC ISO-8601 because
-// created_at is stored as "2026-12-18T12:54:43.579Z" and compared as a string.
-/** @type {Record<Period, string|null>} */
-const PERIOD_MODIFIERS = {
-  today: `'start of day'`,
-  week: `'-6 days', 'start of day'`,
-  month: `'start of month'`,
-  '30d': `'-29 days', 'start of day'`,
-  all: null,
-};
+// Local time comes from JavaScript everywhere, as in the hook, never from SQLite's 'localtime': that
+// asks the C runtime, which on Windows does not know the zone names TZ can hold (WIN-18).
 
 /**
- * SQL expression for the start of a period.
+ * SQL expression for the start of a period: a local midnight converted to UTC ISO-8601, because
+ * created_at is stored as "2026-12-18T12:54:43.579Z" and compared as a string.
  * @param {Period} period
  * @param {number} [cycleStartDay] Billing cycle start day; only affects "month".
+ * @param {Date} [now]
  */
-function sinceExpr(period, cycleStartDay = 1) {
-  if (period === 'month' && cycleStartDay > 1) {
-    return `'${billingCycle(cycleStartDay).start.toISOString().slice(0, 19)}'`;
-  }
-  const mods = PERIOD_MODIFIERS[period];
-  return mods === null || mods === undefined ? `''` : `strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', ${mods}, 'utc')`;
+function sinceExpr(period, cycleStartDay = 1, now = new Date()) {
+  if (period === 'all') return `''`;
+  const daysBack = (/** @type {number} */ n) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - n);
+  const start = period === 'month' ? billingCycle(cycleStartDay, now).start : daysBack(period === 'week' ? 6 : period === '30d' ? 29 : 0);
+  return `'${start.toISOString().slice(0, 19)}'`;
+}
+
+const pad = (/** @type {number} */ n) => String(n).padStart(2, '0');
+
+/**
+ * A stored UTC time as local "YYYY-MM-DD HH:MM:SS", or null when it is not a time.
+ * @param {unknown} utc
+ */
+function localTime(utc) {
+  if (typeof utc !== 'string') return null;
+  const d = new Date(/(Z|[+-]\d\d:\d\d)$/.test(utc) ? utc : `${utc.replace(' ', 'T')}Z`);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 const USAGE_COLUMN_LIST = [
@@ -66,6 +72,10 @@ const VSC_COLUMN_LIST = [
   'session_id', 'request_id', 'created_at', 'model', 'details', 'multiplier', 'prompt_tokens', 'output_tokens',
   'tool_rounds', 'elapsed_ms', 'agent', 'workspace', 'title',
 ];
+
+// Added to vscode_requests later: a history database built before that lacks it until the next
+// rebuild, and the vsc view then gives NULL ("not recorded").
+const VSC_CREDITS = 'credits';
 
 /**
  * Tables and columns of the Copilot store that every query depends on. The store's format is
@@ -188,6 +198,8 @@ function attachHistory(conn, historyPath) {
  */
 function createViews(conn, historyPath) {
   const h = attachHistory(conn, historyPath);
+  // Node 23.4 has node:sqlite but not function(), added in 22.13 and 23.5.
+  if (typeof conn.function === 'function') conn.function('local_time', { deterministic: true }, localTime);
   conn.exec(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS} FROM main.assistant_usage_events${h
     ? ` UNION ALL SELECT ${USAGE_COLUMNS} FROM h.extra_usage x
         WHERE NOT EXISTS (SELECT 1 FROM main.assistant_usage_events m WHERE m.session_id = x.session_id)` : ''}`);
@@ -197,9 +209,10 @@ function createViews(conn, historyPath) {
   conn.exec(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${h
     ? ` UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns x
         WHERE NOT EXISTS (SELECT 1 FROM main.turns m WHERE m.session_id = x.session_id)` : ''}`);
+  const credits = h && missingSchema(conn, { vscode_requests: [VSC_CREDITS] }, 'h').length === 0 ? VSC_CREDITS : `NULL AS ${VSC_CREDITS}`;
   conn.exec(h
-    ? `CREATE TEMP VIEW vsc AS SELECT ${VSC_COLUMN_LIST.join(', ')} FROM h.vscode_requests`
-    : 'CREATE TEMP TABLE vsc (session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL, prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER, agent TEXT, workspace TEXT, title TEXT)');
+    ? `CREATE TEMP VIEW vsc AS SELECT ${VSC_COLUMN_LIST.join(', ')}, ${credits} FROM h.vscode_requests`
+    : 'CREATE TEMP TABLE vsc (session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL, prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER, agent TEXT, workspace TEXT, title TEXT, credits REAL)');
   return h;
 }
 
@@ -289,9 +302,10 @@ function runQuery(dbPath, sql, historyPath) {
  * @returns {Summary}
  */
 function summarySync(dbPath, historyPath = '', opts = {}) {
+  const now = new Date();
   return withStore(dbPath, historyPath || '', (conn) => {
     const t = /** @type {Record<string, any>} */ (conn.prepare(`WITH b AS (
-        SELECT ${sinceExpr('month', opts.cycleStartDay)} AS m, ${sinceExpr('week')} AS w, ${sinceExpr('today')} AS d,
+        SELECT ${sinceExpr('month', opts.cycleStartDay, now)} AS m, ${sinceExpr('week', 1, now)} AS w, ${sinceExpr('today', 1, now)} AS d,
                strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') AS h
       )
       SELECT
@@ -359,7 +373,9 @@ function getSummary(dbPath, historyPath = '', opts = {}) {
  * @property {Array<Record<string, any>>} refs Commits / PRs / issues referenced by sessions.
  * @property {Array<Record<string, any>>} monthly Per calendar month.
  * @property {{ totals: Record<string, any>, byModel: Array<Record<string, any>>, daily: Array<Record<string, any>>, byWorkspace: Array<Record<string, any>> }} vscode
- *   VS Code Chat (tokens only, no cost).
+ *   VS Code Chat. Its cost is separate from the CLI figures above and never added to them. totals and
+ *   every row of byModel, daily and byWorkspace have credits (number, or null when no request in the
+ *   group has a recorded cost), requestsWithCost and requestsWithoutCost.
  * @property {string[]} errors Breakdowns that could not be computed, with the reason; the others are still returned.
  */
 
@@ -462,7 +478,7 @@ function tokenTypeSplit(conn, since) {
  * @returns {Details}
  */
 function detailsSync(dbPath, period, historyPath = '', opts = {}) {
-  if (!Object.prototype.hasOwnProperty.call(PERIOD_MODIFIERS, period)) throw new Error(`Unknown period: ${period}`);
+  if (!Object.prototype.hasOwnProperty.call(PERIOD_LABELS, period)) throw new Error(`Unknown period: ${period}`);
   const since = sinceExpr(period, opts.cycleStartDay);
   const P = `p AS (SELECT ${since} AS s)`;
   const TOP = Math.min(200, Math.max(1, Math.floor(Number(opts.topN) || 15)));
@@ -476,7 +492,7 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
 
     // The period's calls, without the large JSON column, scanned once; every breakdown reads this.
     // lt is the local time, converted once instead of in every breakdown.
-    conn.exec(`CREATE TEMP TABLE pe AS SELECT ${PERIOD_COLUMNS}, datetime(created_at, 'localtime') AS lt FROM ev WHERE created_at >= ${since}`);
+    conn.exec(`CREATE TEMP TABLE pe AS SELECT ${PERIOD_COLUMNS}, local_time(created_at) AS lt FROM ev WHERE created_at >= ${since}`);
 
     /**
      * One breakdown. A failure costs only that breakdown, not the whole view (QA-13).
@@ -584,16 +600,24 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
     const vscTotals = q('vscode.totals', `WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
-        AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, MIN(v.created_at) AS firstAt, MAX(v.created_at) AS lastAt
+        AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, MIN(v.created_at) AS firstAt, MAX(v.created_at) AS lastAt,
+        SUM(v.credits) AS credits,
+        COUNT(v.credits) AS requestsWithCost, COUNT(*) - COUNT(v.credits) AS requestsWithoutCost
       FROM vsc v, p WHERE v.created_at >= p.s`);
-    const vscByModel = q('vscode.byModel', `WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
-        SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests
+    const vscByModel = q('vscode.byModel', `WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens,
+        COALESCE(SUM(v.output_tokens), 0) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests,
+        SUM(v.credits) AS credits,
+        COUNT(v.credits) AS requestsWithCost, COUNT(*) - COUNT(v.credits) AS requestsWithoutCost
       FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC`);
-    const vscDaily = q('vscode.daily', `WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
-        SUM(v.output_tokens) AS outputTokens
+    const vscDaily = q('vscode.daily', `WITH ${P} SELECT date(local_time(v.created_at)) AS day, COUNT(*) AS requests, COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens,
+        COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
+        SUM(v.credits) AS credits,
+        COUNT(v.credits) AS requestsWithCost, COUNT(*) - COUNT(v.credits) AS requestsWithoutCost
       FROM vsc v, p WHERE v.created_at >= p.s GROUP BY day ORDER BY day DESC LIMIT 3700`);
     const vscByWorkspace = q('vscode.byWorkspace', `WITH ${P} SELECT COALESCE(NULLIF(v.workspace, ''), '(unknown)') AS workspace, COUNT(*) AS requests,
-        COUNT(DISTINCT v.session_id) AS sessions, SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens
+        COUNT(DISTINCT v.session_id) AS sessions, COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
+        SUM(v.credits) AS credits,
+        COUNT(v.credits) AS requestsWithCost, COUNT(*) - COUNT(v.credits) AS requestsWithoutCost
       FROM vsc v, p WHERE v.created_at >= p.s GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`);
 
     return {

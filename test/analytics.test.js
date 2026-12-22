@@ -298,7 +298,6 @@ test('copilotMeter.showSession: argument, quick pick, hardened panel, package.js
   assert.ok(pkg.contributes.commands.some((/** @type {any} */ c) => c.command === 'copilotMeter.showSession'));
   for (const f of ['analytics.js', 'session-view.js']) {
     assert.ok(pkg.files.includes(f), `${f} is shipped`);
-    assert.match(fs.readFileSync(path.join(ROOT, 'scripts', 'package.sh'), 'utf8'), new RegExp(`\\$ROOT/${f.replace('.', '\\.')}`));
   }
   assert.equal(pkg.scripts.check, 'node scripts/check-syntax.js', 'checks every .js file, so no list to keep');
   assert.match(fs.readFileSync(path.join(ROOT, 'extension.js'), 'utf8'), /registerCommand\('copilotMeter\.showSession'/);

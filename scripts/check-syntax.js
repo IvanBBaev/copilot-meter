@@ -1,6 +1,6 @@
 // @ts-check
-// Syntax check of every JavaScript file (node --check) and every shell script (bash -n, when bash
-// is available) in the project. Cross-platform replacement for a hand-kept list in package.json.
+// Syntax check of every JavaScript file (node --check) and every shell script (bash -n, when a
+// native bash is available) in the project. Cross-platform replacement for a hand-kept list in package.json.
 'use strict';
 
 const fs = require('fs');
@@ -24,7 +24,17 @@ function walk(dir) {
 }
 
 const files = walk(ROOT).sort();
-const hasBash = spawnSync('bash', ['--version'], { stdio: 'ignore' }).status === 0;
+
+/**
+ * Whether "bash" runs here. On Windows only Git Bash, MSYS2 or Cygwin count: the bash.exe of WSL
+ * starts a Linux system, or fails when none is installed.
+ */
+function nativeBash() {
+  const r = spawnSync('bash', ['-c', 'uname -s'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return r.status === 0 && (process.platform !== 'win32' || /^(MINGW|MSYS|CYGWIN)/.test(r.stdout));
+}
+
+const hasBash = nativeBash();
 let failed = 0;
 let checked = 0;
 for (const file of files) {
@@ -32,15 +42,15 @@ for (const file of files) {
   /** @type {[string, string[]] | null} */
   let cmd = null;
   if (/\.(c|m)?js$/.test(file)) cmd = [process.execPath, ['--check', file]];
-  else if (file.endsWith('.sh') && hasBash) cmd = ['bash', ['-n', file]];
+  else if (file.endsWith('.sh') && hasBash) cmd = ['bash', ['-n', rel.split(path.sep).join('/')]];
   if (!cmd) continue;
   checked++;
-  const r = spawnSync(cmd[0], cmd[1], { encoding: 'utf8' });
+  const r = spawnSync(cmd[0], cmd[1], { cwd: ROOT, encoding: 'utf8' });
   if (r.status !== 0) {
     failed++;
     console.error(`FAIL ${rel}\n${r.stderr || r.stdout}`);
   }
 }
-if (!hasBash) console.log('bash not found: shell scripts were not checked');
+if (!hasBash) console.log('no native bash: shell scripts were not checked');
 console.log(`${checked} files checked, ${failed} failed`);
 process.exit(failed ? 1 : 0);

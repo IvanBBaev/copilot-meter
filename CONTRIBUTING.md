@@ -9,7 +9,8 @@ Security problems: please do not open a public issue; see [SECURITY.md](SECURITY
 
 You need macOS, Windows or Linux and Node.js 22.13 or later (for `node:sqlite`). There is nothing
 to install for the tests: the project has no runtime dependencies and no build step. `npm ci`
-installs the type-check tooling (`npm run typecheck`).
+installs the type-check tooling (`npm run typecheck`). Every npm script works without bash; `npm run check` leaves the shell
+scripts out where there is none.
 
 ```bash
 git clone https://github.com/IvanBBaev/copilot-meter.git
@@ -22,7 +23,7 @@ npm run typecheck                  # JSDoc type check (after npm ci)
 Try your changes locally:
 
 ```bash
-bash scripts/package.sh --install  # build a local .vsix into dist/ and install it into VS Code
+npm run package -- --install       # build a local .vsix into dist/ and install it into VS Code
 npm run install-hook               # install the Copilot CLI hook from this checkout
 ```
 
@@ -44,6 +45,7 @@ npm run install-hook               # install the Copilot CLI hook from this chec
   regenerate the `contributes.configuration` block in `package.json`, and update the settings table
   in `README.md`.
 - The lamp icon font is built with `python3 scripts/build-icons.py` (needs `fontTools`).
+- `.gitattributes` keeps every text file LF on every platform, and `*.cmd` CRLF.
 - Add or update tests for behaviour you change, and add a line under **Unreleased** in
   `CHANGELOG.md` for anything a user would notice.
 

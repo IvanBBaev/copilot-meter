@@ -46,7 +46,7 @@ test('install writes the hook, the runtime and an exec registration with absolut
     assert.equal(fs.readFileSync(p.script, 'utf8'), fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.sh'), 'utf8'), 'the bash hook is installed next to it');
     assert.ok(fs.statSync(p.script).mode & 0o100, 'token-alert.sh is executable');
   } else {
-    assert.deepEqual(reg.hooks.preToolUse[0], { type: 'command', exec: process.execPath, args: [p.nodeScript, 'preToolUse'], timeoutSec: 120 });
+    assert.deepEqual(reg.hooks.preToolUse[0], { type: 'command', exec: reg.hooks.preToolUse[0].exec, args: ['/d', '/v:off', '/c', 'call', p.launcher, 'preToolUse'], env: { TOKEN_ALERT_RUNTIME: process.execPath }, timeoutSec: 120 });
   }
   assert.deepEqual(fs.readdirSync(p.dir).filter((f) => f.endsWith('.tmp')), [], 'no temp files left');
   const s = status(home, { checkRuntime: true, selfTest: true });
@@ -132,7 +132,7 @@ test('status: a modified script, a changed registration, $COPILOT_HOOK_DIR, no r
   const home = tempDir();
   install(home);
   const p = lifecycle.hookPaths(home);
-  fs.writeFileSync(p.nodeScript, BUNDLED_SCRIPT.replace(/^const HOOK_VERSION = \d+;\n/m, ''));
+  fs.writeFileSync(p.nodeScript, BUNDLED_SCRIPT.replace(/^const HOOK_VERSION = \d+;\r?\n/m, ''));
   assert.equal(status(home).state, 'outdated');
   assert.equal(status(home).installedVersion, 0);
   fs.writeFileSync(p.nodeScript, `${BUNDLED_SCRIPT}\n// local edit\n`);
@@ -268,24 +268,333 @@ test('a runtime that is gone: token-alert.sh runs the bash hook instead, which s
   assert.equal(h.run('report').status, 1);
 });
 
-test('Windows registration: the runtime runs the hook directly, paths with spaces and quotes', () => {
+// --- Windows. Nothing here proves how cmd.exe itself behaves, except the last test, which runs on
+// Windows only; the others check the command line by construction.
+
+/** How libuv (and so Node.js) turns an argument into a part of the Windows command line. @param {string} a */
+const winArg = (a) => (a && !/[ \t"]/.test(a) ? a : `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`);
+const CODE = "C:\\Users\\Ann O'Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe";
+/** @param {string} hookDir @param {{ path: string, kind: 'node' | 'electron' }} [runtime] @param {'exec' | 'shell'} [format] @returns {any} */
+const winEntry = (hookDir, runtime = { path: CODE, kind: 'electron' }, format = 'exec') =>
+  lifecycle.buildRegistration({ root: ROOT, hookDir, runtime, platform: 'win32', format }).hooks.preToolUse[0];
+
+test('WIN-2: the Windows registration starts the launcher through cmd.exe, the runtime travels in env', () => {
   const hookDir = "C:\\Users\\Ann O'Neil\\.copilot\\hooks\\token-alert";
-  const code = 'C:\\Users\\Ann O\'Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe';
-  const reg = lifecycle.buildRegistration({ root: ROOT, hookDir, runtime: { path: code, kind: 'electron' }, platform: 'win32' });
-  assert.deepEqual(reg.hooks.preToolUse[0], {
+  const e = winEntry(hookDir);
+  assert.match(e.exec, /^[A-Za-z]:\\.*\\System32\\cmd\.exe$/i);
+  assert.deepEqual({ ...e, exec: '' }, {
     type: 'command',
-    exec: code,
-    args: [`${hookDir}\\token-alert.js`, 'preToolUse'],
-    env: { ELECTRON_RUN_AS_NODE: '1' },
+    exec: '',
+    args: ['/d', '/v:off', '/c', 'call', `${hookDir}\\token-alert.cmd`, 'preToolUse'],
+    env: { TOKEN_ALERT_RUNTIME: CODE, ELECTRON_RUN_AS_NODE: '1' },
     timeoutSec: 120,
   });
-  const node = lifecycle.buildRegistration({ root: ROOT, hookDir, runtime: { path: 'C:\\Program Files\\nodejs\\node.exe', kind: 'node' }, platform: 'win32' });
-  assert.equal('env' in node.hooks.postToolUse[0], false);
-  const shell = lifecycle.buildRegistration({ root: ROOT, hookDir, runtime: { path: code, kind: 'electron' }, platform: 'win32', format: 'shell' });
+  assert.deepEqual(winEntry(hookDir, { path: 'C:\\Program Files\\nodejs\\node.exe', kind: 'node' }).env, { TOKEN_ALERT_RUNTIME: 'C:\\Program Files\\nodejs\\node.exe' });
+});
+
+test('WIN-2: the cmd.exe command line holds no character cmd.exe would act on, for unusual user names', () => {
+  /** @type {Array<[string, boolean]>} */
+  const users = [
+    ['me', true], ['Ann Lee', true], ["O'Neil", true], ['Иван', true], ['Jörg Müller', true], ['me@corp', true], ['wow!', true],
+    ['R & D', true], ['a (b)', true],
+    // Not quoted by the caller, or expanded by cmd.exe even inside quotes: no launcher.
+    ['R&D', false], ['a(b)', false], ['100%', false], ['%PATH% x', false], ['a ^ b', false],
+  ];
+  for (const [user, launched] of users) {
+    const hookDir = `C:\\Users\\${user}\\.copilot\\hooks\\token-alert`;
+    // The runtime's path never matters: it is not on the command line.
+    const e = winEntry(hookDir, { path: 'D:\\R&D %PATH% ^\\node.exe', kind: 'node' });
+    if (!launched) {
+      assert.deepEqual([e.exec, e.args], ['D:\\R&D %PATH% ^\\node.exe', [`${hookDir}\\token-alert.js`, 'preToolUse']], user);
+      assert.equal('env' in e, false);
+      continue;
+    }
+    const line = e.args.map(winArg).join(' ');
+    const command = line.slice(line.indexOf('/c ') + 3);
+    assert.match(command, /^call /, 'does not start with a quote, which cmd /c could strip');
+    assert.doesNotMatch(command.replace(/"[^"]*"/g, ''), /[&|<>^%()]/, `${user}: no special character outside quotes`);
+    assert.doesNotMatch(command, /[%^]/, user);
+    assert.ok(command.includes(winArg(`${hookDir}\\token-alert.cmd`)));
+  }
+});
+
+test('WIN-7: --shell on Windows runs the launcher, and pipes a runtime it starts directly', () => {
   assert.equal(
-    /** @type {any} */ (shell.hooks.sessionEnd[0]).powershell,
-    "$env:ELECTRON_RUN_AS_NODE = '1'; & 'C:\\Users\\Ann O''Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe' 'C:\\Users\\Ann O''Neil\\.copilot\\hooks\\token-alert\\token-alert.js' sessionEnd",
+    winEntry("C:\\Users\\Ann O'Neil\\hooks", undefined, 'shell').powershell,
+    "$env:TOKEN_ALERT_RUNTIME = 'C:\\Users\\Ann O''Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'; $env:ELECTRON_RUN_AS_NODE = '1'; & 'C:\\Users\\Ann O''Neil\\hooks\\token-alert.cmd' preToolUse; exit $LASTEXITCODE",
   );
+  assert.equal(
+    winEntry('C:\\R&D', { path: 'C:\\Code.exe', kind: 'electron' }, 'shell').powershell,
+    "$env:ELECTRON_RUN_AS_NODE = '1'; & 'C:\\Code.exe' 'C:\\R&D\\token-alert.js' preToolUse | Write-Output; exit $LASTEXITCODE",
+  );
+});
+
+test('WIN-7: the self-test of a --shell registration needs PowerShell 7 and says so', () => {
+  const home = tempDir();
+  assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: NODE, platform: 'win32', format: 'shell', selfTest: false }).ok, true);
+  /** @type {any[]} */
+  const calls = [];
+  const missing = lifecycle.selfTest(home, { platform: 'win32', spawn: (file, args) => { calls.push([file, args]); return { error: Object.assign(new Error('spawn pwsh.exe ENOENT'), { code: 'ENOENT' }), status: null }; } });
+  assert.equal(calls[0][0], 'pwsh.exe');
+  assert.match(calls[0][1].at(-1), /token-alert\.cmd' subagentStop; exit \$LASTEXITCODE$/);
+  assert.equal(missing.ok, false);
+  assert.match(String(missing.error), /PowerShell 7 \(pwsh\.exe\).*was not found/);
+  assert.equal(lifecycle.selfTest(home, { platform: 'win32', spawn: () => ({ status: 0 }) }).ok, true);
+});
+
+test('WIN-2: the self-test fails when the launcher exits 0 without having run the hook', () => {
+  const home = tempDir();
+  assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: NODE, platform: 'win32', selfTest: false }).ok, true);
+  const p = lifecycle.hookPaths(home);
+  fs.mkdirSync(p.state, { recursive: true });
+  for (const mark of ['runtime-missing', 'runtime-failed']) {
+    const r = lifecycle.selfTest(home, { platform: 'win32', spawn: () => { fs.writeFileSync(path.join(p.state, mark), 'see the file time\r\n'); return { status: 0 }; } });
+    assert.match(String(r.error), /missing or failed, so the hook did not run/, mark);
+    fs.rmSync(path.join(p.state, mark));
+  }
+});
+
+/**
+ * An install as on Windows, with every path it registers pointing at a real file of this machine.
+ * @param {(o: { home: string, exe: string, cmd: string, p: ReturnType<typeof lifecycle.hookPaths>, install: () => void, edit: (f: (entry: any) => void) => void }) => void} fn
+ */
+function withWindowsInstall(fn) {
+  const dir = tempDir();
+  const home = path.join(dir, 'Home');
+  const exe = path.join(dir, 'node.exe');
+  const cmd = path.join(dir, 'System32', 'cmd.exe');
+  if (unix) fs.symlinkSync(process.execPath, exe);
+  else fs.copyFileSync(process.execPath, exe);
+  fs.mkdirSync(path.dirname(cmd));
+  fs.writeFileSync(cmd, '');
+  const p = lifecycle.hookPaths(home);
+  /** @param {(entry: any) => void} f */
+  const edit = (f) => {
+    const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
+    for (const entries of Object.values(reg.hooks)) f(entries[0]);
+    fs.writeFileSync(p.json, JSON.stringify(reg));
+  };
+  const doInstall = () => {
+    const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: { path: exe, kind: 'node' }, platform: 'win32', selfTest: false });
+    assert.equal(r.ok, true, r.message);
+    // On a POSIX test machine the win32 paths have backslashes: name the real files instead.
+    if (unix) edit((e) => { e.exec = e.exec.replace(/\\/g, '/'); e.args = e.args.map((/** @type {string} */ a) => a.replace(/\\/g, '/')); });
+  };
+  const before = process.env.SystemRoot;
+  process.env.SystemRoot = dir;
+  try {
+    doInstall();
+    fn({ home, exe, cmd, p, install: doInstall, edit });
+  } finally {
+    if (before === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = before;
+  }
+}
+
+test('WIN-2: status knows the Windows launcher: ok, runtime gone is outdated, launcher or cmd.exe gone blocks', () => {
+  withWindowsInstall(({ home, exe, cmd, p, install: again }) => {
+    const win = () => status(home, { platform: 'win32' });
+    assert.equal(win().state, 'ok', win().reason);
+    const text = fs.readFileSync(p.launcher, 'latin1');
+    assert.equal(text.replace(/\r\n/g, '').includes('\n'), false, 'CRLF only');
+    assert.equal(fs.existsSync(p.script), false, 'no bash script on Windows');
+
+    fs.writeFileSync(p.launcher, `${text}rem edit\r\n`);
+    assert.equal(win().state, 'outdated');
+    assert.match(win().reason, /launcher .* differs/);
+
+    again();
+    fs.mkdirSync(p.state, { recursive: true });
+    fs.writeFileSync(path.join(p.state, 'runtime-failed'), 'see the file time\r\n');
+    assert.equal(win().state, 'outdated');
+    assert.match(win().reason, /failed to run the hook .*, so the hook did not run/);
+    again();
+    assert.equal(win().state, 'ok', 'installing again forgets it');
+
+    fs.renameSync(exe, `${exe}.bak`);
+    assert.equal(win().state, 'outdated', 'the launcher lets tool calls through');
+    assert.equal(win().blocking, false);
+    assert.match(win().reason, /is gone, so the hook does not run/);
+    fs.renameSync(`${exe}.bak`, exe);
+
+    fs.rmSync(p.launcher);
+    assert.equal(win().state, 'failing');
+    assert.equal(win().blocking, true);
+    assert.match(win().reason, /token-alert\.cmd, is missing\. Copilot CLI blocks/);
+    again();
+    fs.rmSync(cmd);
+    assert.equal(win().blocking, true);
+    assert.match(win().reason, /cmd\.exe, is missing/);
+  });
+});
+
+test('WIN-9: status accepts a registration that spells the same Windows paths differently', () => {
+  withWindowsInstall(({ home, edit }) => {
+    // The launcher path keeps its case: the file must exist on a case-sensitive test machine too.
+    edit((e) => { e.env.TOKEN_ALERT_RUNTIME = e.env.TOKEN_ALERT_RUNTIME.toUpperCase().replace(/\//g, '\\'); });
+    assert.equal(status(home, { platform: 'win32' }).state, 'ok', status(home, { platform: 'win32' }).reason);
+    edit((e) => { e.timeoutSec = 1; });
+    assert.equal(status(home, { platform: 'win32' }).state, 'outdated');
+  });
+});
+
+test('WIN-8: a WSL home gets no Windows command, only an explanation', () => {
+  // As a relative name on POSIX, so everything stays in the scratch folder.
+  const cwd = process.cwd();
+  process.chdir(tempDir());
+  try {
+    const home = '\\\\wsl.localhost\\Ubuntu\\home\\me\\.copilot';
+    if (unix) {
+      const win = () => status(home, { platform: 'win32' });
+      assert.equal(win().state, 'missing');
+      assert.match(win().reason, /run `copilot-meter install-hook` inside WSL/);
+      for (const impl of /** @type {const} */ (['node', 'keep'])) {
+        const r = lifecycle.installHook({ root: ROOT, copilotHome: home, impl, runtime: NODE, platform: 'win32', selfTest: false });
+        assert.equal(r.ok, false);
+        assert.match(r.message, /not installed .* inside WSL/);
+      }
+      assert.deepEqual(fs.readdirSync('.'), [], 'nothing written');
+
+      // Installed inside WSL: its Linux paths are not judged from Windows.
+      assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: NODE, platform: 'linux', selfTest: false }).ok, true);
+      assert.equal(win().state, 'ok', win().reason);
+      assert.match(win().reason, /installed inside WSL/);
+      const p = lifecycle.hookPaths(home);
+      fs.mkdirSync(p.state, { recursive: true });
+      fs.writeFileSync(p.lastError, `${Math.floor(Date.now() / 1000)}\n`);
+      assert.equal(win().state, 'failing', 'its health files are read');
+      assert.equal(win().blocking, false);
+      fs.writeFileSync(p.script, '#!/bin/bash\nHOOK_VERSION=3\n');
+      assert.equal(win().state, 'outdated');
+
+      // Written by an earlier version from Windows.
+      fs.writeFileSync(p.json, JSON.stringify({ version: 1, hooks: { preToolUse: [{ type: 'command', exec: 'C:\\VS Code\\Code.exe', args: ['x'] }] } }));
+      assert.equal(win().state, 'failing');
+      assert.equal(win().blocking, true);
+      assert.match(win().reason, /Remove the hook/);
+    } else {
+      assert.equal(lifecycle.isWslHome(home), true);
+    }
+    assert.equal(lifecycle.isWslHome(home, 'linux'), false);
+    assert.equal(lifecycle.isWslHome('C:\\Users\\me\\.copilot', 'win32'), false);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+test('WIN-9: the CLI and the extension treat "~" and a relative COPILOT_HOME the same way', () => {
+  const before = process.env.COPILOT_HOME;
+  try {
+    for (const v of ['~/cop', 'relative/dir', path.join(tempDir(), 'c')]) {
+      process.env.COPILOT_HOME = v;
+      assert.equal(lifecycle.defaultCopilotHome(), path.dirname(require('../paths').resolveDbPath('')), v);
+      assert.ok(path.isAbsolute(lifecycle.defaultCopilotHome()));
+    }
+  } finally {
+    if (before === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = before;
+  }
+});
+
+test('WIN-9: otherInstalls does not report the same Windows folder in another spelling', () => {
+  const home = tempDir();
+  install(home);
+  assert.deepEqual(lifecycle.otherInstalls(home.toUpperCase(), [home], 'win32'), []);
+  assert.deepEqual(lifecycle.otherInstalls(`${home}-x`, [home, home.toUpperCase()], 'win32'), [home]);
+});
+
+test('WIN-10: a per-shell fnm link is recorded as the real file, other links are kept', () => {
+  const dir = fs.realpathSync.native(tempDir());
+  const real = path.join(dir, 'node-versions', 'v22');
+  const exe = path.basename(process.execPath);
+  fs.mkdirSync(real, { recursive: true });
+  if (unix) fs.writeFileSync(path.join(real, exe), `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+  else fs.copyFileSync(process.execPath, path.join(real, exe));
+  fs.mkdirSync(path.join(dir, 'fnm_multishells'));
+  fs.symlinkSync(real, path.join(dir, 'fnm_multishells', '123_456'), 'junction');
+  fs.symlinkSync(real, path.join(dir, 'nodejs'), 'junction');
+  const shell = path.join(dir, 'fnm_multishells', '123_456', exe);
+  assert.equal(lifecycle.stableRuntimePath(shell, 'win32'), path.join(real, exe));
+  assert.equal(lifecycle.stableRuntimePath(path.join(dir, 'nodejs', exe), 'win32'), path.join(dir, 'nodejs', exe));
+  assert.equal(lifecycle.stableRuntimePath('C:\\x\\fnm_multishells\\gone\\node.exe', 'win32'), 'C:\\x\\fnm_multishells\\gone\\node.exe');
+  const home = tempDir();
+  const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: { path: shell }, selfTest: false });
+  assert.equal(r.nodePath, path.join(real, exe), r.message);
+  assert.equal(lifecycle.recordedRuntime(home)?.path, path.join(real, exe));
+});
+
+test('WIN-13, WIN-14: a busy file is retried, a failed write leaves no temp file, removal retries', (t) => {
+  const file = path.join(tempDir(), 'pause');
+  const rename = fs.renameSync;
+  let left = 2;
+  const busy = () => Object.assign(new Error('busy'), { code: 'EPERM' });
+  const m = t.mock.method(fs, 'renameSync', (/** @type {string} */ a, /** @type {string} */ b) => {
+    if (left-- > 0) throw busy();
+    rename(a, b);
+  });
+  lifecycle.writePause(file, 5);
+  assert.equal(lifecycle.readPause(file), 5);
+  m.mock.mockImplementation(() => { throw Object.assign(new Error('no'), { code: 'ENOSPC' }); });
+  assert.throws(() => lifecycle.writePause(file, 6), /no/);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['pause']);
+  m.mock.restore();
+
+  const rm = t.mock.method(fs, 'rmSync', () => {});
+  lifecycle.uninstallHook({ copilotHome: path.dirname(file) });
+  assert.equal(rm.mock.callCount(), 2);
+  for (const c of rm.mock.calls) assert.ok(Number(/** @type {any} */ (c.arguments[1]).maxRetries) >= 5);
+});
+
+test('WIN-2: token-alert.cmd is plain ASCII, always exits 0 and quotes every path', () => {
+  const raw = fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.cmd'), 'latin1');
+  assert.match(raw, /^[\r\n\x20-\x7e]*$/);
+  const lines = raw.split(/\r?\n/).filter((l) => !/^rem /.test(l));
+  const code = lines.join('\n');
+  for (const [, n] of code.matchAll(/exit \/b (\S+)/g)) assert.equal(n, '0');
+  assert.equal(lines.filter(Boolean).at(-1), 'exit /b 0');
+  for (const [, label] of code.matchAll(/goto (\w+)/g)) assert.ok(lines.includes(`:${label}`), label);
+  for (const l of lines) assert.doesNotMatch(l.replace(/"[^"]*"/g, ''), /%~dp0|%TOKEN_ALERT_RUNTIME%|%SystemRoot%/, l);
+  const deny = JSON.parse(String(/^echo (\{.*\})$/m.exec(code)?.[1]));
+  assert.equal(deny.permissionDecision, 'deny');
+  assert.doesNotMatch(String(/^echo (\{.*\})$/m.exec(code)?.[1]), /[&|<>^%!]/);
+});
+
+test('WIN-2: on Windows, the registered command runs, allows without a runtime and denies with fail closed', { skip: unix && 'needs cmd.exe' }, () => {
+  for (const name of ['plain', 'with space', 'R & D', 'R&D', '100% x', 'Иван']) {
+    const home = path.join(tempDir(), name);
+    const r = install(home, { selfTest: true });
+    assert.equal(r.ok, true, `${name}: ${r.message}`);
+    assert.equal(status(home, { selfTest: true }).state, 'ok', name);
+    const p = lifecycle.hookPaths(home);
+    const e = JSON.parse(fs.readFileSync(p.json, 'utf8')).hooks.preToolUse[0];
+    if (!/cmd\.exe$/i.test(e.exec)) continue; // registered without the launcher
+    const run = (/** @type {string} */ runtime) => {
+      const x = spawnSync(e.exec, e.args, { input: '{}', encoding: 'utf8', env: { ...process.env, ...e.env, TOKEN_ALERT_RUNTIME: runtime } });
+      assert.equal(x.status, 0, `${name}: ${x.stderr}`);
+      return x.stdout;
+    };
+    const gone = path.join(home, 'gone', 'node.exe');
+    const now = Math.floor(Date.now() / 1000);
+    assert.equal(run(gone), '', `${name}: allowed`);
+    assert.ok(fs.existsSync(path.join(p.state, 'runtime-missing')));
+    /** @type {Array<[string, boolean]>} */
+    const cases = [
+      ['TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\n', true],
+      ['TOKEN_ALERT_HARD_STOP=1\r\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\r\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=0\r\n', true],
+      ['TOKEN_ALERT_HARD_STOP=0\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\n', false],
+      ['TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=0\n', false],
+      [`TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=${now + 3600}\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\n`, false],
+      [`TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=${now - 3600}\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\n`, true],
+    ];
+    for (const [config, denied] of cases) {
+      fs.writeFileSync(p.config, config);
+      const out = run(gone);
+      assert.equal(out ? JSON.parse(out).permissionDecision : '', denied ? 'deny' : '', `${name}: ${config}`);
+    }
+    // A program that starts and fails.
+    assert.equal(JSON.parse(run(path.join(String(process.env.SystemRoot), 'System32', 'where.exe'))).permissionDecision, 'deny');
+    assert.ok(fs.existsSync(path.join(p.state, 'runtime-failed')));
+  }
 });
 
 test('POSIX shell registration quotes the token-alert.sh path and execs bash', () => {
@@ -408,7 +717,7 @@ const bashOnly = { skip: BASH_OK ? false : 'the bash hook needs /bin/bash and /u
 
 test('both hook scripts declare the same version', () => {
   assert.equal(lifecycle.scriptVersion(BUNDLED_BASH_SCRIPT), BUNDLED_VERSION);
-  assert.equal(BUNDLED_VERSION, 4);
+  assert.equal(BUNDLED_VERSION, 5);
 });
 
 test('install --node: both scripts, a recorded runtime, status ok with impl and nodePath', { skip: !unix && 'POSIX layout' }, () => {
@@ -425,7 +734,7 @@ test('install --node: both scripts, a recorded runtime, status ok with impl and 
   assert.equal(s.state, 'ok', s.reason);
   assert.equal(s.impl, 'node');
   assert.equal(s.nodePath, process.execPath);
-  assert.match(s.reason, /version 4, Node\.js/);
+  assert.match(s.reason, /version 5, Node\.js/);
 });
 
 test('the registered command runs the Node.js hook; SIGTERM reaches it through token-alert.sh', { skip: !unix && 'POSIX signals' }, async () => {
@@ -588,33 +897,32 @@ test('status: a registration whose launcher is gone blocks every tool call (macO
   assert.equal(status(home).blocking, false);
 });
 
-test('status: a registered exec that is gone blocks every tool call (simulated win32)', () => {
-  const home = tempDir();
-  const dir = tempDir();
-  const exe = path.join(dir, 'node.exe');
-  const link = () => (unix ? fs.symlinkSync(process.execPath, exe) : fs.copyFileSync(process.execPath, exe));
-  link();
-  const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: { path: exe, kind: 'node' }, platform: 'win32', selfTest: false });
-  assert.equal(r.ok, true, r.message);
-  const p = lifecycle.hookPaths(home);
-  // On a POSIX test machine the win32 paths written have backslashes: name the real files instead.
-  const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
-  assert.equal(reg.hooks.preToolUse[0].exec, exe);
-  for (const entries of Object.values(reg.hooks)) entries[0].args[0] = p.nodeScript;
-  fs.writeFileSync(p.json, JSON.stringify(reg));
-  assert.equal(status(home, { platform: 'win32' }).blocking, false);
-  fs.rmSync(exe);
-  const s = status(home, { platform: 'win32' });
-  assert.equal(s.state, 'failing');
-  assert.equal(s.blocking, true);
-  assert.match(s.reason, /node\.exe, is missing or not executable\. Copilot CLI blocks every tool call/);
-  // The script it is given, read from the registration on disk.
-  link();
-  fs.rmSync(p.nodeScript);
-  assert.match(status(home, { platform: 'win32' }).reason, /token-alert\.js, is missing\. Copilot CLI blocks/);
-  // A registration this version would not write is still checked by the paths it names.
-  fs.writeFileSync(p.json, JSON.stringify({ version: 1, hooks: { preToolUse: [{ type: 'command', exec: path.join(dir, 'gone.exe'), args: [], timeoutSec: 120 }] } }));
-  assert.equal(status(home, { platform: 'win32' }).blocking, true);
+test('status: an earlier Windows install (runtime registered directly): outdated, and blocking once the runtime is gone', () => {
+  withWindowsInstall(({ home, exe, p, install: again, edit }) => {
+    const direct = () => {
+      again();
+      fs.rmSync(p.launcher);
+      edit((e) => { e.exec = exe; e.args = [p.nodeScript, e.args.at(-1)]; delete e.env; });
+    };
+    const win = () => status(home, { platform: 'win32' });
+    direct();
+    assert.equal(win().state, 'outdated', 'offered as an update');
+    assert.equal(win().blocking, false);
+    // The script it is given, read from the registration on disk.
+    fs.rmSync(p.nodeScript);
+    assert.match(win().reason, /token-alert\.js, is missing\. Copilot CLI blocks/);
+    direct();
+    fs.renameSync(exe, `${exe}.bak`);
+    assert.equal(win().state, 'failing');
+    assert.equal(win().blocking, true);
+    assert.match(win().reason, /node\.exe, is missing or not executable\. Copilot CLI blocks every tool call/);
+    fs.renameSync(`${exe}.bak`, exe);
+    again();
+    assert.equal(win().state, 'ok', 'installing again upgrades it to the launcher');
+    // A registration this version would not write is still checked by the paths it names.
+    fs.writeFileSync(p.json, JSON.stringify({ version: 1, hooks: { preToolUse: [{ type: 'command', exec: path.join(home, 'gone.exe'), args: [], timeoutSec: 120 }] } }));
+    assert.equal(win().blocking, true);
+  });
 });
 
 test('status: a recorded runtime that is gone behind a working launcher does not block (macOS): outdated', { skip: !unix && 'POSIX registration' }, () => {

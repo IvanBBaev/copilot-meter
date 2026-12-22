@@ -49,13 +49,39 @@ function pidAlive(pid) {
 }
 
 /**
+ * Runs a file operation again when it fails because another process has the file open: Windows
+ * refuses to replace or delete such a file (another window reading the lock, a virus scanner).
+ * @param {() => void} op
+ */
+function retryBusy(op) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return op();
+    } catch (err) {
+      const code = String(/** @type {NodeJS.ErrnoException} */ (err).code);
+      if (attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+}
+
+/**
  * @param {string} file
  * @param {LockInfo} info
  */
 function writeLock(file, info) {
   const tmp = `${file}.${info.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(info));
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(info));
+    retryBusy(() => fs.renameSync(tmp, file));
+  } catch (err) {
+    try {
+      retryBusy(() => fs.rmSync(tmp, { force: true }));
+    } catch {
+      // Report why the lock was not written, not this.
+    }
+    throw err;
+  }
 }
 
 /**
@@ -94,7 +120,7 @@ function acquireLock(file, opts) {
  */
 function releaseLock(file, pid = process.pid) {
   const cur = readLock(file);
-  if (cur && cur.pid === pid) fs.rmSync(file, { force: true });
+  if (cur && cur.pid === pid) retryBusy(() => fs.rmSync(file, { force: true }));
 }
 
 module.exports = { acquireLock, releaseLock, readLock, pidAlive };

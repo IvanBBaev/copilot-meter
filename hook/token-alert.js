@@ -20,11 +20,19 @@
  *                                      preToolUse postToolUse agentStop sessionEnd
  *                                      subagentStart subagentStop userPromptSubmitted
  *   <runtime> token-alert.js report    print a cost summary to the terminal
- *   <runtime> token-alert.js popup     show the cost summary as a popup now
+ *   <runtime> token-alert.js popup     show the cost summary as a popup now (printed instead when
+ *                                      TOKEN_ALERT_SYSTEM_ALERTS=0)
+ *   <runtime> token-alert.js __ui      internal, Windows: shows one notification for a hook that has
+ *                                      already returned (see detach)
  *
  * Settings come from config.env next to this script (written by the Copilot Spend Guard extension),
  * then from TOKEN_ALERT_* environment variables, then from the defaults below. Every value is
  * validated before use; an invalid one falls back to its default.
+ *
+ * TOKEN_ALERT_SYSTEM_ALERTS=0 leaves alerts to VS Code: the hook opens no notification and no
+ * informational popup, and writes none of the "already shown" markers (month-*, day-*, max-*). What
+ * only the hook knows goes to state/vscode-notice-<kind>.json for VS Code to show. The hard-stop
+ * question and every allow / deny decision stay the same.
  *
  * Copilot CLI denies the tool call when a preToolUse hook exits non-zero, and allows it when the
  * hook times out. So every preToolUse path exits 0, and a hard stop is a JSON deny on stdout.
@@ -38,7 +46,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = 4;
+const HOOK_VERSION = 5;
 
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
@@ -52,6 +60,8 @@ const LOCK_STALE_MS = 15000; // a dialog lock not renewed for this long is aband
 // Written only by the test harness into its scratch hook folder; the installer removes it.
 const TEST_OVERRIDES = 'test-overrides.json';
 const TITLE = 'Copilot Spend Guard';
+const NOTICE_MAX_CHARS = 300; // VS Code ignores a longer notice text
+const RELAY_LIMIT_MS = 330000; // the relay ends a popup that ignored its own 300 s timeout
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -111,6 +121,8 @@ function settings(file, env) {
     workdays: int(get('WORKDAYS'), 21, 1, 31), // used to derive a daily budget
     cycleDay: int(get('CYCLE_START_DAY'), 1, 1, 28), // day of month the billing month starts
     throttleSec: int(get('THROTTLE_SEC'), 60, 0, 86400), // postToolUse fires very often
+    // Only an exact 0 silences the hook: a mistyped value must not hide an alert.
+    systemAlerts: get('SYSTEM_ALERTS') !== '0',
     popups: flag(get('POPUPS'), 1),
     maxEffortNotice: flag(get('MAX_EFFORT_NOTICE'), 1),
     sessionSummary: flag(get('SESSION_SUMMARY'), 1),
@@ -220,6 +232,7 @@ const pango = (/** @type {string} */ s) => s.replace(/&/g, '&amp;').replace(/</g
 
 /**
  * @typedef {{ file: string, args: string[], env?: Record<string, string> }} Command
+ * @typedef {'allow'|'stop'|'failed'} Answer
  * @typedef {{ osascript?: string, powershell?: string, zenity?: string, kdialog?: string, notifySend?: string }} Tools
  */
 
@@ -261,9 +274,11 @@ function uiCommands(platform, tools) {
     },
     /**
      * The hard-stop dialog: Stop (default) or Allow. `answer` maps the dialog's output to the choice;
-     * an unanswered dialog is Stop.
+     * an unanswered dialog is Stop. Output or an exit code the program never gives for an answer means
+     * it did not run (PowerShell in Constrained Language Mode, no desktop session): `failed`, which
+     * blocks the call but is not a choice the user made.
      * @param {{ title: string, message: string, allowLabel: string, timeoutSec: number }} o
-     * @returns {(Command & { answer: (stdout: string, code: number|null) => 'allow'|'stop' })|null}
+     * @returns {(Command & { answer: (stdout: string, code: number|null) => Answer })|null}
      */
     dialog(o) {
       const timeout = String(Math.floor(o.timeoutSec));
@@ -272,32 +287,38 @@ function uiCommands(platform, tools) {
         return {
           file: tools.osascript,
           args: ['-e', osaDialog(o.timeoutSec), o.title, o.message, o.allowLabel],
-          answer: (out) => (/button returned:Allow/.test(out) && !/gave up:true/.test(out) ? 'allow' : 'stop'),
+          answer: (out) => {
+            if (!/button returned:|gave up:true/.test(out)) return 'failed';
+            return /button returned:Allow/.test(out) && !/gave up:true/.test(out) ? 'allow' : 'stop';
+          },
         };
       }
       if (platform === 'win32') {
         if (!tools.powershell) return null;
-        // Popup has fixed button labels: Yes allows, No (the default) stops.
-        const text = `${o.message}\n\nYes: ${o.allowLabel}\nNo: Stop`;
+        // Popup has fixed buttons, labelled in the Windows display language: the first (Yes) allows,
+        // the second (No, the default) stops.
+        const text = `${o.message}\n\nFirst button (Yes): ${o.allowLabel}\nSecond button (No, default): Stop`;
         return {
           file: tools.powershell,
           args: [...PS_ARGS, PS_POPUP],
           env: { SPEND_GUARD_KIND: 'dialog', SPEND_GUARD_TITLE: o.title, SPEND_GUARD_TEXT: text, SPEND_GUARD_TIMEOUT: timeout, SPEND_GUARD_FLAGS: String(4 + 48 + 256 + 4096) },
-          answer: (out) => (out.trim() === '6' ? 'allow' : 'stop'),
+          answer: (out) => (out.trim() === '6' ? 'allow' : ['7', '-1'].includes(out.trim()) ? 'stop' : 'failed'),
         };
       }
       if (tools.zenity) {
         return {
           file: tools.zenity,
-          args: ['--question', '--no-markup', '--title', o.title, '--text', o.message, '--ok-label', o.allowLabel, '--cancel-label', 'Stop', '--timeout', timeout],
-          answer: (_out, code) => (code === 0 ? 'allow' : 'stop'),
+          // Without --default-cancel Enter would press Allow.
+          args: ['--question', '--default-cancel', '--no-markup', '--title', o.title, '--text', o.message, '--ok-label', o.allowLabel, '--cancel-label', 'Stop', '--timeout', timeout],
+          // 1 Stop or closed, 5 timed out.
+          answer: (_out, code) => (code === 0 ? 'allow' : code === 1 || code === 5 ? 'stop' : 'failed'),
         };
       }
       if (tools.kdialog) {
         return {
           file: tools.kdialog,
           args: ['--title', o.title, '--warningyesno', o.message, '--yes-label', o.allowLabel, '--no-label', 'Stop'],
-          answer: (_out, code) => (code === 0 ? 'allow' : 'stop'),
+          answer: (_out, code) => (code === 0 ? 'allow' : code === 1 || code === 2 ? 'stop' : 'failed'),
         };
       }
       return null;
@@ -307,7 +328,8 @@ function uiCommands(platform, tools) {
 
 /**
  * Finds the UI tools at fixed system paths: a repository-controlled PATH entry must not answer for
- * them, and no environment variable can replace them. Only the test harness replaces every
+ * them, and no environment variable can replace them (SystemRoot counts only when C:\Windows has no
+ * PowerShell, for a Windows installed elsewhere). Only the test harness replaces every
  * location with a stub directory (`testBin`, from test-overrides.json in the hook folder); a stub
  * named <tool>.js runs under this runtime, so the same stubs work on every platform.
  * @param {string} platform
@@ -332,8 +354,8 @@ function findTools(platform, env, testBin) {
   };
   if (platform === 'darwin') return { osascript: pick('osascript', ['/usr/bin/osascript']) };
   if (platform === 'win32') {
-    const root = env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows';
-    return { powershell: pick('powershell.exe', [path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')]) };
+    const roots = ['C:\\Windows', env.SystemRoot || env.SYSTEMROOT || ''].filter((d) => path.win32.isAbsolute(d));
+    return { powershell: pick('powershell.exe', roots.map((d) => path.win32.join(d, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'))) };
   }
   // Linux and other Unix: only with a graphical session.
   if (!env.DISPLAY && !env.WAYLAND_DISPLAY) return {};
@@ -354,17 +376,64 @@ function spawnCommand(c, opts) {
   return spawn(file, args, { windowsHide: true, ...opts, env: { ...process.env, ...(c.env || {}) } });
 }
 
-/** Starts a command detached, so the hook returns at once. */
-function detach(/** @type {Command|null} */ c) {
+/**
+ * Starts a command detached, so the hook returns at once. On Windows a detached process has no
+ * console, and PowerShell started that way does not run its script (nodejs/node#51018); without
+ * `detached` it would die with the hook, in libuv's kill-on-close job. So a detached copy of this
+ * runtime (which does run without a console) starts PowerShell and waits for it: relayUi below.
+ * @param {Command|null} c @param {string} platform
+ */
+function detach(c, platform) {
   if (!c) return false;
+  /** @type {Command} */
+  let cmd = c;
+  if (platform === 'win32') {
+    cmd = { file: process.execPath, args: [__filename, '__ui'], env: { ...c.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } };
+  }
   try {
-    const p = spawnCommand(c, { detached: true, stdio: 'ignore' });
+    const p = spawnCommand(cmd, { detached: true, stdio: 'ignore' });
     p.on('error', () => {});
     p.unref();
     return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * `token-alert.js __ui`: runs the PowerShell notification or popup that detach() described in
+ * SPEND_GUARD_*, waits for it, and logs a failure. Reads no stdin and creates no state.
+ * @param {string} dir @param {Record<string, string|undefined>} env
+ * @returns {Promise<number>} always 0
+ */
+async function relayUi(dir, env) {
+  const script = { notify: PS_BALLOON, alert: PS_POPUP }[env.SPEND_GUARD_KIND || ''];
+  if (!script) return 0;
+  const overrides = readTestOverrides(dir);
+  const file = findTools('win32', env, overrides.bin).powershell;
+  if (!file) return 0;
+  /** @type {string} */
+  const problem = await new Promise((resolve) => {
+    try {
+      const p = spawnCommand({ file, args: [...PS_ARGS, script] }, { stdio: 'ignore' });
+      const timer = setTimeout(() => {
+        p.kill();
+        resolve('');
+      }, RELAY_LIMIT_MS);
+      p.on('error', (err) => {
+        clearTimeout(timer);
+        resolve(err.message);
+      });
+      p.on('close', (code) => {
+        clearTimeout(timer);
+        resolve(code === 0 ? '' : `exit code ${code}`);
+      });
+    } catch (err) {
+      resolve(err instanceof Error ? err.message : String(err));
+    }
+  });
+  if (problem) appendLog(path.join(dir, 'state', 'alerts.log'), `${env.SPEND_GUARD_KIND === 'alert' ? 'popup' : 'notification'} not shown: PowerShell failed (${problem})`);
+  return 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -406,10 +475,11 @@ function touch(/** @type {string} */ file) {
     // ignore
   }
 }
+/** Removes files and folders. Retries: Windows refuses while another process has one open. */
 function rm(/** @type {string[]} */ ...files) {
   for (const f of files) {
     try {
-      fs.rmSync(f, { force: true, recursive: true });
+      fs.rmSync(f, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 });
     } catch {
       // ignore
     }
@@ -448,7 +518,70 @@ function pidAlive(/** @type {number} */ pid) {
     return /** @type {NodeJS.ErrnoException} */ (err).code === 'EPERM';
   }
 }
+/** Appends a line with a time stamp. @param {string} file @param {string} msg */
+function appendLog(file, msg) {
+  const d = new Date();
+  const stamp = `${localDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  try {
+    fs.appendFileSync(file, `${stamp} ${msg.replace(/[\r\n]+/g, ' ')}\n`);
+  } catch {
+    // ignore
+  }
+}
+/**
+ * The level in a month-* / day-* marker, 0 when there is none or it was recorded for another
+ * budget: a percentage of one budget says nothing about another. Line 1 is the level alone, which is
+ * all VS Code reads; line 2 is "budget <credits>" (absent in markers of 0.5.x: they count).
+ * @param {string} file @param {number} budget
+ */
+function readLevel(file, budget) {
+  const m = /^budget (\S+)$/.exec((readText(file).split('\n')[1] || '').trim());
+  if (m && NUM_RE.test(m[1]) && Number(m[1]) !== budget) return 0;
+  return Math.floor(readNum(file) || 0);
+}
+/** @param {string} file @param {number} level @param {number} budget */
+const writeLevel = (file, level, budget) => writeAtomic(file, `${level}\nbudget ${budget}\n`);
+
+/**
+ * Who holds a dialog lock: "<pid> <token> <session>" in its owner file. The session is '' in locks
+ * of earlier versions.
+ * @param {string} lock
+ */
+function lockOwner(lock) {
+  const [pid = '', token = '', sid = ''] = readText(path.join(lock, 'owner')).trim().split(' ');
+  return /^[0-9]+$/.test(pid) && token ? { pid: Number(pid), token, sid: ID_RE.test(sid) ? sid : '' } : null;
+}
+/** @param {string} lock */
+function lockStale(lock) {
+  const owner = lockOwner(lock);
+  let age = Infinity;
+  try {
+    age = Date.now() - fs.statSync(owner ? path.join(lock, 'owner') : lock).mtimeMs;
+  } catch {
+    return true; // released in the meantime
+  }
+  if (owner && !pidAlive(owner.pid)) return true;
+  return age > LOCK_STALE_MS; // without an owner: between mkdir and writing its file, or a crash right there
+}
 const sleep = (/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Writes all of `text` before returning: process.exit() right after process.stdout.write() can cut
+ * the text off (terminals on Windows, pipes on macOS and Linux). Never throws.
+ * @param {number} fd @param {string} text
+ */
+function writeOut(fd, text) {
+  const buf = Buffer.from(text, 'utf8');
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let at = 0, spins = 0; at < buf.length; ) {
+    try {
+      at += fs.writeSync(fd, buf, at);
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EAGAIN' || spins++ >= 2000) return;
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+}
 
 /** Reads stdin to its end. Retries EAGAIN (a non-blocking pipe) and treats EOF as the end (Windows). */
 function readStdin() {
@@ -567,12 +700,14 @@ class Store {
   }
   /**
    * The session with the latest call among recent rows whose folder is `cwd`, or ''.
-   * @param {string} cwd @param {number} maxId
+   * On Windows the case of ASCII letters, the kind of slash and a trailing slash do not matter.
+   * @param {string} cwd @param {number} maxId @param {boolean} windows
    */
-  latestSessionIn(cwd, maxId) {
+  latestSessionIn(cwd, maxId, windows) {
+    const norm = (/** @type {string} */ x) => (windows ? `lower(rtrim(replace(${x}, '/', '\\'), '\\'))` : x);
     try {
       const r = this.q(
-        'SELECT e.session_id AS s FROM assistant_usage_events e JOIN sessions s ON s.id = e.session_id WHERE e.id > ? AND s.cwd = ? ORDER BY e.id DESC LIMIT 1',
+        `SELECT e.session_id AS s FROM assistant_usage_events e JOIN sessions s ON s.id = e.session_id WHERE e.id > ? AND ${norm('s.cwd')} = ${norm('?')} ORDER BY e.id DESC LIMIT 1`,
       ).get(maxId - AGENT_LOOKUP_ROWS, cwd);
       return r && typeof r.s === 'string' ? r.s : '';
     } catch {
@@ -672,13 +807,7 @@ class Hook {
   }
   /** @param {string} msg */
   log(msg) {
-    const d = new Date();
-    const stamp = `${localDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-    try {
-      fs.appendFileSync(this.logFile, `${stamp} ${msg.replace(/[\r\n]+/g, ' ')}\n`);
-    } catch {
-      // ignore
-    }
+    appendLog(this.logFile, msg);
   }
   /** Logs an error at most once a minute. @param {string} msg */
   logError(msg) {
@@ -691,11 +820,22 @@ class Hook {
   }
   /** @param {string} title @param {string} message */
   notify(title, message) {
-    return detach(this.ui.notify(title, message));
+    return this.cfg.systemAlerts && detach(this.ui.notify(title, message), this.platform);
   }
   /** @param {string} title @param {string} message @param {boolean} [critical] */
   popup(title, message, critical = false) {
-    return detach(this.ui.alert(title, message, critical));
+    return this.cfg.systemAlerts && detach(this.ui.alert(title, message, critical), this.platform);
+  }
+  /**
+   * With system alerts off: leaves a message for VS Code in state/vscode-notice-<kind>.json. Every
+   * write is a new alert there, so callers keep the once-per-session or hourly rule of the
+   * notification it stands for. One line, at most NOTICE_MAX_CHARS.
+   * @param {'not-enforced'|'hard-stop'|'session-end'} kind @param {string} title @param {string} message
+   */
+  notice(kind, title, message) {
+    let text = `${title}. ${message}`.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
+    if (text.length > NOTICE_MAX_CHARS) text = `${text.slice(0, NOTICE_MAX_CHARS - 3).replace(/[\ud800-\udbff]$/, '')}...`;
+    writeAtomic(path.join(this.state, `vscode-notice-${kind}.json`), `${JSON.stringify({ at: this.now, kind, text })}\n`);
   }
   /** @param {string} reason */
   deny(reason) {
@@ -748,7 +888,14 @@ class Hook {
       case 'userPromptSubmitted':
         // The user is back at the keyboard: a Stop chosen earlier in this session is answered.
         // Prompts that sub-agents receive carry an agentId and do not count.
-        if (!agent && raw) rm(path.join(state, `stopped-${raw}`), path.join(state, `hard-${raw}`));
+        if (!agent && raw) {
+          rm(path.join(state, `stopped-${raw}`), path.join(state, `hard-${raw}`));
+          // So is a dialog whose hook was killed: takeLock must not record it as Stop after this prompt.
+          for (const name of [raw, 'day', 'month']) {
+            const lock = path.join(state, `ask-${name}.lock`);
+            if (lockOwner(lock)?.sid === raw && lockStale(lock)) rm(lock);
+          }
+        }
         return true;
       default:
         return false;
@@ -776,7 +923,7 @@ class Hook {
    * @returns {boolean} true when a session was found
    */
   placeUnknown(store, maxId) {
-    const guess = this.cwd ? store.latestSessionIn(this.cwd, maxId) : '';
+    const guess = this.cwd ? store.latestSessionIn(this.cwd, maxId, this.platform === 'win32') : '';
     const marker = path.join(this.state, `unknown-${this.raw}`);
     const first = !exists(marker);
     if (first) touch(marker);
@@ -803,10 +950,10 @@ class Hook {
       const last = readNum(f);
       if (last === null || this.now - Math.floor(last) >= 3600) {
         writeAtomic(f, `${this.now}\n`);
-        this.notify(
-          `${TITLE} cannot read usage`,
-          this.cfg.failClosed ? `Hard stops block every tool call until usage can be read again. ${what}` : `Hard stops are not enforced. ${what}`,
-        );
+        const title = `${TITLE} cannot read usage`;
+        const text = this.cfg.failClosed ? `Hard stops block every tool call until usage can be read again. ${what}` : `Hard stops are not enforced. ${what}`;
+        if (this.cfg.systemAlerts) this.notify(title, text);
+        else this.notice('not-enforced', title, text);
       }
       if (this.cfg.failClosed) {
         this.deny(`${TITLE} cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user.`);
@@ -814,7 +961,7 @@ class Hook {
       return;
     }
     if (this.event === 'report' || this.event === 'popup') {
-      process.stderr.write(`${TITLE}: ${what}\n`);
+      writeOut(2, `${TITLE}: ${what}\n`);
       this.exitCode = 1;
     }
   }
@@ -896,7 +1043,7 @@ class Hook {
 
     if (event !== 'report' && event !== 'popup') {
       // Nothing to show: no usage query (HOOK-8).
-      const wantsQuery = cfg.popups || cfg.maxEffortNotice || (event === 'sessionEnd' && cfg.sessionSummary);
+      const wantsQuery = (cfg.systemAlerts && (cfg.popups || cfg.maxEffortNotice)) || (event === 'sessionEnd' && cfg.sessionSummary);
       if (!wantsQuery) {
         this.endSession();
         this.cleanup(localDate(this.nowDate));
@@ -1024,19 +1171,22 @@ class Hook {
       }
     }
 
-    if (!dialog) {
+    // Blocks without an answer from the user: nothing is recorded as their choice.
+    const blockUnasked = (why = '') => {
       const marker = path.join(state, `hard-notified-${sid}`);
       if (!exists(marker)) {
         touch(marker);
         this.log(`hard stop: ${reason}`);
-        this.popup(`${TITLE}: hard stop`, `${reason} ${spent}`, true);
+        if (cfg.systemAlerts) this.popup(`${TITLE}: hard stop`, `${reason} ${spent}`, true);
+        else this.notice('hard-stop', `${TITLE}: hard stop`, `${reason} ${spent}`);
       }
-      return denyFor(`${TITLE} hard stop: ${reason} Stop working and tell the user.`, HARD_CACHE_SEC);
-    }
+      return denyFor(`${TITLE} hard stop: ${reason} ${why}Stop working and tell the user.`, HARD_CACHE_SEC);
+    };
+    if (!dialog) return blockUnasked();
 
     // One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
     // session share its lock and wait for the answer. The lock folder holds an owner file with the
-    // owner's pid and a random token; the owner renews the file's time every LOCK_HEARTBEAT_MS
+    // owner's pid, a random token and its session; the owner renews the file's time every LOCK_HEARTBEAT_MS
     // while it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_MS, is
     // taken over: a pid alone is not enough, because after a crash the system may give the same
     // pid to an unrelated process.
@@ -1050,29 +1200,26 @@ class Hook {
         return false;
       }
       try {
-        fs.writeFileSync(ownerFile, `${process.pid} ${token}\n`);
+        fs.writeFileSync(ownerFile, `${process.pid} ${token} ${sid}\n`);
       } catch {
         // The folder alone still marks the lock; it goes stale after LOCK_STALE_MS.
       }
       return true;
     };
-    const isStale = () => {
-      const [pid, tok] = readText(ownerFile).trim().split(' ');
-      let age = Infinity;
-      try {
-        age = Date.now() - fs.statSync(/^[0-9]+$/.test(pid || '') && tok ? ownerFile : lock).mtimeMs;
-      } catch {
-        return true; // released in the meantime
-      }
-      if (/^[0-9]+$/.test(pid || '') && tok) return !pidAlive(Number(pid)) || age > LOCK_STALE_MS;
-      return age > LOCK_STALE_MS; // an owner between mkdir and writing its file, or a crash right there
-    };
     const takeLock = () => {
       if (claim()) return true;
-      if (!isStale()) return false;
+      if (!lockStale(lock)) return false;
       const stale = `${lock}.stale.${process.pid}`;
       try {
         fs.renameSync(lock, stale);
+        // An owner that ends in any orderly way releases its lock. One that died holding it was
+        // killed while it asked (always the case on Windows, where no signal handler runs), so
+        // the open question counts as Stop for its session, as onSignal below records it.
+        const dead = lockOwner(stale);
+        if (dead && dead.sid && dead.sid !== 'none' && !pidAlive(dead.pid)) {
+          touch(path.join(state, `stopped-${dead.sid}`));
+          this.log(`hard stop: the hook that asked in session ${dead.sid} was ended before an answer; recorded as Stop`);
+        }
         rm(stale);
       } catch {
         // someone else took it over
@@ -1108,18 +1255,20 @@ class Hook {
         }
       }
       // Only an own lock: a lock that was taken over as stale belongs to someone else now.
-      if (readText(ownerFile).trim().split(' ')[1] === token) rm(lock);
+      if (lockOwner(lock)?.token === token) rm(lock);
     };
-    // Copilot CLI ends a hook that runs too long: take the dialog down and count it as Stop.
+    // Copilot CLI ends a hook that runs too long: take the dialog down and count it as Stop. Windows
+    // ends the process without running this; the next hook to take the lock records the Stop.
     const onSignal = () => {
       release();
       touch(stopped);
       this.deny(msgStopped);
-      fs.writeSync(1, this.out);
+      writeOut(1, this.out);
       process.exit(0);
     };
     const signals = /** @type {NodeJS.Signals[]} */ (['SIGTERM', 'SIGINT', 'SIGHUP']);
     for (const s of signals) process.on(s, onSignal);
+    process.on('exit', release); // an unexpected error while the dialog is open is not a killed hook
     heartbeat = setInterval(() => {
       const t = new Date();
       try {
@@ -1136,10 +1285,12 @@ class Hook {
       if (!(HOOK_BUDGET_SEC - this.elapsed() > cfg.askTimeout)) return denyFor(msgBusy, 5);
 
       this.log(`hard stop asked (${scope}, session ${sid}): ${reason} ${spent}`);
+      let failure = '';
+      /** @type {Answer} */
       const answer = await new Promise((resolve) => {
         let out = '';
         let done = false;
-        const finish = (/** @type {'allow'|'stop'} */ a) => {
+        const finish = (/** @type {Answer} */ a) => {
           if (done) return;
           done = true;
           clearTimeout(timer);
@@ -1157,16 +1308,21 @@ class Hook {
         }, (cfg.askTimeout + 5) * 1000);
         try {
           child = spawnCommand(dialog, { stdio: ['ignore', 'pipe', 'ignore'] });
-        } catch {
-          finish('stop');
+        } catch (err) {
+          failure = err instanceof Error ? err.message : String(err);
+          finish('failed');
           return;
         }
         child.stdout?.on('data', (/** @type {Buffer} */ c) => {
           out += c;
         });
-        child.on('error', () => finish('stop'));
-        child.on('close', (code) => {
+        child.on('error', (err) => {
+          failure = err.message;
+          finish('failed');
+        });
+        child.on('close', (code, signal) => {
           child = null;
+          if (!failure) failure = signal ? `signal ${signal}` : `exit code ${code}`;
           finish(dialog.answer(out, code));
         });
       });
@@ -1180,11 +1336,16 @@ class Hook {
         this.log(`hard stop: allowed (${scope}, session ${sid}): ${button}`);
         return allowNow();
       }
+      if (answer === 'failed') {
+        this.log(`hard stop: the dialog could not be shown (${failure}); blocking without asking (${scope}, session ${sid})`);
+        return blockUnasked('The confirmation dialog could not be shown. ');
+      }
       touch(stopped);
       this.log(`hard stop: stopped (${scope}, session ${sid})`);
       return denyFor(msgStopped, HARD_CACHE_SEC);
     } finally {
       for (const s of signals) process.removeListener(s, onSignal);
+      process.removeListener('exit', release);
       release();
     }
   }
@@ -1216,11 +1377,12 @@ class Hook {
   warnings(u) {
     const { cfg, state, event } = this;
     if (event === 'report') {
-      process.stdout.write(`${this.summary(u)}\n`);
+      writeOut(1, `${this.summary(u)}\n`);
       return;
     }
     if (event === 'popup') {
-      this.popup('Copilot usage', this.summary(u));
+      if (cfg.systemAlerts) this.popup('Copilot usage', this.summary(u));
+      else writeOut(1, `${this.summary(u)}\n`);
       return;
     }
     const dayBudget = round0(cfg.monthlyBudget / cfg.workdays);
@@ -1230,32 +1392,35 @@ class Hook {
     const monthKey = path.join(state, `month-${u.cycleKey}`);
     const dayKey = path.join(state, `day-${u.today}`);
     const mLevel = highest(monthPct, MONTH_LEVELS);
-    const mPrev = Math.floor(readNum(monthKey) || 0);
+    const mPrev = readLevel(monthKey, cfg.monthlyBudget);
     const dLevel = highest(dayPct, DAY_LEVELS);
-    const dPrev = Math.floor(readNum(dayKey) || 0);
+    const dPrev = readLevel(dayKey, dayBudget);
 
-    if (mLevel > mPrev) {
-      writeAtomic(monthKey, `${mLevel}\n`);
-      writeAtomic(dayKey, `${dLevel}\n`); // one popup covers both
+    // With system alerts off VS Code announces these: a marker here would tell it they were shown.
+    if (!cfg.systemAlerts) {
+      // nothing to show or record
+    } else if (mLevel > mPrev) {
+      writeLevel(monthKey, mLevel, cfg.monthlyBudget);
+      writeLevel(dayKey, dLevel, dayBudget); // one popup covers both
       this.log(`month ${mLevel}% reached: ${u.month.toFixed(2)} credits`);
       if (cfg.popups) this.popup(`Copilot: ${mLevel}% of monthly AI credits used`, this.summary(u));
     } else if (dLevel > dPrev) {
-      writeAtomic(dayKey, `${dLevel}\n`);
+      writeLevel(dayKey, dLevel, dayBudget);
       this.log(`day ${dLevel}% reached: ${u.day.toFixed(2)} credits`);
       if (cfg.popups) this.popup(`Copilot: ${dLevel}% of today's budget used`, this.summary(u));
     }
 
     // Max reasoning effort was the main cost driver; remind once per session.
-    if (cfg.maxEffortNotice && this.sessionId && u.effort === 'max' && !exists(path.join(state, `max-${this.sessionId}`))) {
+    if (cfg.systemAlerts && cfg.maxEffortNotice && this.sessionId && u.effort === 'max' && !exists(path.join(state, `max-${this.sessionId}`))) {
       touch(path.join(state, `max-${this.sessionId}`));
       this.notify('Copilot: reasoning effort is MAX', 'This session runs on max effort, the most expensive setting. Consider High or Auto.');
     }
 
     if (event === 'sessionEnd' && this.sessionId && cfg.sessionSummary) {
-      this.notify(
-        `Copilot session cost: ${num(u.sess)} credits (${this.usd(u.sess)})`,
-        `Today ${num(u.day)} cr (${this.usd(u.day)}) · Month ${num(u.month)}/${num(cfg.monthlyBudget)} (${this.usd(u.month)})`,
-      );
+      const title = `Copilot session cost: ${num(u.sess)} credits (${this.usd(u.sess)})`;
+      const text = `Today ${num(u.day)} cr (${this.usd(u.day)}) · Month ${num(u.month)}/${num(cfg.monthlyBudget)} (${this.usd(u.month)})`;
+      if (cfg.systemAlerts) this.notify(title, text);
+      else this.notice('session-end', title, text);
     }
     this.endSession();
     this.cleanup(u.today);
@@ -1310,6 +1475,7 @@ let active = null;
  * @param {string[]} argv
  */
 async function main(argv) {
+  if (argv[0] === '__ui') return relayUi(__dirname, process.env);
   const hook = new Hook({ event: argv[0] || 'report', dir: __dirname, env: process.env });
   active = hook;
   try {
@@ -1323,7 +1489,7 @@ async function main(argv) {
     hook.out = '';
     hook.usageFailed(`hook failed: ${err instanceof Error ? err.message : err}`.slice(0, 300));
   }
-  if (hook.out) fs.writeSync(1, hook.out);
+  if (hook.out) writeOut(1, hook.out);
   return hook.exitCode;
 }
 
@@ -1339,7 +1505,7 @@ if (require.main === module) {
         if (active) {
           active.out = '';
           active.usageFailed(`hook failed: ${err instanceof Error ? err.message : err}`.slice(0, 300));
-          if (active.out) fs.writeSync(1, active.out);
+          if (active.out) writeOut(1, active.out);
         }
       } catch {
         // nothing more to do
@@ -1360,4 +1526,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { HOOK_VERSION, parseConfig, settings, periods, uiCommands, findTools, cFixed, num, usdOf, Hook, main };
+module.exports = { HOOK_VERSION, parseConfig, settings, periods, uiCommands, findTools, cFixed, num, usdOf, rm, Hook, main };

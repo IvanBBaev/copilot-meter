@@ -7,7 +7,7 @@
  *  - Copilot CLI sessions that exist only as ~/.copilot/session-state/<id>/events.jsonl
  *    (older sessions that were never written to session-store.db). These carry exact cost.
  *  - VS Code Copilot Chat sessions (workspaceStorage/<hash>/chatSessions). These carry
- *    prompt/output tokens per request but no cost.
+ *    prompt/output tokens per request and, since June 2026, its cost in AI credits.
  * The Copilot store is only read; everything is written to a separate file, rebuilt in full with
  * node:sqlite prepared statements (every value is a bound parameter, so imported text can never
  * change a statement: SEC-1). buildHistory runs on the database worker thread.
@@ -37,7 +37,7 @@ CREATE INDEX extra_turns_session ON extra_turns(session_id, turn_index);
 CREATE TABLE vscode_requests (
   session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL,
   prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER,
-  agent TEXT, workspace TEXT, title TEXT
+  agent TEXT, workspace TEXT, title TEXT, credits REAL
 );
 CREATE INDEX vscode_requests_created ON vscode_requests(created_at);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
@@ -107,6 +107,67 @@ async function readJsonl(file, onObject) {
   }
 }
 
+/** @typedef {{ row: Record<string, unknown>, ids: unknown[] }} Call A usage row and the request ids it was reported under. */
+
+/**
+ * The usage row of a session.compaction_complete event, or null when it reports no usage. The
+ * columns match the rows the Copilot store itself writes for a compaction.
+ * @param {string} sessionId
+ * @param {number} turn
+ * @param {any} ev
+ * @returns {Call|null}
+ */
+function compactionCall(sessionId, turn, ev) {
+  const d = ev.data || {};
+  const u = d.compactionTokensUsed;
+  if (!u || typeof u !== 'object') return null;
+  const cu = u.copilotUsage || {};
+  if ([cu.totalNanoAiu, u.inputTokens, u.outputTokens].every((v) => typeof v !== 'number')) return null;
+  return {
+    ids: [d.requestId, d.serviceRequestId],
+    row: {
+      session_id: sessionId,
+      turn_index: Math.max(turn, 0),
+      model: u.model,
+      input_tokens: u.inputTokens,
+      output_tokens: u.outputTokens,
+      cache_read_tokens: u.cacheReadTokens,
+      cache_write_tokens: u.cacheWriteTokens,
+      total_nano_aiu: cu.totalNanoAiu,
+      duration_ms: u.duration,
+      initiator: 'compaction',
+      token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
+      agent_id: ev.agentId || d.agentId || null,
+      created_at: isoOrNull(ev.timestamp),
+    },
+  };
+}
+
+/**
+ * Adds the compactions to a session's calls. One that also has a usage record (same request id,
+ * or the same cost and token counts) stays a single call: the record is kept, as a compaction.
+ * @param {Call[]} calls
+ * @param {Call[]} compactions
+ */
+function mergeCompactions(calls, compactions) {
+  /** @type {Set<Call>} */
+  const taken = new Set();
+  /** @type {Call[]} */
+  const added = [];
+  for (const c of compactions) {
+    const free = calls.filter((r) => !taken.has(r));
+    const record = free.find((r) => r.ids.some((id) => id && c.ids.includes(id)))
+      || free.find((r) => ['total_nano_aiu', 'input_tokens', 'output_tokens'].every((k) => r.row[k] === c.row[k]));
+    if (record) {
+      taken.add(record);
+      record.row.initiator = 'compaction';
+    } else {
+      added.push(c);
+    }
+  }
+  return [...calls, ...added];
+}
+
 /**
  * Usage of Copilot CLI sessions that are not in session-store.db.
  * @param {string} copilotDir
@@ -139,8 +200,18 @@ async function importCliSessions(copilotDir, knownSessions, out) {
       let firstPrompt = null;
       /** @type {Record<string, any>|null} */
       let start = null;
-      let sessionCalls = 0;
+      /** @type {Call[]} */
+      const records = [];
+      /** @type {Call[]} */
+      const compactions = [];
+      /** @type {Set<string>} */
+      const seen = new Set();
       await readJsonl(file, (ev) => {
+        // An event written to the log twice is one event (DATA-8).
+        if (typeof ev.id === 'string' && ev.id) {
+          if (seen.has(ev.id)) return;
+          seen.add(ev.id);
+        }
         const d = ev.data || {};
         switch (ev.type) {
           case 'session.start':
@@ -151,6 +222,8 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             effort = d.reasoningEffort || effort;
             break;
           case 'user.message': {
+            // A prompt sent to a sub-agent belongs to the user's current turn (DATA-6).
+            if (ev.agentId || d.agentId) break;
             turn += 1;
             const text = typeof d.content === 'string' ? d.content : '';
             if (!firstPrompt && text) firstPrompt = text;
@@ -160,7 +233,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
           case 'session.usage_record': {
             const u = d.usage || {};
             const cu = u.copilotUsage || {};
-            own.push(insert('extra_usage', {
+            records.push({ ids: [u.serviceRequestId, u.providerCallId, u.apiCallId], row: {
               session_id: id,
               turn_index: Math.max(turn, 0),
               model: u.model,
@@ -179,16 +252,22 @@ async function importCliSessions(copilotDir, knownSessions, out) {
               finish_reason: u.finishReason,
               content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
               token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
-              agent_id: d.agentId || null,
+              agent_id: ev.agentId || d.agentId || null,
               created_at: isoOrNull(ev.timestamp),
-            }));
-            sessionCalls += 1;
+            } });
+            break;
+          }
+          case 'session.compaction_complete': {
+            const c = compactionCall(id, turn, ev);
+            if (c) compactions.push(c);
             break;
           }
           default:
         }
       });
-      if (sessionCalls === 0) continue;
+      const merged = mergeCompactions(records, compactions);
+      if (merged.length === 0) continue;
+      own.push(...merged.map((c) => insert('extra_usage', c.row)));
       // TypeScript does not see the assignment inside the readJsonl callback and narrows start to null.
       const s = /** @type {Record<string, any>|null} */ (start) || {};
       own.push(insert('extra_sessions', {
@@ -202,7 +281,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
       }));
       out.push(...own);
       sessions += 1;
-      calls += sessionCalls;
+      calls += merged.length;
     } catch {
       skipped += 1;
     }
@@ -257,8 +336,26 @@ async function loadChatSession(file) {
   return state;
 }
 
+// "model • 19.0 credits": the amount is a whole field of its own, with "," only between groups of
+// three digits. Anything else ("1,5 credits", "-3 credits", "about 5 credits") is not guessed at.
+const CREDITS_TEXT = /(?:^|•)\s*(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s+credits?\s*$/i;
+
 /**
- * Token usage of VS Code Copilot Chat requests.
+ * The cost of a VS Code Chat request in AI credits, or null when none is recorded: the amount in
+ * the details text, else the number VS Code keeps in copilotCredits (some requests have only that).
+ * @param {any} r
+ * @returns {number|null}
+ */
+function chatCredits(r) {
+  const details = r?.result?.details;
+  const m = typeof details === 'string' ? CREDITS_TEXT.exec(details) : null;
+  if (m) return Number(m[1].replace(/,/g, '') + (m[2] || ''));
+  const n = r?.copilotCredits;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Token usage and cost of VS Code Copilot Chat requests.
  * @param {string} vscodeUserDir e.g. %APPDATA%\Code\User or ~/.config/Code/User
  * @param {Row[]} out Rows are appended here.
  */
@@ -301,7 +398,9 @@ async function importVscodeChat(vscodeUserDir, out) {
     let counted = 0;
     for (const r of reqs) {
       const m = r?.result?.metadata || {};
-      if (m.promptTokens === undefined && m.outputTokens === undefined) continue;
+      const credits = chatCredits(r);
+      // Some requests, failed ones among them, have a cost but no token counts.
+      if (m.promptTokens === undefined && m.outputTokens === undefined && credits === null) continue;
       try {
         const details = r?.result?.details || null;
         const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
@@ -319,6 +418,7 @@ async function importVscodeChat(vscodeUserDir, out) {
           agent: m.agentId || null,
           workspace,
           title: state.customTitle || null,
+          credits,
         }));
         counted += 1;
       } catch {

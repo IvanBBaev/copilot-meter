@@ -1,0 +1,5 @@
+# The same bytes on every platform: the installed hook is compared with the shipped one by hash.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.png binary
+*.woff binary

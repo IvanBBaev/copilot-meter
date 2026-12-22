@@ -485,3 +485,270 @@ test('both implementations print the same report and decisions', (impl) => {
   assert.equal(b.run('report').stdout, n.run('report').stdout);
   assert.equal(b.run('preToolUse', { sessionId: SESSION }).stdout, n.run('preToolUse', { sessionId: SESSION }).stdout);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Dialogs that did not run, killed hooks, budget markers
+
+/** Replaces the stub UI programs by ones that record the call and fail without an answer. */
+function breakUi(/** @type {ReturnType<typeof hookHome>} */ h, code = 3) {
+  const bin = path.join(h.home, 'bin');
+  for (const f of fs.readdirSync(bin).filter((n) => n.endsWith('.js'))) {
+    fs.writeFileSync(path.join(bin, f), `require('fs').appendFileSync(process.env.STUB_CALLS, JSON.stringify({ tool: ${JSON.stringify(f)}, args: process.argv.slice(2), env: {}, dialog: true }) + '\\n');\nprocess.exit(${code});\n`);
+  }
+}
+
+for (const platform of /** @type {const} */ (['darwin', 'linux'])) {
+  test(`WIN-6: a dialog that fails to run blocks the call, but is not recorded as Stop (${platform})`, (impl) => {
+    const h = hookHome({ impl, platform });
+    h.addUsage(SESSION, 500);
+    h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+    breakUi(h);
+    const d = decision(h.run('preToolUse', { sessionId: SESSION }).stdout);
+    assert.equal(d?.permissionDecision, 'deny');
+    assert.match(d.permissionDecisionReason, /The confirmation dialog could not be shown\. Stop working and tell the user\.$/);
+    assert.doesNotMatch(d.permissionDecisionReason, /user chose/);
+    assert.equal(h.stateFile(`stopped-${SESSION}`), null);
+    assert.match(h.log(), /the dialog could not be shown \(exit code 3\)/);
+    assert.equal(fs.existsSync(path.join(h.state, `ask-${SESSION}.lock`)), false, 'lock released');
+    // Still blocked on the next call, and an answer is accepted once the dialog works again.
+    h.expireCache();
+    assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
+  });
+}
+
+test('WIN-12: a hook killed while it asks counts as Stop, until the next prompt', { skip: !unix && 'kills by pid; the takeover itself is tested below' }, async (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  const run = h.start('preToolUse', { sessionId: SESSION }, { STUB_SLEEP: '3' });
+  await waitFor(() => h.dialogs() > 0, 'the dialog to open');
+  process.kill(Number(fs.readFileSync(path.join(h.state, 'ask-day.lock', 'owner'), 'utf8').split(' ')[0]), 'SIGKILL');
+  await run.done;
+  h.expireCache();
+  const d = decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout);
+  assert.equal(d?.permissionDecision, 'deny');
+  assert.match(d.permissionDecisionReason, /The user chose Stop/);
+  assert.equal(h.dialogs(), 1, 'not asked again in the same turn');
+  assert.match(h.log(), /was ended before an answer; recorded as Stop/);
+  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+  assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '');
+  assert.equal(h.dialogs(), 2);
+});
+
+/** A dialog lock whose owner is dead. */
+function deadLock(/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string} */ name, /** @type {string} */ sid) {
+  const lock = path.join(h.state, `ask-${name}.lock`);
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, 'owner'), `999999 0123456789abcdef ${sid}\n`);
+  return lock;
+}
+
+test('WIN-12: a dead owner of a shared lock is recorded for its own session only', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  deadLock(h, 'day', SESSION);
+  assert.equal(h.run('preToolUse', { sessionId: 'sess-other' }, { STUB_ANSWER: ALLOW }).stdout, '', 'the other session is asked');
+  assert.equal(h.dialogs(), 1);
+  assert.notEqual(h.stateFile(`stopped-${SESSION}`), null);
+  assert.equal(h.stateFile('stopped-sess-other'), null);
+});
+
+test('WIN-12: a prompt sent after the hook was killed answers it: the next call asks', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  const mine = deadLock(h, 'day', SESSION);
+  const other = deadLock(h, 'month', 'sess-other');
+  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+  assert.equal(fs.existsSync(mine), false);
+  assert.equal(fs.existsSync(other), true, 'another session\'s lock stays');
+  assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '');
+  assert.equal(h.dialogs(), 1);
+});
+
+/** Name of the state file that starts with `prefix`. */
+const stateName = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string} */ prefix) => fs.readdirSync(h.state).find((f) => f.startsWith(prefix)) || '';
+
+test('P4-6: levels recorded for another budget do not silence the new one', async (impl) => {
+  const h = hookHome({ impl, platform: 'darwin' });
+  h.addUsage(SESSION, 950);
+  h.config({ MONTHLY_BUDGET: 1000, MAX_EFFORT_NOTICE: 0 });
+  h.run('agentStop', { sessionId: SESSION });
+  assert.match(await eventually(() => h.uiCalls(), /90% of monthly/), /90% of monthly/);
+  const month = stateName(h, 'month-');
+  // VS Code reads line 1 of a file of at most 64 bytes as the level.
+  assert.equal(h.stateFile(month), '90\nbudget 1000\n');
+  h.config({ MONTHLY_BUDGET: 1800, MAX_EFFORT_NOTICE: 0 });
+  h.run('agentStop', { sessionId: SESSION });
+  assert.match(await eventually(() => h.uiCalls(), /50% of monthly/), /Copilot: 50% of monthly/);
+  assert.equal(h.stateFile(month), '50\nbudget 1800\n');
+  h.run('agentStop', { sessionId: SESSION });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(h.calls().length, 2, 'once per level and budget');
+});
+
+test('P4-6: a marker of an earlier version (level only) still counts', async (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 950);
+  h.config({ MONTHLY_BUDGET: 1000, WORKDAYS: 1, MAX_EFFORT_NOTICE: 0 });
+  h.run('agentStop', { sessionId: SESSION });
+  const month = stateName(h, 'month-');
+  fs.writeFileSync(path.join(h.state, month), '90\n');
+  await eventually(() => h.uiCalls(), /90% of monthly/);
+  h.run('agentStop', { sessionId: SESSION });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(h.calls().length, 1);
+});
+
+test('WIN-18: the day starts at local midnight of TZ', (impl) => {
+  const h = hookHome({ impl });
+  const offset = 14 * 3600000; // Pacific/Kiritimati, UTC+14 all year
+  const midnight = Math.floor((Date.now() + offset) / 86400000) * 86400000 - offset;
+  h.addUsage(SESSION, 7, { at: new Date(midnight - 1000).toISOString() });
+  h.addUsage(SESSION, 5, { at: new Date(midnight).toISOString() });
+  assert.match(h.run('report', {}, { TZ: 'Pacific/Kiritimati' }).stdout, /^Today: {3}5 credits/m);
+});
+
+// ---------------------------------------------------------------------------------------------
+// TOKEN_ALERT_SYSTEM_ALERTS=0: alerts only inside VS Code
+
+/** Parses a notice the way VS Code does, within its limits. */
+function readNotice(/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string} */ kind) {
+  const text = h.stateFile(`vscode-notice-${kind}.json`);
+  if (text === null) return null;
+  assert.ok(Buffer.byteLength(text) <= 4096);
+  const o = JSON.parse(text);
+  assert.deepEqual(Object.keys(o), ['at', 'kind', 'text']);
+  assert.equal(o.kind, kind);
+  assert.ok(Number.isInteger(o.at) && Math.abs(Date.now() / 1000 - o.at) < 60, 'epoch seconds');
+  assert.ok(o.text.length > 0 && o.text.length <= 300, `${o.text.length} characters`);
+  assert.doesNotMatch(o.text, /[\u0000-\u001f\u007f-\u009f\ufffd]/);
+  return o;
+}
+const settle = () => new Promise((r) => setTimeout(r, 400));
+
+test('system alerts off: no notification or popup, no "already shown" marker, a session-end notice', async (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 1000, { effort: 'max' });
+  h.config({ SYSTEM_ALERTS: 0, THROTTLE_SEC: 0 });
+  h.run('postToolUse', { sessionId: SESSION });
+  h.run('agentStop', { sessionId: SESSION });
+  assert.equal(readNotice(h, 'session-end'), null);
+  h.run('sessionEnd', { sessionId: SESSION });
+  const n = readNotice(h, 'session-end');
+  assert.match(n.text, /^Copilot session cost: 1,000 credits \(\$10\.00\)\. Today 1,000 cr \(\$10\.00\) · Month 1,000\/1,900 \(\$10\.00\)$/);
+  assert.deepEqual(fs.readdirSync(h.state).filter((f) => /^(month|day|max)-/.test(f)), []);
+  assert.doesNotMatch(h.log(), /% reached/);
+  await settle();
+  assert.equal(h.calls().length, 0);
+});
+
+test('system alerts off: no session-end notice when the session summary is off', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 1000);
+  h.config({ SYSTEM_ALERTS: 0, SESSION_SUMMARY: 0 });
+  h.run('sessionEnd', { sessionId: SESSION });
+  assert.equal(readNotice(h, 'session-end'), null);
+});
+
+test('system alerts: missing, 1 or an invalid value keep today\'s alerts and write no notice', async (impl) => {
+  for (const values of /** @type {Record<string, string|number>[]} */ ([{}, { SYSTEM_ALERTS: 1 }, { SYSTEM_ALERTS: 7 }])) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 1000);
+    h.config({ HARD_STOP: 1, ...values });
+    h.run('sessionEnd', { sessionId: SESSION });
+    const text = await eventually(() => h.uiCalls(), /50% of monthly[\s\S]*session cost|session cost[\s\S]*50% of monthly/);
+    assert.match(text, /50% of monthly/);
+    assert.match(text, /session cost/);
+    assert.ok(stateName(h, 'month-'));
+    assert.equal(stateName(h, 'vscode-notice-'), '');
+  }
+});
+
+test('system alerts off: an "ask off" hard stop still denies and leaves one notice per session', async (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  const payload = { sessionId: SESSION, toolName: 'bash', toolArgs: { command: 'SECRET-PROMPT' }, prompt: 'SECRET-PROMPT' };
+  assert.equal(decision(h.run('preToolUse', payload).stdout)?.permissionDecision, 'deny');
+  const n = readNotice(h, 'hard-stop');
+  assert.equal(n.text, 'Copilot Spend Guard: hard stop. This session has used 500 AI credits ($5.00). Limit: 100 ($1.00). Session $5.00 · today $5.00 · month $5.00.');
+  fs.rmSync(path.join(h.state, 'vscode-notice-hard-stop.json'));
+  h.expireCache();
+  assert.equal(decision(h.run('preToolUse', payload).stdout)?.permissionDecision, 'deny');
+  assert.equal(readNotice(h, 'hard-stop'), null, 'not written again for the same session');
+  await settle();
+  assert.equal(h.calls().length, 0);
+});
+
+test('system alerts off: the hard-stop question is still asked and its answer holds', async (impl) => {
+  for (const [answer, denied] of /** @type {[string, boolean][]} */ ([[ALLOW, false], [STOP, true]])) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 500);
+    h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+    const d = decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: answer }).stdout);
+    assert.equal(d?.permissionDecision === 'deny', denied);
+    assert.equal(h.dialogs(), 1);
+    assert.equal(stateName(h, 'vscode-notice-'), '');
+  }
+});
+
+test('system alerts off: unreadable usage leaves a notice at most once an hour, also with fail-closed', async (impl) => {
+  for (const failClosed of [0, 1]) {
+    const h = hookHome({ impl });
+    fs.writeFileSync(h.db, 'this is not a database');
+    h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_FAIL_CLOSED: failClosed });
+    const r = h.run('preToolUse', { sessionId: SESSION });
+    assert.equal(r.status, 0);
+    assert.equal(decision(r.stdout)?.permissionDecision, failClosed ? 'deny' : undefined);
+    assert.match(readNotice(h, 'not-enforced').text, failClosed ? /^Copilot Spend Guard cannot read usage\. Hard stops block every tool call/ : /^Copilot Spend Guard cannot read usage\. Hard stops are not enforced\. usage query failed/);
+    fs.rmSync(path.join(h.state, 'vscode-notice-not-enforced.json'));
+    h.run('preToolUse', { sessionId: SESSION });
+    assert.equal(readNotice(h, 'not-enforced'), null);
+    await settle();
+    assert.equal(h.calls().length, 0);
+  }
+});
+
+test('system alerts off: quotes, backslashes, control and non-ASCII characters in a notice, cut to 300 characters', (impl) => {
+  const h = hookHome({ impl });
+  h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_DAY: 1 });
+  // The text names the store, so a copilot home with such a name carries the characters into it.
+  const names = [unix ? 'a "q" \\ b\tдом 😀' : "a 'q' дом 😀", 'ж'.repeat(120), `x${'ж'.repeat(120)}`, `xx${'😀'.repeat(60)}`];
+  for (const name of names) {
+    const home = path.join(h.home, name);
+    const dir = path.join(home, 'hooks', 'token-alert');
+    fs.cpSync(h.hookDir, dir, { recursive: true });
+    const env = h.env({ COPILOT_HOME: home });
+    assertScratch(home, dir, env);
+    const [file, args] = unix ? ['/bin/bash', [path.join(dir, 'token-alert.sh'), 'preToolUse']] : [process.execPath, [path.join(dir, 'token-alert.js'), 'preToolUse']];
+    const r = require('child_process').spawnSync(file, args, { input: JSON.stringify({ sessionId: SESSION }), env, encoding: 'utf8' });
+    assert.deepEqual([r.status, r.stdout], [0, '']);
+    const n = readNotice({ ...h, stateFile: (f) => (fs.existsSync(path.join(dir, 'state', f)) ? fs.readFileSync(path.join(dir, 'state', f), 'utf8') : null) }, 'not-enforced');
+    assert.match(n.text, /^Copilot Spend Guard cannot read usage\. Hard stops are not enforced\. session store not readable: /);
+    if (name === names[0]) assert.ok(n.text.includes(name.replace('\t', ' ')) || n.text.endsWith('...'), n.text);
+  }
+});
+
+test('system alerts off: the daily cleanup and sessionEnd keep the notices', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 5);
+  h.config({ SYSTEM_ALERTS: 0 });
+  fs.mkdirSync(h.state, { recursive: true });
+  for (const kind of ['not-enforced', 'hard-stop']) fs.writeFileSync(path.join(h.state, `vscode-notice-${kind}.json`), '{}\n');
+  h.run('sessionEnd', { sessionId: SESSION });
+  assert.ok(stateName(h, 'cleaned-'), 'the cleanup ran');
+  assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.startsWith('vscode-notice-')).sort(), ['vscode-notice-hard-stop.json', 'vscode-notice-not-enforced.json', 'vscode-notice-session-end.json']);
+});
+
+test('system alerts off: the popup command prints the summary instead', async (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 5);
+  h.config({ SYSTEM_ALERTS: 0 });
+  const r = h.run('popup');
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^Month: {3}5 \/ 1,900 credits/m);
+  await settle();
+  assert.equal(h.calls().length, 0);
+});

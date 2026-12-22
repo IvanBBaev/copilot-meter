@@ -80,9 +80,13 @@ jobs:
       - name: Syntax check
         run: npm run check
 
-      - name: Tests
+      # Set through env, not in the command: the default shell on Windows is PowerShell.
+      - name: Tests in UTC
+        env:
+          TZ: UTC
         run: npm test
 
-      - name: Tests in UTC
-        if: runner.os != 'Windows'
-        run: TZ=UTC npm test
+      - name: Tests in a time zone with daylight saving
+        env:
+          TZ: Europe/Sofia
+        run: npm test

@@ -7,6 +7,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const stats = require('../stats');
 const usage = require('../usage');
+const { query } = require('./helpers');
 
 const { billingCycle, cycleDays, computeStatus, toBudget, forecast, insights, isoWeek, calendarDaysBetween } = stats;
 
@@ -158,7 +159,7 @@ test('DATA-11: cycle day and length agree with the hook for every day of 2026-20
   }
 });
 
-test('DATA-11: the hook model matches the hook\'s own BSD date arithmetic', { skip: process.platform !== 'darwin' }, () => {
+test('DATA-11: the hook model matches the hook\'s own BSD date arithmetic', { skip: process.platform !== 'darwin' && 'needs the BSD date of macOS' }, () => {
   /** @type {string[]} */
   const lines = [];
   for (const startDay of [1, 15, 28]) {
@@ -339,13 +340,13 @@ test('DATA-13: isoWeek around New Year and mid-December', () => {
   }
 });
 
-test('DATA-13: isoWeek agrees with SQLite strftime(%G-W%V) for every day of 2025-2028', { skip: !fs.existsSync('/usr/bin/sqlite3') }, () => {
+test('DATA-13: isoWeek agrees with SQLite strftime(%G-W%V) for every day of 2025-2028', () => {
   const sql = `WITH RECURSIVE d(x) AS (SELECT '2025-01-01' UNION ALL SELECT date(x, '+1 day') FROM d WHERE x < '2028-12-31')
-    SELECT x || ' ' || strftime('%G-W%V', x) FROM d;`;
-  const r = spawnSync('/usr/bin/sqlite3', [':memory:', sql], { encoding: 'utf8' });
-  if (r.status !== 0 || /%G|^\s*$/.test(r.stdout.split('\n')[0] || '')) return; // SQLite older than 3.46
-  for (const line of r.stdout.trim().split('\n')) {
-    const [day, label] = line.split(' ');
+    SELECT x AS day, strftime('%G-W%V', x) AS label FROM d`;
+  // The SQLite in every supported Node knows %G and %V (3.46 or later).
+  const rows = query(':memory:', sql);
+  assert.equal(rows.length, 4 * 365 + 1);
+  for (const { day, label } of rows) {
     const [y, m, d] = day.split('-').map(Number);
     assert.equal(isoWeek(at(y, m, d)).label, label, day);
   }

@@ -162,3 +162,49 @@ nodeTest('preToolUse through token-alert.sh: SIGTERM during the dialog is passed
   assert.ok(fs.existsSync(path.join(h.state, `sess-${SESSION}.json`)), 'the Node.js hook answered, not the bash fallback');
   assert.doesNotMatch(h.log(), /hook runtime failed/);
 });
+
+nodeTest('preToolUse: an unexpected error while the dialog is open releases the lock and is not recorded as Stop', async () => {
+  const h = hookHome({ impl: 'node' });
+  const preload = path.join(h.home, 'boom.js');
+  fs.writeFileSync(preload, `const t = setInterval(() => { if (require('fs').existsSync(${JSON.stringify(path.join(h.home, 'stub-calls.jsonl'))})) { clearInterval(t); throw new Error('boom'); } }, 20);\n`);
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+  const run = startNode(h, 'preToolUse', preload, { STUB_SLEEP: '20' });
+  run.child.stdin.end(JSON.stringify({ sessionId: SESSION }));
+  assert.equal((await run.done).status, 0);
+  assert.equal(fs.existsSync(path.join(h.state, `ask-${SESSION}.lock`)), false);
+  assert.equal(h.stateFile(`stopped-${SESSION}`), null);
+});
+
+test('WIN-14: folders are removed with retries', () => {
+  const { rm } = require('../hook/token-alert');
+  const real = fs.rmSync;
+  /** @type {any[]} */
+  const seen = [];
+  fs.rmSync = (_f, o) => { seen.push(o); };
+  try {
+    rm('a', 'b');
+  } finally {
+    fs.rmSync = real;
+  }
+  assert.equal(seen.length, 2);
+  for (const o of seen) assert.ok(o.recursive && o.force && o.maxRetries > 0 && o.retryDelay > 0);
+});
+
+test('WIN-21: report and its error text are written synchronously, before process.exit', () => {
+  const h = hookHome({ impl: 'node' });
+  h.addUsage(SESSION, 5);
+  // Streams that lose everything stand in for an asynchronous write cut off by process.exit.
+  const preload = path.join(h.home, 'lossy.js');
+  fs.writeFileSync(preload, 'process.stdout.write = () => true;\nprocess.stderr.write = () => true;\n');
+  const { spawnSync } = require('child_process');
+  const report = () => {
+    assertScratch(h.home, h.hookDir, h.env());
+    return spawnSync(process.execPath, ['-r', preload, h.paths.nodeScript, 'report'], { env: h.env(), encoding: 'utf8' });
+  };
+  assert.match(report().stdout, /^Month: /m);
+  fs.writeFileSync(h.db, 'garbage');
+  const bad = report();
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /usage query failed/);
+});

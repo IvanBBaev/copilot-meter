@@ -12,6 +12,8 @@
  *   hooks/token-alert/token-alert.sh  the bash implementation (macOS, Linux); it starts
  *                                     token-alert.js with the recorded runtime when there is one,
  *                                     and runs the hook itself when there is none
+ *   hooks/token-alert/token-alert.cmd the Windows launcher: starts token-alert.js, and lets the
+ *                                     tool call through when its runtime is gone
  *   hooks/token-alert/runtime         absolute runtime path (line 1) and "node" | "electron" (line 2);
  *                                     absent for the bash hook (`install-hook --bash`)
  *   hooks/token-alert/config.env      settings, written by the extension (kept on install)
@@ -24,10 +26,12 @@
  * /usr/bin/sqlite3.
  *
  * Some Copilot CLI versions (1.0.67 was tested) set no environment variable for the hooks
- * directory, so the registration holds absolute paths resolved at install time. It uses "exec" (no shell, so a signal reaches the hook itself): on macOS and Linux
- * /bin/bash runs token-alert.sh, which `exec`s the recorded runtime, or, when that runtime has gone
- * away, enforces the same limits in bash; on Windows the runtime runs token-alert.js directly,
- * because starting PowerShell for every tool call costs hundreds of milliseconds.
+ * directory, so the registration holds absolute paths resolved at install time. It uses "exec" (no
+ * shell chosen by Copilot CLI): on macOS and Linux /bin/bash runs token-alert.sh, which starts the
+ * recorded runtime, or, when that runtime has gone away, enforces the same limits in bash. On
+ * Windows cmd.exe runs token-alert.cmd (PowerShell would cost hundreds of milliseconds per tool
+ * call). Both launchers exist because Copilot CLI denies every tool call when the registered
+ * program cannot start, and the recorded runtime can disappear.
  */
 
 const fs = require('fs');
@@ -35,6 +39,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
+const paths = require('./paths');
 
 /** An error newer than the last successful check counts as "failing" for this long. */
 const FAILING_WINDOW_SEC = 24 * 3600;
@@ -54,9 +59,26 @@ const BASH = '/bin/bash';
  * @typedef {{ ok: boolean, ms: number, error?: string }} SelfTest
  */
 
-/** The Copilot CLI home the CLI uses when COPILOT_HOME is not set. */
+/** The Copilot CLI home: $COPILOT_HOME ("~" expanded, a relative value ignored) or ~/.copilot. */
 function defaultCopilotHome() {
-  return process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot');
+  return paths.copilotDir();
+}
+
+/**
+ * Whether a Copilot CLI home belongs to a WSL distribution seen from Windows. A hook installed there
+ * from Windows would name Windows programs, which Copilot CLI inside WSL cannot start as such.
+ * @param {string} copilotHome
+ * @param {string} [platform]
+ */
+function isWslHome(copilotHome, platform = process.platform) {
+  if (platform !== 'win32') return false;
+  if (paths.isWslPath(copilotHome)) return true;
+  try {
+    // A mapped drive or a link into WSL.
+    return paths.isWslPath(fs.realpathSync.native(copilotHome));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -75,6 +97,8 @@ function hookPaths(copilotHome) {
     /** The bash implementation, which also starts the Node.js one (macOS, Linux). */
     script: path.join(dir, 'token-alert.sh'),
     nodeScript: path.join(dir, 'token-alert.js'),
+    /** What the registration starts on Windows. */
+    launcher: path.join(dir, 'token-alert.cmd'),
     runtimeFile: path.join(dir, 'runtime'),
     config: path.join(dir, 'config.env'),
     state,
@@ -92,6 +116,7 @@ function bundledPaths(root) {
   return {
     script: path.join(root, 'hook', 'token-alert.sh'),
     nodeScript: path.join(root, 'hook', 'token-alert.js'),
+    launcher: path.join(root, 'hook', 'token-alert.cmd'),
     /** Template of the registration: event names and timeouts. */
     json: path.join(root, 'hook', 'token-alert.json'),
   };
@@ -142,6 +167,26 @@ function readEpoch(file) {
   } catch {
     return 0;
   }
+}
+
+/**
+ * When a launcher last wrote a mark file: its content (token-alert.sh), or the file's own time
+ * (token-alert.cmd has no epoch clock). 0 when there is none.
+ * @param {string} file
+ */
+function markedAt(file) {
+  const at = readEpoch(file);
+  if (at) return at;
+  try {
+    return Math.floor(fs.statSync(file).mtimeMs / 1000);
+  } catch {
+    return 0;
+  }
+}
+
+/** The launcher as installed: always with CRLF, which cmd.exe needs to find its labels. @param {string} file */
+function launcherText(file) {
+  return Buffer.from(fs.readFileSync(file, 'latin1').replace(/\r?\n/g, '\r\n'), 'latin1');
 }
 
 /**
@@ -221,11 +266,20 @@ function checkRuntime(runtime, opts = {}) {
 
 /**
  * A runtime path that survives an update of its package: a snap's numbered revision folder
- * becomes "current" (the revision folder is removed by a later refresh).
+ * becomes "current" (the revision folder is removed by a later refresh). fnm puts a link per shell
+ * on PATH (fnm_multishells/<id>) that goes away with the shell: the real file is used instead.
+ * Lasting links (nvm-windows' nodejs folder, Homebrew) are kept.
  * @param {string} file
  * @param {string} [platform]
  */
 function stableRuntimePath(file, platform = process.platform) {
+  if (/[\\/]fnm_multishells[\\/]/i.test(file)) {
+    try {
+      return fs.realpathSync.native(file);
+    } catch {
+      return file;
+    }
+  }
   if (platform !== 'linux') return file;
   const m = /^\/snap\/([^/]+)\/\d+\/(.+)$/.exec(file);
   if (!m) return file;
@@ -336,11 +390,30 @@ const shellQuote = (/** @type {string} */ s) => `'${s.replace(/'/g, "'\\''")}'`;
 /** A PowerShell single-quoted string. */
 const psQuote = (/** @type {string} */ s) => `'${s.replace(/'/g, "''")}'`;
 
+/** cmd.exe by absolute path. */
+function cmdExe() {
+  const root = process.env.SystemRoot || '';
+  return path.win32.join(path.win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', 'cmd.exe');
+}
+
+/**
+ * Whether `cmd.exe /c call <launcher> <event>` finds the launcher. Whoever starts the process puts
+ * quotes around an argument only when it holds white space, so in a path without any, characters
+ * such as & would end the command. `call` expands %NAME% and doubles ^ even inside quotes.
+ * @param {string} launcher
+ */
+function cmdCanCall(launcher) {
+  if (/[%^"]/.test(launcher)) return false;
+  return /[ \t]/.test(launcher) || !/[&|<>(),;=]/.test(launcher);
+}
+
 /**
  * The registration Copilot CLI reads. format "exec" (default) runs without a shell; "shell" uses
- * the bash / powershell keys, for Copilot CLI versions without "exec".
+ * the bash / powershell keys, for Copilot CLI versions without "exec" (on Windows it needs
+ * PowerShell 7). A Windows home whose path cmd.exe cannot take (cmdCanCall) is registered without
+ * the launcher: the runtime runs token-alert.js directly, as every Windows install did before.
  * @param {{ root: string, hookDir: string, runtime?: Runtime, platform?: string, format?: 'exec' | 'shell' }} o
- *   runtime: needed on Windows only, where the registration starts it; on macOS and Linux
+ *   runtime: needed on Windows only, where the registration names it; on macOS and Linux
  *   token-alert.sh reads the recorded runtime itself.
  */
 function buildRegistration(o) {
@@ -352,6 +425,11 @@ function buildRegistration(o) {
   if (win && !o.runtime) throw new Error('buildRegistration: Windows needs the runtime');
   const rt = o.runtime || { path: '', kind: 'node' };
   const electron = (rt.kind || guessKind(rt.path)) === 'electron';
+  const launcher = p.join(o.hookDir, 'token-alert.cmd');
+  const launch = win && cmdCanCall(launcher);
+  // The runtime travels in the environment: cmd.exe never parses its path.
+  const env = { ...(launch ? { TOKEN_ALERT_RUNTIME: rt.path } : {}), ...(electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+  const psEnv = Object.entries(env).map(([k, v]) => `$env:${k} = ${psQuote(v)}; `).join('');
   /** @type {Record<string, object[]>} */
   const hooks = {};
   for (const [event, timeoutSec] of hookEvents(o.root)) {
@@ -359,16 +437,36 @@ function buildRegistration(o) {
     let entry;
     if (o.format === 'shell') {
       entry = win
-        ? { type: 'command', powershell: `${electron ? "$env:ELECTRON_RUN_AS_NODE = '1'; " : ''}& ${psQuote(rt.path)} ${psQuote(script)} ${event}` }
+        // PowerShell does not wait for a GUI program (Code.exe) unless its output is piped; cmd.exe does.
+        ? { type: 'command', powershell: `${psEnv}& ${launch ? `${psQuote(launcher)} ${event}` : `${psQuote(rt.path)} ${psQuote(script)} ${event} | Write-Output`}; exit $LASTEXITCODE` }
         : { type: 'command', bash: `exec ${BASH} ${shellQuote(bashScript)} ${event}` };
     } else {
       entry = win
-        ? { type: 'command', exec: rt.path, args: [script, event], ...(electron ? { env: { ELECTRON_RUN_AS_NODE: '1' } } : {}) }
+        ? { type: 'command', ...(launch ? { exec: cmdExe(), args: ['/d', '/v:off', '/c', 'call', launcher, event] } : { exec: rt.path, args: [script, event] }), ...(Object.keys(env).length ? { env } : {}) }
         : { type: 'command', exec: BASH, args: [bashScript, event] };
     }
     hooks[event] = [{ ...entry, timeoutSec }];
   }
   return { version: 1, hooks };
+}
+
+/**
+ * Whether two registrations are the same. On Windows, text is compared without regard to case or
+ * the kind of slash: the same folder can be spelled in several ways.
+ * @param {any} a
+ * @param {any} b
+ * @param {boolean} win
+ * @returns {boolean}
+ */
+function sameRegistration(a, b, win) {
+  if (typeof a === 'string' && typeof b === 'string') {
+    const key = (/** @type {string} */ s) => (win ? s.replace(/\//g, '\\').toLowerCase() : s);
+    return key(a) === key(b);
+  }
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return a === b;
+  const keys = Object.keys(a);
+  return Array.isArray(a) === Array.isArray(b) && keys.length === Object.keys(b).length
+    && keys.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameRegistration(a[k], b[k], win));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -443,6 +541,31 @@ function hookStatus(opts) {
     // Unreadable: treated as missing.
   }
   const anyScript = script || readOrNull(p.script) || readOrNull(p.nodeScript);
+  /** The health files, for a hook with nothing else wrong. @param {string} okReason */
+  const health = (okReason) => {
+    const { lastOk = 0, lastError = 0 } = extra;
+    if (lastError > lastOk && now - lastError <= FAILING_WINDOW_SEC) {
+      const errorText = lastLoggedError(p.log);
+      extra = { ...extra, errorText };
+      const at = new Date(lastError * 1000).toLocaleString();
+      return result('failing', `The hook could not check usage at ${at}${errorText ? `: ${errorText}` : ''}. No successful check since.`);
+    }
+    return result('ok', okReason);
+  };
+
+  if (isWslHome(opts.copilotHome, platform)) {
+    // The hook there is a Linux one: its paths mean nothing here, so only its files are compared.
+    if (!registered || !anyScript) return result('missing', `The Copilot CLI hook is not installed in ${p.hooksDir}. ${WSL_HINT}`);
+    if (namesWindowsProgram(registered)) {
+      extra = { ...extra, blocking: true };
+      return result('failing', `${p.json} starts a Windows program, but Copilot CLI in this home runs inside WSL, where that can block every tool call. Remove the hook. ${WSL_HINT}`);
+    }
+    const linuxScript = readOrNull(p.script) || anyScript;
+    const installedVersion = scriptVersion(linuxScript);
+    extra = { ...extra, impl: runtime ? 'node' : 'bash', installedVersion, lastOk: readEpoch(p.lastOk), lastError: readEpoch(p.lastError) };
+    if (installedVersion < bundledVersion) return result('outdated', `The hook installed inside WSL is version ${installedVersion || 'unknown'}; this extension ships version ${bundledVersion}. ${WSL_HINT}`);
+    return health(`The Copilot CLI hook (version ${installedVersion}) is installed inside WSL in ${p.hooksDir}. Run \`copilot-meter hook-status\` there to check that it starts.`);
+  }
 
   if (!anyScript && !registered) return result('missing', `The Copilot CLI hook is not installed in ${p.hooksDir}.`);
   if (!registered) return result('missing', `The hook script is in ${p.dir}, but ${p.json} that registers it with Copilot CLI is missing or unreadable.`);
@@ -480,24 +603,29 @@ function hookStatus(opts) {
       // Read a moment ago; treat as not executable.
     }
     if (!(mode & 0o100)) return result('outdated', `${what} is not executable.`);
+  } else {
+    const launcher = readOrNull(p.launcher);
+    if (!launcher || sha256(launcher) !== sha256(launcherText(b.launcher))) {
+      return result('outdated', `The launcher ${p.launcher} of the hook is missing or differs from the one this extension ships. Install the hook again.`);
+    }
   }
   if (/\$COPILOT_HOOK_DIR/.test(String(registrationText))) {
     return result('outdated', `${p.json} uses $COPILOT_HOOK_DIR, which some Copilot CLI versions do not set; tool calls can fail there. Install the hook again.`);
   }
   if (win && !runtime) return result('outdated', `No runtime is recorded for the hook in ${p.runtimeFile}. Install the hook again.`);
-  const want = (/** @type {'exec' | 'shell'} */ format) => JSON.stringify(buildRegistration({ root: opts.root, hookDir: p.dir, runtime: runtime || undefined, platform, format }));
-  const actual = JSON.stringify(registered);
-  if (actual !== want('exec') && actual !== want('shell')) {
+  const matches = (/** @type {'exec' | 'shell'} */ format) =>
+    sameRegistration(registered, buildRegistration({ root: opts.root, hookDir: p.dir, runtime: runtime || undefined, platform, format }), win);
+  if (!matches('exec') && !matches('shell')) {
     return result('outdated', `${p.json} does not match the hook registration this extension writes.`);
   }
   if (runtime && !isFile(runtime.path)) {
     return result('outdated', win
-      ? `The hook's runtime ${runtime.path} is gone, so the hook cannot run. Install the hook again.`
+      ? `The hook's runtime ${runtime.path} is gone, so the hook does not run: no warnings, and no hard stops unless they fail closed. Install the hook again.`
       : `The hook's runtime ${runtime.path} is gone, so the hook runs its bash version. Install the hook again.`);
   }
-  const runtimeFailed = runtime && !win ? readEpoch(path.join(p.state, 'runtime-failed')) : 0;
+  const runtimeFailed = runtime ? markedAt(path.join(p.state, 'runtime-failed')) : 0;
   if (runtimeFailed && now - runtimeFailed <= FAILING_WINDOW_SEC) {
-    return result('outdated', `The hook's runtime ${runtime?.path} failed to run the hook at ${new Date(runtimeFailed * 1000).toLocaleString()}, so the bash version ran instead. Install the hook again.`);
+    return result('outdated', `The hook's runtime ${runtime?.path} failed to run the hook at ${new Date(runtimeFailed * 1000).toLocaleString()}, so ${win ? 'the hook did not run' : 'the bash version ran instead'}. Install the hook again.`);
   }
   if (opts.checkRuntime && runtime) {
     const runtimeCheck = checkRuntime(runtime);
@@ -505,26 +633,32 @@ function hookStatus(opts) {
     if (!runtimeCheck.ok) return result('outdated', `The hook's runtime ${runtime.path} cannot run the hook: ${runtimeCheck.error}. Install the hook again.`);
   }
   if (opts.selfTest) {
-    const st = selfTest(opts.copilotHome);
+    const st = selfTest(opts.copilotHome, { platform });
     extra = { ...extra, selfTest: st };
     if (!st.ok) return result('failing', `The installed hook does not run: ${st.error}`);
   }
 
-  const { lastOk = 0, lastError = 0 } = extra;
-  if (lastError > lastOk && now - lastError <= FAILING_WINDOW_SEC) {
-    const errorText = lastLoggedError(p.log);
-    extra = { ...extra, errorText };
-    const at = new Date(lastError * 1000).toLocaleString();
-    return result('failing', `The hook could not check usage at ${at}${errorText ? `: ${errorText}` : ''}. No successful check since.`);
-  }
-  return result('ok', `The Copilot CLI hook (version ${installedVersion}, ${label}) is installed in ${p.hooksDir}.`);
+  return health(`The Copilot CLI hook (version ${installedVersion}, ${label}) is installed in ${p.hooksDir}.`);
+}
+
+/** What to do about a home inside WSL. */
+const WSL_HINT = 'This Copilot CLI home is inside WSL, where the hook cannot be installed from Windows: run `copilot-meter install-hook` inside WSL.';
+
+/**
+ * Whether a registration names a Windows program (a drive or UNC path, an .exe, PowerShell only).
+ * @param {any} registered
+ */
+function namesWindowsProgram(registered) {
+  return Object.values(registered?.hooks || {}).flat().some((/** @type {any} */ e) => e && typeof e === 'object'
+    && (typeof e.exec === 'string' ? /^[A-Za-z]:|^\\\\|\.exe$/i.test(e.exec) : typeof e.powershell === 'string' && typeof e.bash !== 'string'));
 }
 
 /**
  * Why the installed preToolUse registration cannot start, or '' when it can (or the paths cannot
  * be read off it). File checks only, from the registration on disk, not from what this version
- * would write: the program an `exec` entry names, the script it is given, or the single-quoted
- * program and script of a `bash` / `powershell` entry as buildRegistration writes them.
+ * would write: the program an `exec` entry names, the script it is given (the launcher after
+ * `call` for cmd.exe), or the single-quoted program and script of a `bash` / `powershell` entry as
+ * buildRegistration writes them.
  * @param {any} registered
  * @param {string} platform
  * @returns {string}
@@ -549,17 +683,19 @@ function unstartable(registered, platform) {
   for (const e of entries) {
     if (!e || typeof e !== 'object') continue;
     /** @type {string[]} */
-    let paths = [];
+    let files = [];
     if (typeof e.exec === 'string') {
-      paths = [e.exec, ...(Array.isArray(e.args) && typeof e.args[0] === 'string' ? [e.args[0]] : [])];
+      const args = Array.isArray(e.args) ? e.args : [];
+      const arg = args[win ? args.indexOf('call') + 1 : 0];
+      files = [e.exec, ...(typeof arg === 'string' ? [arg] : [])];
     } else if (win && typeof e.powershell === 'string') {
-      const m = /& '((?:[^']|'')*)' '((?:[^']|'')*)'/.exec(e.powershell);
-      if (m) paths = [m[1], m[2]].map((x) => x.replace(/''/g, "'"));
+      const m = /& '((?:[^']|'')*)'(?: '((?:[^']|'')*)')?/.exec(e.powershell);
+      if (m) files = m.slice(1).filter((x) => x !== undefined).map((x) => x.replace(/''/g, "'"));
     } else if (!win && typeof e.bash === 'string') {
       const m = /^exec (\/\S+) '((?:[^']|'\\'')*)'/.exec(e.bash);
-      if (m) paths = [m[1], m[2].replace(/'\\''/g, "'")];
+      if (m) files = [m[1], m[2].replace(/'\\''/g, "'")];
     }
-    const [program, script] = paths;
+    const [program, script] = files;
     if (concrete(program) && !runnable(program)) return `The program the hook registration starts, ${program}, is missing or not executable.`;
     if (script !== undefined && concrete(script) && !isFile(script)) return `The script the hook registration starts, ${script}, is missing.`;
   }
@@ -568,12 +704,15 @@ function unstartable(registered, platform) {
 
 /**
  * Runs the registered subagentStop command once with an empty payload, exactly as Copilot CLI
- * would: proves that the registration, token-alert.sh, the runtime and the script fit together.
+ * would: proves that the registration, the launcher, the runtime and the script fit together.
  * subagentStop without an agent id changes nothing and shows nothing.
  * @param {string} copilotHome
+ * @param {{ platform?: string, spawn?: (file: string, args: string[], options: object) => { error?: Error, status: number | null, stderr?: any } }} [o]
  * @returns {SelfTest}
  */
-function selfTest(copilotHome) {
+function selfTest(copilotHome, o = {}) {
+  const win = (o.platform || process.platform) === 'win32';
+  const spawn = o.spawn || spawnSync;
   const p = hookPaths(copilotHome);
   /** @type {any} */
   let reg;
@@ -589,17 +728,25 @@ function selfTest(copilotHome) {
   const started = Date.now();
   let r;
   if (typeof e.exec === 'string') {
-    r = spawnSync(e.exec, Array.isArray(e.args) ? e.args : [], { input: '{}', env: { ...process.env, ...(e.env || {}) }, encoding: 'utf8', timeout: 15000, windowsHide: true });
-  } else if (process.platform === 'win32') {
-    r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', e.powershell], { input: '{}', encoding: 'utf8', timeout: 15000, windowsHide: true });
+    r = spawn(e.exec, Array.isArray(e.args) ? e.args : [], { input: '{}', env: { ...process.env, ...(e.env || {}) }, encoding: 'utf8', timeout: 15000, windowsHide: true });
+  } else if (win) {
+    // PowerShell 7, which Copilot CLI runs hooks with; passing with Windows PowerShell 5.1 proves nothing.
+    r = spawn('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', e.powershell], { input: '{}', encoding: 'utf8', timeout: 15000, windowsHide: true });
   } else {
-    r = spawnSync('/bin/sh', ['-c', e.bash], { input: '{}', encoding: 'utf8', timeout: 15000 });
+    r = spawn('/bin/sh', ['-c', e.bash], { input: '{}', encoding: 'utf8', timeout: 15000 });
   }
   const ms = Date.now() - started;
-  if (r.error) return { ok: false, ms, error: r.error.message };
+  if (r.error) {
+    const noPwsh = win && typeof e.exec !== 'string' && /** @type {NodeJS.ErrnoException} */ (r.error).code === 'ENOENT';
+    return { ok: false, ms, error: noPwsh ? 'PowerShell 7 (pwsh.exe), which a hook registered with --shell needs, was not found. Install it, or install the hook without --shell.' : r.error.message };
+  }
   if (r.status !== 0) return { ok: false, ms, error: `exit ${r.status}${r.stderr ? `: ${String(r.stderr).trim().slice(0, 300)}` : ''}` };
-  // token-alert.sh stands in for a recorded runtime that fails, and notes it here.
-  if (readEpoch(path.join(p.state, 'runtime-failed')) >= Math.floor(started / 1000)) {
+  // The launcher exits 0 when the recorded runtime does not run the hook, and notes it here.
+  const since = Math.floor(started / 1000);
+  if (win && ['runtime-failed', 'runtime-missing'].some((f) => markedAt(path.join(p.state, f)) >= since)) {
+    return { ok: false, ms, error: 'the recorded runtime is missing or failed, so the hook did not run' };
+  }
+  if (markedAt(path.join(p.state, 'runtime-failed')) >= since) {
     return { ok: false, ms, error: 'the recorded runtime failed, so the bash version of the hook ran instead' };
   }
   return { ok: true, ms };
@@ -610,17 +757,17 @@ function selfTest(copilotHome) {
  * next to the hook in `copilotHome` only, so a hook found elsewhere runs on its defaults.
  * @param {string} copilotHome
  * @param {string[]} candidates
+ * @param {string} [platform]
  */
-function otherInstalls(copilotHome, candidates) {
-  const self = path.resolve(copilotHome);
-  const seen = new Set([self]);
+function otherInstalls(copilotHome, candidates, platform = process.platform) {
+  const seen = [copilotHome];
   /** @type {string[]} */
   const found = [];
   for (const c of candidates) {
     if (!c) continue;
+    if (seen.some((s) => paths.samePath(s, c, platform))) continue;
+    seen.push(c);
     const home = path.resolve(c);
-    if (seen.has(home)) continue;
-    seen.add(home);
     if (fs.existsSync(hookPaths(home).json)) found.push(home);
   }
   return found;
@@ -633,6 +780,9 @@ function otherInstalls(copilotHome, candidates) {
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
+
+/** Windows refuses to delete a file another process has open: try again for a moment (0.75 s in all). */
+const REMOVE = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
 
 /**
  * Writes through a temp name and a rename: a hook that is running keeps reading the old file, and
@@ -658,7 +808,11 @@ function writeAtomic(to, data, mode) {
       }
     }
   } catch (err) {
-    fs.rmSync(tmp, { force: true });
+    try {
+      fs.rmSync(tmp, REMOVE);
+    } catch {
+      // Report why the file was not written, not this.
+    }
     throw err;
   }
 }
@@ -679,7 +833,7 @@ function writeAtomic(to, data, mode) {
 
 /**
  * Installs or updates the hook. state/ and config.env are kept. Both scripts are copied (on
- * Windows only token-alert.js); files first, registration last, so a session that starts in
+ * Windows token-alert.js and its launcher token-alert.cmd); files first, registration last, so a session that starts in
  * between never finds a hook whose command does not exist yet.
  * @param {{ root: string, copilotHome: string, impl?: HookImpl | 'keep', runtime?: Runtime, platform?: string, format?: 'exec' | 'shell', selfTest?: boolean, requiredBins?: string[] }} opts
  *   impl: 'node' (default) runs token-alert.js with `runtime` (the extension passes its own),
@@ -704,6 +858,9 @@ function installHook(opts) {
   /** @param {HookImpl} impl */
   const base = (impl) => ({ hooksDir: p.hooksDir, impl, nodePath: runtime && runtime.ok ? runtime.path : '', runtime, tried, version, previousVersion, selfTest: null });
 
+  if (isWslHome(opts.copilotHome, platform)) {
+    return { ...base(want === 'bash' ? 'bash' : 'node'), ok: false, message: `The hook was not installed into ${p.hooksDir}. ${WSL_HINT}` };
+  }
   if (want === 'bash') {
     if (win) return { ...base('bash'), ok: false, message: 'The bash hook does not run on Windows; install the Node.js hook.' };
     for (const bin of opts.requiredBins ?? REQUIRED_BINS) {
@@ -729,6 +886,7 @@ function installHook(opts) {
       const alt = win ? '' : ' Or install the bash hook (copilot-meter install-hook --bash).';
       return { ...base('node'), ok: false, message: `No runtime with node:sqlite was found${why}. Install Node.js 22.13 or later, or VS Code 1.101 or later, or pass the runtime path.${alt}` };
     }
+    runtime = { ...runtime, path: stableRuntimePath(runtime.path, platform) };
   }
   /** @type {HookImpl} */
   const impl = runtime ? 'node' : 'bash';
@@ -738,7 +896,10 @@ function installHook(opts) {
     fs.rmSync(path.join(p.dir, TEST_OVERRIDES), { force: true });
     writeAtomic(p.nodeScript, fs.readFileSync(b.nodeScript), 0o644);
     if (!win) writeAtomic(p.script, fs.readFileSync(b.script), 0o755);
-    else fs.rmSync(p.script, { force: true });
+    else {
+      writeAtomic(p.launcher, launcherText(b.launcher), 0o644);
+      fs.rmSync(p.script, { force: true });
+    }
     if (runtime) writeAtomic(p.runtimeFile, `${runtime.path}\n${runtime.kind}\n`, 0o644);
     else fs.rmSync(p.runtimeFile, { force: true });
     // A failure of the runtime recorded before says nothing about this one.
@@ -751,7 +912,7 @@ function installHook(opts) {
   const how = runtime ? `Node.js hook, run with ${runtime.path}` : 'bash hook';
   const message = `Installed the token-alert hook (version ${version}, ${how}) into ${p.hooksDir}.`;
   if (opts.selfTest !== false && platform === process.platform) {
-    const st = selfTest(opts.copilotHome);
+    const st = selfTest(opts.copilotHome, { platform });
     if (!st.ok) return { ...done, ok: false, selfTest: st, message: `The hook was installed into ${p.hooksDir} but does not run: ${st.error}` };
     return { ...done, ok: true, selfTest: st, message };
   }
@@ -767,8 +928,8 @@ function installHook(opts) {
 function uninstallHook(opts) {
   const p = hookPaths(opts.copilotHome);
   const existed = fs.existsSync(p.json) || fs.existsSync(p.dir);
-  fs.rmSync(p.json, { force: true });
-  fs.rmSync(p.dir, { recursive: true, force: true });
+  fs.rmSync(p.json, REMOVE);
+  fs.rmSync(p.dir, REMOVE);
   return { existed, hooksDir: p.hooksDir };
 }
 
@@ -872,6 +1033,7 @@ module.exports = {
   BASH,
   shellQuote,
   defaultCopilotHome,
+  isWslHome,
   hookPaths,
   bundledPaths,
   scriptVersion,

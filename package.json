@@ -60,6 +60,7 @@
     "bin/",
     "hook/token-alert.js",
     "hook/token-alert.sh",
+    "hook/token-alert.cmd",
     "hook/token-alert.json",
     "db.js",
     "worker.js",
@@ -522,10 +523,10 @@
     }
   },
   "scripts": {
-    "package": "bash scripts/package.sh",
+    "package": "node scripts/package.js",
     "check": "node scripts/check-syntax.js",
     "sync-settings": "node scripts/sync-settings.js",
-    "install-hook": "bash scripts/install-hook.sh",
+    "install-hook": "node bin/cli.js install-hook",
     "vsce:package": "vsce package --out dist/",
     "test": "node --test test/*.test.js",
     "typecheck": "tsc -p tsconfig.json"

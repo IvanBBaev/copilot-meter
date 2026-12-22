@@ -17,11 +17,17 @@
 #                            preToolUse postToolUse agentStop sessionEnd
 #                            subagentStart subagentStop userPromptSubmitted
 #   token-alert.sh report    (print a cost summary to the terminal)
-#   token-alert.sh popup     (show the cost summary as a popup now)
+#   token-alert.sh popup     (show the cost summary as a popup now; printed instead when
+#                            TOKEN_ALERT_SYSTEM_ALERTS=0)
 #
 # Settings come from config.env next to this script (written by the Copilot Spend Guard extension),
 # then from TOKEN_ALERT_* environment variables, then from the defaults below. Every value is
 # validated before use; an invalid one falls back to its default.
+#
+# TOKEN_ALERT_SYSTEM_ALERTS=0 leaves alerts to VS Code: the hook opens no notification and no
+# informational popup, and writes none of the "already shown" markers (month-*, day-*, max-*). What
+# only the hook knows goes to state/vscode-notice-<kind>.json for VS Code to show. The hard-stop
+# question and every allow / deny decision stay the same.
 #
 # Needs bash 3.2 or later and /usr/bin/sqlite3 (3.38 or later, for its JSON functions). Dialogs:
 # osascript on macOS; zenity or kdialog (notify-send for notifications) on Linux with a desktop
@@ -32,7 +38,7 @@
 
 set -u
 
-HOOK_VERSION=4
+HOOK_VERSION=5
 
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
@@ -156,6 +162,8 @@ USD_PER_CREDIT="${TOKEN_ALERT_USD_PER_CREDIT:-}";        dec USD_PER_CREDIT 0.01
 WORKDAYS="${TOKEN_ALERT_WORKDAYS:-}";                    int WORKDAYS 21 1 31      # used to derive a daily budget
 CYCLE_DAY="${TOKEN_ALERT_CYCLE_START_DAY:-}";            int CYCLE_DAY 1 1 28      # day of month the billing month starts
 THROTTLE_SEC="${TOKEN_ALERT_THROTTLE_SEC:-}";            int THROTTLE_SEC 60 0 86400  # postToolUse fires very often
+# Only an exact 0 silences the hook: a mistyped value must not hide an alert.
+SYSTEM_ALERTS=1; [ "${TOKEN_ALERT_SYSTEM_ALERTS:-}" = 0 ] && SYSTEM_ALERTS=0
 POPUPS="${TOKEN_ALERT_POPUPS:-}";                        flag POPUPS 1
 MAX_EFFORT_NOTICE="${TOKEN_ALERT_MAX_EFFORT_NOTICE:-}";  flag MAX_EFFORT_NOTICE 1
 SESSION_SUMMARY="${TOKEN_ALERT_SESSION_SUMMARY:-}";      flag SESSION_SUMMARY 1
@@ -198,6 +206,20 @@ read_num() {
 }
 # write_state FILE TEXT: through a temp file and a rename, so a reader never sees half a file.
 write_state() { printf '%s\n' "$2" > "$1.$$.tmp" && mv -f "$1.$$.tmp" "$1"; }
+# read_level FILE BUDGET: the level in a month-* / day-* marker, 0 when there is none or it was
+# recorded for another budget: a percentage of one budget says nothing about another. Line 1 is the
+# level alone, which is all VS Code reads; line 2 is "budget <credits>" (absent in markers of 0.5.x:
+# they count).
+read_level() {
+  local v="" b=""
+  [ -r "$1" ] && { IFS= read -r v; IFS= read -r b; } < "$1"
+  b="${b%$'\r'}"
+  if [[ "$b" =~ ^budget\ ([0-9]{1,15}(\.[0-9]{1,9})?)$ ]] \
+    && awk -v a="${BASH_REMATCH[1]}" -v b="$2" 'BEGIN { exit !(a + 0 != b + 0) }'; then echo 0; return 0; fi
+  v="$(read_num "$1")"; v="${v%%.*}"
+  echo "${v:-0}"
+}
+write_level() { write_state "$1" "$2"$'\n'"budget $3"; } # FILE LEVEL BUDGET
 # Logs an error at most once a minute (state/last-error is the extension's health signal).
 log_error() {
   local last
@@ -281,6 +303,7 @@ ui_tools() {
 detach() { nohup "$@" </dev/null >/dev/null 2>&1 & }
 
 notify() { # title, message
+  [ "$SYSTEM_ALERTS" = 1 ] || return 0
   ui_tools
   case "$UI_OS" in
     darwin) [ -n "$OSASCRIPT" ] && detach "$OSASCRIPT" -e "$OSA_NOTIFY" "$1" "$2" ;;
@@ -290,6 +313,7 @@ notify() { # title, message
 }
 popup() { # title, message, critical(0|1) — detached, closes itself after five minutes
   local crit="${3:-0}"
+  [ "$SYSTEM_ALERTS" = 1 ] || return 0
   ui_tools
   case "$UI_OS" in
     darwin) [ -n "$OSASCRIPT" ] && detach "$OSASCRIPT" -e "$(osa_alert "$crit")" "$1" "$2" ;;
@@ -363,6 +387,30 @@ if [ -n "$payload" ] && [ -x "$SQLITE" ]; then
   [[ "$cwd_hex" =~ ^[0-9A-F]*$ ]] && [ ${#cwd_hex} -le 32768 ] || cwd_hex=""
 fi
 
+# Dialog locks (state/ask-*.lock, see the hard stop below). The owner file holds "<pid> <token>
+# <session>"; the session is missing in locks of earlier versions.
+mtime_of() { if [ "$REAL_OS" = darwin ]; then stat -f %m "$1" 2>/dev/null; else stat -c %Y "$1" 2>/dev/null; fi; }
+pid_alive() {
+  kill -0 "$1" 2>/dev/null && return 0
+  case "$(kill -0 "$1" 2>&1)" in *ermitted*) return 0 ;; esac
+  return 1
+}
+# read_owner LOCK: sets owner_pid, owner_token and owner_sid; all empty without a valid owner.
+read_owner() {
+  owner_pid=""; owner_token=""; owner_sid=""
+  [ -r "$1/owner" ] && read -r owner_pid owner_token owner_sid < "$1/owner"
+  if ! [[ "$owner_pid" =~ ^[0-9]+$ ]] || [ -z "$owner_token" ]; then owner_pid=""; owner_token=""; owner_sid=""; fi
+  [[ "$owner_sid" =~ $ID_RE ]] || owner_sid=""
+}
+lock_stale() { # LOCK
+  local t
+  read_owner "$1"
+  if [ -n "$owner_pid" ]; then t="$(mtime_of "$1/owner")"; else t="$(mtime_of "$1")"; fi
+  [[ "$t" =~ ^[0-9]+$ ]] || return 0   # released in the meantime
+  if [ -n "$owner_pid" ]; then pid_alive "$owner_pid" || return 0; fi
+  (( $(date +%s) - t > LOCK_STALE_SEC ))
+}
+
 # Events that only maintain state: no usage query.
 case "$EVENT" in
   subagentStart)
@@ -379,7 +427,15 @@ case "$EVENT" in
   userPromptSubmitted)
     # The user is back at the keyboard: a Stop chosen earlier in this session is answered.
     # Prompts that sub-agents receive carry an agentId and do not count.
-    [ -z "$agent_field" ] && [ -n "$raw_id" ] && rm -f "$STATE_DIR/stopped-$raw_id" "$STATE_DIR/hard-$raw_id"
+    if [ -z "$agent_field" ] && [ -n "$raw_id" ]; then
+      rm -f "$STATE_DIR/stopped-$raw_id" "$STATE_DIR/hard-$raw_id"
+      # So is a dialog whose hook was killed: take_lock must not record it as Stop after this prompt.
+      for name in "$raw_id" day month; do
+        lock="$STATE_DIR/ask-$name.lock"
+        read_owner "$lock"
+        [ "$owner_sid" = "$raw_id" ] && lock_stale "$lock" && rm -rf "$lock"
+      done
+    fi
     exit 0
     ;;
 esac
@@ -419,7 +475,7 @@ case "$EVENT" in
   report|popup|preToolUse) ;;
   *)
     # Nothing to show: no usage query (HOOK-8).
-    if [ "$POPUPS" = 0 ] && [ "$MAX_EFFORT_NOTICE" = 0 ] && { [ "$EVENT" != sessionEnd ] || [ "$SESSION_SUMMARY" = 0 ]; }; then
+    if { [ "$SYSTEM_ALERTS" = 0 ] || { [ "$POPUPS" = 0 ] && [ "$MAX_EFFORT_NOTICE" = 0 ]; }; } && { [ "$EVENT" != sessionEnd ] || [ "$SESSION_SUMMARY" = 0 ]; }; then
       end_session
       cleanup "$(date +%Y-%m-%d)"
       exit 0
@@ -442,20 +498,43 @@ json_str() { # JSON string body: only our own text and numbers reach it, but esc
 }
 emit_deny() { printf '{"permissionDecision":"deny","permissionDecisionReason":"%s"}\n' "$(json_str "$1")"; }
 
+# notice KIND TITLE MESSAGE: with system alerts off, leaves a message for VS Code in
+# state/vscode-notice-<kind>.json. Every write is a new alert there, so callers keep the
+# once-per-session or hourly rule of the notification it stands for. One line, at most 300 bytes
+# (VS Code ignores a text of more than 300 characters), cut between UTF-8 characters.
+notice() {
+  local text
+  text="$(
+    LC_ALL=C
+    t="$(printf '%s' "$2. $3" | tr '\000-\037\177' ' ')"
+    while [[ "$t" == *' ' ]]; do t="${t% }"; done
+    if [ ${#t} -gt 300 ]; then
+      # 298 bytes less the last character, which may be cut.
+      t="${t:0:298}"
+      while [[ "$t" == *[$'\200'-$'\277'] ]]; do t="${t%?}"; done
+      t="${t%?}..."
+    fi
+    printf '%s' "$t"
+  )"
+  write_state "$STATE_DIR/vscode-notice-$1.json" "{\"at\":$now,\"kind\":\"$1\",\"text\":\"$(json_str "$text")\"}"
+}
+
 # Usage could not be read. Log (at most once a minute), notify once an hour while hard stops are on,
 # then allow the call or, with "fail closed", deny it.
 usage_failed() {
-  local what="$1" last
+  local what="$1" last text
   log_error "$what"
   if [ "$EVENT" = preToolUse ]; then
     last="$(read_num "$STATE_DIR/error-notified")"
     if [ -z "$last" ] || (( now - ${last%%.*} >= 3600 )); then
       write_state "$STATE_DIR/error-notified" "$now"
       if [ "$HARD_FAIL_CLOSED" = 1 ]; then
-        notify "$TITLE cannot read usage" "Hard stops block every tool call until usage can be read again. $what"
+        text="Hard stops block every tool call until usage can be read again. $what"
       else
-        notify "$TITLE cannot read usage" "Hard stops are not enforced. $what"
+        text="Hard stops are not enforced. $what"
       fi
+      if [ "$SYSTEM_ALERTS" = 1 ]; then notify "$TITLE cannot read usage" "$text"
+      else notice not-enforced "$TITLE cannot read usage" "$text"; fi
     fi
     if [ "$HARD_FAIL_CLOSED" = 1 ]; then
       emit_deny "$TITLE cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user."
@@ -686,20 +765,23 @@ if [ "$EVENT" = "preToolUse" ]; then
     log "hard stop: no dialog program for $UI_OS (Linux needs zenity or kdialog and a desktop session); blocking without asking"
   fi
 
-  # Without a dialog (asking is off, or this system has none) the call is blocked without asking.
-  if [ -z "$program" ]; then
-    marker="$STATE_DIR/hard-notified-$sid"
+  # Blocks without an answer from the user: nothing is recorded as their choice.
+  block_unasked() { # why (may be empty, else ends with a space)
+    local marker="$STATE_DIR/hard-notified-$sid"
     if [ ! -e "$marker" ]; then
       : > "$marker"
       log "hard stop: $reason"
-      popup "$TITLE: hard stop" "$reason $spent" 1
+      if [ "$SYSTEM_ALERTS" = 1 ]; then popup "$TITLE: hard stop" "$reason $spent" 1
+      else notice hard-stop "$TITLE: hard stop" "$reason $spent"; fi
     fi
-    deny "$TITLE hard stop: $reason Stop working and tell the user." "$HARD_CACHE_SEC"
-  fi
+    deny "$TITLE hard stop: $reason ${1}Stop working and tell the user." "$HARD_CACHE_SEC"
+  }
+  # Without a dialog (asking is off, or this system has none) the call is blocked without asking.
+  [ -n "$program" ] || block_unasked ""
 
   # One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
   # session share its lock and wait for the answer. The lock folder holds an owner file with the
-  # owner's pid and a random token; the owner renews the file's time every LOCK_HEARTBEAT_SEC while
+  # owner's pid, a random token and its session; the owner renews the file's time every LOCK_HEARTBEAT_SEC while
   # it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_SEC, is taken
   # over: a pid alone is not enough, because after a crash the system may give the same pid to an
   # unrelated process. Same format as token-alert.js, so either one honours the other's lock.
@@ -707,33 +789,26 @@ if [ "$EVENT" = "preToolUse" ]; then
   owner_file="$lock/owner"
   token="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
   [ -n "$token" ] || token="$$$RANDOM$RANDOM"
-  mtime_of() { if [ "$REAL_OS" = darwin ]; then stat -f %m "$1" 2>/dev/null; else stat -c %Y "$1" 2>/dev/null; fi; }
-  pid_alive() {
-    kill -0 "$1" 2>/dev/null && return 0
-    case "$(kill -0 "$1" 2>&1)" in *ermitted*) return 0 ;; esac
-    return 1
-  }
   claim() {
     mkdir "$lock" 2>/dev/null || return 1
     # The folder alone still marks the lock; it goes stale after LOCK_STALE_SEC.
-    printf '%s %s\n' "$$" "$token" > "$owner_file" 2>/dev/null
+    printf '%s %s %s\n' "$$" "$token" "$sid" > "$owner_file" 2>/dev/null
     return 0
-  }
-  lock_stale() {
-    local line="" pid tok t
-    [ -r "$owner_file" ] && IFS= read -r line < "$owner_file"
-    pid="${line%% *}"
-    tok="${line#* }"
-    [ "$tok" = "$line" ] && tok=""
-    if [[ "$pid" =~ ^[0-9]+$ ]] && [ -n "$tok" ]; then t="$(mtime_of "$owner_file")"; else t="$(mtime_of "$lock")"; fi
-    [[ "$t" =~ ^[0-9]+$ ]] || return 0   # released in the meantime
-    if [[ "$pid" =~ ^[0-9]+$ ]] && [ -n "$tok" ]; then pid_alive "$pid" || return 0; fi
-    (( $(date +%s) - t > LOCK_STALE_SEC ))
   }
   take_lock() {
     claim && return 0
-    lock_stale || return 1
-    mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$"
+    lock_stale "$lock" || return 1
+    if mv "$lock" "$lock.stale.$$" 2>/dev/null; then
+      # An owner that ends in any orderly way releases its lock. One that died holding it was killed
+      # while it asked, so the open question counts as Stop for its session, as the trap below
+      # records it.
+      read_owner "$lock.stale.$$"
+      if [ -n "$owner_sid" ] && [ "$owner_sid" != none ] && ! pid_alive "$owner_pid"; then
+        : > "$STATE_DIR/stopped-$owner_sid"
+        log "hard stop: the hook that asked in session $owner_sid was ended before an answer; recorded as Stop"
+      fi
+      rm -rf "$lock.stale.$$"
+    fi
     claim
   }
 
@@ -759,15 +834,14 @@ if [ "$EVENT" = "preToolUse" ]; then
   beat=""
   answer_file="$STATE_DIR/.answer.$$"
   release() {
-    local line=""
     [ -n "$beat" ] && kill "$beat" 2>/dev/null
     [ -n "$dog" ] && kill "$dog" 2>/dev/null
     [ -n "$child" ] && kill "$child" 2>/dev/null
     beat=""; dog=""; child=""
     rm -f "$answer_file"
     # Only an own lock: a lock that was taken over as stale belongs to someone else now.
-    [ -r "$owner_file" ] && IFS= read -r line < "$owner_file"
-    [ "${line#* }" = "$token" ] && rm -rf "$lock"
+    read_owner "$lock"
+    [ "$owner_token" = "$token" ] && rm -rf "$lock"
     return 0
   }
   trap release EXIT
@@ -785,9 +859,11 @@ if [ "$EVENT" = "preToolUse" ]; then
   log "hard stop asked ($scope, session $sid): $reason $spent"
   d_title="$TITLE: hard stop"
   d_text="$reason"$'\n\n'"$spent"$'\n\n'"$scope_text No answer in $HARD_ASK_TIMEOUT seconds stops this session."
+  asked_at=$SECONDS
+  # Without --default-cancel Enter would press Allow in zenity.
   case "$program" in
     osascript) "$OSASCRIPT" -e "$(osa_dialog "$HARD_ASK_TIMEOUT")" "$d_title" "$d_text" "$button" </dev/null > "$answer_file" 2>/dev/null & ;;
-    zenity) "$ZENITY" --question --no-markup --title "$d_title" --text "$d_text" --ok-label "$button" --cancel-label Stop --timeout "$HARD_ASK_TIMEOUT" </dev/null > "$answer_file" 2>/dev/null & ;;
+    zenity) "$ZENITY" --question --default-cancel --no-markup --title "$d_title" --text "$d_text" --ok-label "$button" --cancel-label Stop --timeout "$HARD_ASK_TIMEOUT" </dev/null > "$answer_file" 2>/dev/null & ;;
     kdialog) "$KDIALOG" --title "$d_title" --warningyesno "$d_text" --yes-label "$button" --no-label Stop </dev/null > "$answer_file" 2>/dev/null & ;;
   esac
   child=$!
@@ -797,14 +873,19 @@ if [ "$EVENT" = "preToolUse" ]; then
   wait "$child"
   code=$?
   child=""
-  answer=stop
+  # Output or an exit code the program never gives for an answer means it did not run ("failed"):
+  # the call is blocked, but that is not a choice the user made.
+  answer=failed
   case "$program" in
     osascript)
       out="$(cat "$answer_file" 2>/dev/null)"
-      case "$out" in *"gave up:true"*) ;; *"button returned:Allow"*) answer=allow ;; esac
+      case "$out" in *"gave up:true"*) answer=stop ;; *"button returned:Allow"*) answer=allow ;; *"button returned:"*) answer=stop ;; esac
       ;;
-    *) [ "$code" = 0 ] && answer=allow ;;
+    zenity) case "$code" in 0) answer=allow ;; 1|5) answer=stop ;; esac ;;    # 1 Stop or closed, 5 timed out
+    kdialog) case "$code" in 0) answer=allow ;; 1|2) answer=stop ;; esac ;;
   esac
+  # Ended by the timer above: unanswered.
+  [ "$answer" = failed ] && (( SECONDS - asked_at >= HARD_ASK_TIMEOUT )) && answer=stop
 
   if [ "$answer" = allow ]; then
     threshold() { awk -v a="$1" -v r="$step_cr" -v f="$forever" 'BEGIN { if (f == 1) print "999999999999"; else printf "%.2f", a + r }'; }
@@ -816,6 +897,10 @@ if [ "$EVENT" = "preToolUse" ]; then
     esac
     log "hard stop: allowed ($scope, session $sid): $button"
     allow_now
+  fi
+  if [ "$answer" = failed ]; then
+    log "hard stop: the dialog could not be shown (exit code $code); blocking without asking ($scope, session $sid)"
+    block_unasked "The confirmation dialog could not be shown. "
   fi
   : > "$stopped"
   log "hard stop: stopped ($scope, session $sid)"
@@ -865,7 +950,7 @@ case "$EVENT" in
     exit 0
     ;;
   popup)
-    popup "Copilot usage" "$(summary)" 0
+    if [ "$SYSTEM_ALERTS" = 1 ]; then popup "Copilot usage" "$(summary)" 0; else summary; fi
     exit 0
     ;;
 esac
@@ -874,30 +959,34 @@ month_key="$STATE_DIR/month-$cycle_key"
 day_key="$STATE_DIR/day-$today"
 
 m_level=$(highest_level "$month_pct" "${MONTH_LEVELS[@]}")
-m_prev="$(read_num "$month_key")"; m_prev="${m_prev%%.*}"; m_prev="${m_prev:-0}"
+m_prev="$(read_level "$month_key" "$MONTHLY_BUDGET")"
 d_level=$(highest_level "$day_pct" "${DAY_LEVELS[@]}")
-d_prev="$(read_num "$day_key")"; d_prev="${d_prev%%.*}"; d_prev="${d_prev:-0}"
+d_prev="$(read_level "$day_key" "$day_budget")"
 
-if (( m_level > m_prev )); then
-  write_state "$month_key" "$m_level"
-  write_state "$day_key" "$d_level"   # one popup covers both
+# With system alerts off VS Code announces these: a marker here would tell it they were shown.
+if [ "$SYSTEM_ALERTS" = 0 ]; then
+  :
+elif (( m_level > m_prev )); then
+  write_level "$month_key" "$m_level" "$MONTHLY_BUDGET"
+  write_level "$day_key" "$d_level" "$day_budget"   # one popup covers both
   log "month ${m_level}% reached: ${month_cr} credits"
   [ "$POPUPS" = "1" ] && popup "Copilot: ${m_level}% of monthly AI credits used" "$(summary)" 0
 elif (( d_level > d_prev )); then
-  write_state "$day_key" "$d_level"
+  write_level "$day_key" "$d_level" "$day_budget"
   log "day ${d_level}% reached: ${day_cr} credits"
   [ "$POPUPS" = "1" ] && popup "Copilot: ${d_level}% of today's budget used" "$(summary)" 0
 fi
 
 # Max reasoning effort was the main cost driver; remind once per session.
-if [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max" ] && [ ! -e "$STATE_DIR/max-$session_id" ]; then
+if [ "$SYSTEM_ALERTS" = 1 ] && [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max" ] && [ ! -e "$STATE_DIR/max-$session_id" ]; then
   : > "$STATE_DIR/max-$session_id"
   notify "Copilot: reasoning effort is MAX" "This session runs on max effort, the most expensive setting. Consider High or Auto."
 fi
 
 if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ] && [ "$SESSION_SUMMARY" = "1" ]; then
-  notify "Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))" \
-    "Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
+  s_title="Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))"
+  s_text="Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
+  if [ "$SYSTEM_ALERTS" = 1 ]; then notify "$s_title" "$s_text"; else notice session-end "$s_title" "$s_text"; fi
 fi
 end_session
 cleanup "$today"

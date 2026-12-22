@@ -45,6 +45,29 @@ function copilotDir(env = process.env, home = os.homedir(), platform = process.p
 }
 
 /**
+ * Whether two paths name the same file or folder, by their text: both are resolved, and on Windows
+ * compared without regard to case ("c:\Users\me" and "C:/Users/Me/" are the same folder).
+ * @param {string} a
+ * @param {string} b
+ * @param {string} [platform]
+ */
+function samePath(a, b, platform = process.platform) {
+  const key = (/** @type {string} */ v) => {
+    const r = pathFor(/** @type {NodeJS.Platform} */ (platform)).resolve(v);
+    return platform === 'win32' ? r.toLowerCase() : r;
+  };
+  return key(a) === key(b);
+}
+
+/**
+ * Whether a Windows path lies inside a WSL distribution (\\wsl$\<distro>\..., \\wsl.localhost\...).
+ * @param {string} p
+ */
+function isWslPath(p) {
+  return /^\\\\(\?\\UNC\\)?wsl(\$|\.localhost)(\\|$)/i.test(p.replace(/\//g, '\\'));
+}
+
+/**
  * Path of the Copilot CLI session store.
  * @param {NodeJS.ProcessEnv} [env]
  * @param {string} [home]
@@ -145,5 +168,5 @@ function uriToPath(uri, platform = process.platform) {
 }
 
 module.exports = {
-  pathFor, expandHome, copilotDir, storePath, resolveDbPath, appDataDir, vscodeUserDir, userDirFromGlobalStorage, uriToPath,
+  pathFor, expandHome, copilotDir, samePath, isWslPath, storePath, resolveDbPath, appDataDir, vscodeUserDir, userDirFromGlobalStorage, uriToPath,
 };

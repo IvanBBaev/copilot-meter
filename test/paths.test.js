@@ -76,3 +76,18 @@ test('workspace URIs to local paths', () => {
   assert.equal(paths.uriToPath(undefined), '');
   assert.equal(paths.uriToPath(42), '');
 });
+
+test('WIN-9: samePath ignores case, slashes and a trailing separator on Windows only', () => {
+  assert.equal(paths.samePath('c:\\Users\\me\\.copilot', 'C:/Users/Me/.copilot/', 'win32'), true);
+  assert.equal(paths.samePath('C:\\Users\\Иван', 'C:\\users\\иван', 'win32'), true);
+  assert.equal(paths.samePath('C:\\Users\\me', 'D:\\Users\\me', 'win32'), false);
+  assert.equal(paths.samePath('/home/me/x/..', '/home/me/', 'linux'), true);
+  assert.equal(paths.samePath('/home/me', '/home/Me', 'linux'), false);
+});
+
+test('WIN-8: paths inside a WSL distribution', () => {
+  for (const p of ['\\\\wsl$\\Ubuntu\\home\\me\\.copilot', '\\\\WSL.localhost\\Ubuntu\\home', '//wsl.localhost/Ubuntu/home', '\\\\?\\UNC\\wsl.localhost\\Ubuntu', '\\\\wsl$']) {
+    assert.equal(paths.isWslPath(p), true, p);
+  }
+  for (const p of ['C:\\wsl$\\x', '\\\\server\\wsl$\\x', '\\\\wslserver\\x', '/home/me', '']) assert.equal(paths.isWslPath(p), false, p);
+});

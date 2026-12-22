@@ -412,5 +412,23 @@ test('extension wiring', async (t) => {
     await setSettings({ hookSystemAlerts: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });
   });
 
+  await t.test('WIN-8: a hook problem in a WSL home is explained without an install offer', async () => {
+    const isWslHome = lifecycle.isWslHome;
+    await setSettings({ hardStopEnabled: true });
+    lifecycle.uninstallHook({ copilotHome: home });
+    try {
+      warnings.length = 0;
+      lifecycle.isWslHome = () => true;
+      await commands['copilotMeter.refresh']();
+      assert.equal(warnings.some((x) => /nothing enforces them/.test(x.m)), false);
+      lifecycle.isWslHome = isWslHome;
+      await commands['copilotMeter.refresh']();
+      assert.equal(warnings.some((x) => /nothing enforces them/.test(x.m)), true, 'offered for any other home');
+    } finally {
+      lifecycle.isWslHome = isWslHome;
+      await setSettings({ hardStopEnabled: false });
+    }
+  });
+
   for (const s of context.subscriptions) s.dispose();
 });

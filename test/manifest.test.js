@@ -5,11 +5,11 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 const { spawnSync } = require('child_process');
+const { ROOT, tempDir } = require('./helpers');
 
-const ROOT = path.join(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 
 test('manifest supports every platform and states the runtime floors', () => {
@@ -57,8 +57,7 @@ function needs(entry, seen = new Set()) {
 
 /** Copies the project (without .git, node_modules, dist) into a temp dir, with files the hook writes. */
 function projectCopy() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spend-guard-pack-'));
-  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tempDir('spend-guard-pack-');
   fs.cpSync(ROOT, dir, { recursive: true, filter: (src) => !/[\\/](\.git|node_modules|dist|\.claude)$/.test(src) });
   fs.mkdirSync(path.join(dir, 'hook', 'state'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'hook', 'state', 'alerts.log'), 'x\n');
@@ -79,7 +78,7 @@ function npmPackFiles(cwd) {
 
 /**
  * The runtime modules each entry point needs, and the hook files the installer copies.
- * @param {boolean} [cli] Include the command line, which the npm package ships and package.sh does not.
+ * @param {boolean} [cli] Include the command line, which the npm package ships and the VSIX does not.
  */
 function runtimeClosure(cli = true) {
   const bins = !cli ? [] : typeof pkg.bin === 'string' ? [pkg.bin] : Object.values(pkg.bin);
@@ -98,7 +97,8 @@ test('every runtime module is shipped, and nothing that is not', () => {
     assert.ok(closure.includes(f), `${f} is not reached from an entry point: the check below would not cover it`);
   }
   for (const f of closure) assert.ok(files.includes(f), `${f} is needed at runtime but not in package.json "files"`);
-  for (const f of ['package.json', 'README.md', 'LICENSE', 'CHANGELOG.md', pkg.icon]) assert.ok(files.includes(f), f);
+  // The .cmd launcher is named here as well: npm leaves out a listed file that is missing.
+  for (const f of ['package.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'hook/token-alert.cmd', pkg.icon]) assert.ok(files.includes(f), f);
   for (const icon of Object.values(pkg.contributes.icons || {})) {
     const font = path.posix.normalize(/** @type {any} */ (icon).default.fontPath);
     assert.ok(files.includes(font), `icon font ${font} is not shipped`);
@@ -107,7 +107,47 @@ test('every runtime module is shipped, and nothing that is not', () => {
   for (const f of files.filter((x) => x.endsWith('.js'))) assert.ok(closure.includes(f), `${f} is shipped but nothing loads it`);
 });
 
-test('scripts/package.sh copies the same runtime files as "files"', () => {
-  const sh = fs.readFileSync(path.join(ROOT, 'scripts', 'package.sh'), 'utf8');
-  for (const f of runtimeClosure(false)) assert.match(sh, new RegExp(`\\$ROOT/${f.replace(/[.]/g, '\\.')}"`), `package.sh does not copy ${f}`);
+/**
+ * The files in a zip archive, by name.
+ * @param {string} file
+ * @returns {Map<string, Buffer>}
+ */
+function unzip(file) {
+  const b = fs.readFileSync(file);
+  const end = b.lastIndexOf('PK\x05\x06', undefined, 'latin1');
+  /** @type {Map<string, Buffer>} */
+  const out = new Map();
+  let at = b.readUInt32LE(end + 16);
+  for (let n = b.readUInt16LE(end + 10); n > 0; n--) {
+    const name = b.toString('utf8', at + 46, at + 46 + b.readUInt16LE(at + 28));
+    const local = b.readUInt32LE(at + 42);
+    const start = local + 30 + b.readUInt16LE(local + 26) + b.readUInt16LE(local + 28);
+    const data = zlib.inflateRawSync(b.subarray(start, start + b.readUInt32LE(at + 20)));
+    assert.equal(zlib.crc32(data), b.readUInt32LE(at + 16), `checksum of ${name}`);
+    out.set(name, data);
+    at += 46 + b.readUInt16LE(at + 28) + b.readUInt16LE(at + 30) + b.readUInt16LE(at + 32);
+  }
+  return out;
+}
+
+test('npm run package builds a .vsix with the same files as the npm package', () => {
+  const out = path.join(tempDir(), 'test.vsix');
+  const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'package.js'), '--out', out], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const vsix = unzip(out);
+  const names = [...vsix.keys()];
+  assert.deepEqual(names.filter((f) => !f.startsWith('extension/')), ['[Content_Types].xml', 'extension.vsixmanifest']);
+  assert.deepEqual(names.filter((f) => f.startsWith('extension/')).map((f) => f.slice('extension/'.length)).sort(), npmPackFiles(projectCopy()));
+  for (const f of ['package.json', 'hook/token-alert.cmd', pkg.icon]) assert.deepEqual(vsix.get(`extension/${f}`), fs.readFileSync(path.join(ROOT, f)), f);
+});
+
+test('npm scripts need no POSIX shell', () => {
+  for (const [name, script] of Object.entries(pkg.scripts)) assert.doesNotMatch(script, /\bbash\b|\bsh\b|\.sh\b|^\w+=|[$;`']/, name);
+});
+
+test('hook/token-alert.cmd is ASCII with CRLF line ends, the shell script LF', () => {
+  const cmd = fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.cmd'), 'latin1');
+  assert.match(cmd, /^[\t\r\n\x20-\x7e]+$/);
+  assert.doesNotMatch(cmd, /(^|[^\r])\n/);
+  assert.doesNotMatch(fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.sh'), 'utf8'), /\r/);
 });

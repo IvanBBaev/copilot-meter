@@ -197,7 +197,11 @@ function activate(context) {
   let chat = { month: 0, day: 0, date: 0 };
   const askWatcher = new hookAsk.AskWatcher();
   let lastAskError = '';
-  const hookProblem = () => status.hookProblem(hook, otherHomes, copilotHome());
+  const hookProblem = () => {
+    const problem = status.hookProblem(hook, otherHomes, copilotHome());
+    // Installing from Windows into a WSL home is refused: explain, but offer no button for it.
+    return problem && lifecycle.isWslHome(copilotHome()) ? { ...problem, fix: /** @type {const} */ ('') } : problem;
+  };
 
   /** @param {string} what @param {unknown} [err] */
   function logError(what, err) {
@@ -286,7 +290,7 @@ function activate(context) {
   function checkHook() {
     try {
       hook = lifecycle.hookStatus({ root: __dirname, copilotHome: copilotHome() });
-      otherHomes = lifecycle.otherInstalls(copilotHome(), [process.env.COPILOT_HOME || '', path.join(os.homedir(), '.copilot')]);
+      otherHomes = lifecycle.otherInstalls(copilotHome(), [lifecycle.defaultCopilotHome(), path.join(os.homedir(), '.copilot')]);
     } catch (err) {
       hook = null;
       otherHomes = [];
@@ -331,7 +335,7 @@ function activate(context) {
     await refresh();
     await renderSafe();
     // A custom copilotMeter.dbPath puts the hook where only sessions with that COPILOT_HOME find it.
-    const elsewhere = path.resolve(home) !== path.resolve(lifecycle.defaultCopilotHome())
+    const elsewhere = !paths.samePath(home, lifecycle.defaultCopilotHome())
       ? ` Copilot CLI uses it only in sessions started with COPILOT_HOME=${home}.`
       : '';
     vscode.window.showInformationMessage(`Copilot Spend Guard: hook installed in ${r.hooksDir}. It takes effect in the next Copilot CLI session; run /env there to confirm.${elsewhere}`);
@@ -685,7 +689,9 @@ function activate(context) {
     offerHookInstall();
     if (!fs.existsSync(cfg.dbPath)) {
       lastGood = null;
-      setItem(status.noStoreItem(cfg.dbPath));
+      const m = status.noStoreItem(cfg.dbPath);
+      if (process.platform === 'win32') m.tooltip += '\n\nCopilot CLI used inside WSL keeps its data in the Linux home, which this extension does not support.';
+      setItem(m);
       hideLamps();
       return;
     }

@@ -220,12 +220,12 @@ test('the monthly report counts VS Code Chat of the cycle, except sessions the C
   const history = path.join(tempDir(), 'history.db');
   const at = (/** @type {number} */ month) => new Date(2026, month, 12, 12).toISOString();
   sqlite(history, `CREATE TABLE extra_usage AS SELECT 1 AS none WHERE 0;
-    CREATE TABLE vscode_requests (session_id TEXT, created_at TEXT);`);
+    CREATE TABLE vscode_requests (session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL, prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER, agent TEXT, workspace TEXT, title TEXT);`);
   for (const c of ['session_id', 'turn_index', 'model', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens', 'total_nano_aiu', 'request_multiplier', 'duration_ms', 'time_to_first_token_ms', 'initiator', 'api_endpoint', 'reasoning_effort', 'finish_reason', 'content_filter_triggered', 'token_details_json', 'agent_id', 'created_at']) sqlite(history, `ALTER TABLE extra_usage ADD COLUMN ${c}`);
   sqlite(history, 'CREATE TABLE extra_sessions (id, cwd, repository, branch, summary); CREATE TABLE extra_turns (session_id, turn_index, user_message, timestamp);');
   assert.equal(await ex.chatInRange(db, history, nov), 0, 'imported before the cost was read');
   sqlite(history, `ALTER TABLE vscode_requests ADD COLUMN credits REAL;
-    INSERT INTO vscode_requests VALUES ('c1', '${at(10)}', 8), ('c1', '${at(10)}', NULL), ('s-nov', '${at(10)}', 100), ('c2', '${at(11)}', 1000);`);
+    INSERT INTO vscode_requests (session_id, created_at, credits) VALUES ('c1', '${at(10)}', 8), ('c1', '${at(10)}', NULL), ('s-nov', '${at(10)}', 100), ('c2', '${at(11)}', 1000);`);
   assert.equal(await ex.chatInRange(db, history, nov), 8);
   const d = await ex.queryRange(db, '', nov, 15);
   const md = ex.markdownReport(d, { title: 't', label: 'l', range: nov, cfg, includePrompts: false, now: NOW, budget: { budgetCredits: 1900, usedPct: 1, overCredits: 0, chatCredits: 8 } });

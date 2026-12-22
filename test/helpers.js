@@ -9,8 +9,15 @@ const ROOT = path.join(__dirname, '..');
 /** Scratch directories of this test process, removed when it exits. */
 const scratch = new Set();
 process.on('exit', () => {
-  // A detached stub (a background notification) may still be writing: retry briefly.
-  for (const dir of scratch) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  // A detached stub (a background notification) may still be writing, and Windows refuses to delete
+  // a file that is open: retry briefly. A leftover temp folder is no reason to fail the test file.
+  for (const dir of scratch) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch (err) {
+      console.warn(`Could not remove ${dir}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 });
 
 /** A fresh temp directory, removed when the process exits. */

@@ -256,3 +256,84 @@ test('an unknown period is refused', async () => {
   const dbPath = createStore(tempDir());
   await assert.rejects(getDetails(dbPath, /** @type {any} */ ('decade')), /Unknown period/);
 });
+
+test('WIN-18: periods and local days follow JavaScript time, also where the C runtime reads TZ differently', () => {
+  // A zone only one of the two understands: on Windows the C runtime knows no zone names, elsewhere
+  // JavaScript does not know this POSIX form (UTC+9).
+  const prev = process.env.TZ;
+  process.env.TZ = process.platform === 'win32' ? 'Asia/Tokyo' : '<+09>-9';
+  try {
+    const now = new Date();
+    const midnight = (/** @type {number} */ daysBack) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack).getTime();
+    const event = (/** @type {number} */ ms, /** @type {number} */ credits) => ({ session_id: 's', credits, created_at: new Date(ms).toISOString() });
+    const dbPath = createStore(tempDir(), {
+      events: [event(midnight(0), 1), event(midnight(0) - 1000, 2), event(midnight(6), 4), event(midnight(6) - 1000, 8), event(midnight(29), 16), event(midnight(29) - 1000, 32)],
+    });
+    close(summarySync(dbPath).dayCredits, 1);
+    close(summarySync(dbPath).weekCredits, 7);
+    close(detailsSync(dbPath, 'today').totals.credits, 1);
+    close(detailsSync(dbPath, 'week').totals.credits, 7);
+    close(detailsSync(dbPath, '30d').totals.credits, 31);
+    const d = detailsSync(dbPath, 'week');
+    const pad = (/** @type {number} */ n) => String(n).padStart(2, '0');
+    const day = (/** @type {number} */ ms) => { const t = new Date(ms); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
+    assert.deepEqual(d.daily.map((r) => [r.day, r.credits]), [[day(midnight(0)), 1], [day(midnight(0) - 1000), 2], [day(midnight(6)), 4]]);
+    assert.deepEqual(d.hourly.map((r) => [r.hour, r.credits]), [[0, 5], [23, 2]]);
+  } finally {
+    if (prev === undefined) delete process.env.TZ;
+    else process.env.TZ = prev;
+  }
+});
+
+/** A store with one 1-credit call, and a history with four VS Code Chat requests in two workspaces. */
+async function chatFixture() {
+  const dir = tempDir();
+  const dbPath = createStore(dir, { events: [{ session_id: 's1', credits: 1 }] });
+  const now = Date.now();
+  const old = Date.parse('2020-01-15T12:00:00.000Z');
+  const req = (/** @type {string} */ id, /** @type {string} */ model, /** @type {string} */ cost, /** @type {number} */ timestamp) => (
+    { requestId: id, timestamp, result: { details: `${model} • ${cost}`, metadata: { resolvedModel: model, promptTokens: 10, outputTokens: 1 } } });
+  /** @type {Array<[string, object[]]>} */
+  const workspaces = [
+    ['one', [req('r1', 'a', '1,000.5 credits', now), req('r2', 'a', '0.9x', now), req('r3', 'b', '2 credits', now)]],
+    ['two', [req('r4', 'c', '1x', old)]],
+  ];
+  for (const [name, requests] of workspaces) {
+    const ws = path.join(dir, 'vscode', 'workspaceStorage', name);
+    fs.mkdirSync(path.join(ws, 'chatSessions'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'workspace.json'), JSON.stringify({ folder: `file:///c%3A/w/${name}` }));
+    fs.writeFileSync(path.join(ws, 'chatSessions', 's.json'), JSON.stringify({ sessionId: name, requests }));
+  }
+  const historyPath = path.join(dir, 'history.db');
+  await buildHistory({ dbPath, copilotDir: dir, outPath: historyPath, vscodeUserDir: path.join(dir, 'vscode') });
+  return { dbPath, historyPath };
+}
+
+/** @param {Record<string, any>} r */
+const chatCost = (r) => [r.credits, r.requestsWithCost, r.requestsWithoutCost];
+
+test('DATA-1: VS Code Chat credits by model, day and workspace, apart from the CLI totals', async () => {
+  const { dbPath, historyPath } = await chatFixture();
+  const d = await getDetails(dbPath, 'all', historyPath);
+  assert.deepEqual(d.errors, []);
+  assert.deepEqual(chatCost(d.vscode.totals), [1002.5, 2, 2]);
+  assert.deepEqual(Object.fromEntries(d.vscode.byModel.map((r) => [r.model, chatCost(r)])), { a: [1000.5, 1, 1], b: [2, 1, 0], c: [null, 0, 1] });
+  assert.deepEqual(d.vscode.daily.map(chatCost), [[1002.5, 2, 1], [null, 0, 1]]);
+  assert.deepEqual(d.vscode.byWorkspace.map(chatCost), [[1002.5, 2, 1], [null, 0, 1]]);
+  assert.deepEqual(chatCost((await getDetails(dbPath, 'today', historyPath)).vscode.totals), [1002.5, 2, 1]);
+  close(d.totals.credits, 1);
+  close((await getSummary(dbPath, historyPath)).monthCredits, 1);
+  assert.deepEqual(chatCost((await getDetails(dbPath, 'all')).vscode.totals), [null, 0, 0], 'no history database');
+});
+
+test('DATA-1: a history database without the credits column still answers every query', async () => {
+  const { dbPath, historyPath } = await chatFixture();
+  const conn = openDb(historyPath);
+  conn.exec('ALTER TABLE vscode_requests DROP COLUMN credits');
+  conn.close();
+  const d = await getDetails(dbPath, 'all', historyPath);
+  assert.deepEqual(d.errors, []);
+  assert.equal(d.vscode.totals.requests, 4);
+  assert.deepEqual(chatCost(d.vscode.totals), [null, 0, 4]);
+  assert.deepEqual(await runQuery(dbPath, 'SELECT COUNT(*) AS n, COUNT(credits) AS c FROM vsc', historyPath), [{ n: 4, c: 0 }]);
+});

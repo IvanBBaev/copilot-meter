@@ -75,3 +75,21 @@ test('real pids: a lock of an exited process is taken over with the default live
   assert.equal(readLock(file)?.pid, process.pid);
   assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.endsWith('.tmp')), []);
 });
+
+test('WIN-13: a renewal retries a busy lock file; when it stays busy, no temp file is left', (t) => {
+  const file = path.join(tempDir(), 'history.lock');
+  acquireLock(file, { staleMs: STALE, pid: 101, now: 1000, isAlive: alive });
+  const rename = fs.renameSync;
+  let left = 3;
+  const m = t.mock.method(fs, 'renameSync', (/** @type {string} */ a, /** @type {string} */ b) => {
+    if (left-- > 0) throw Object.assign(new Error('busy'), { code: left ? 'EPERM' : 'EBUSY' });
+    rename(a, b);
+  });
+  assert.equal(acquireLock(file, { staleMs: STALE, pid: 101, now: 5000, isAlive: alive }), true);
+  assert.equal(readLock(file)?.at, 5000);
+  left = Infinity;
+  assert.equal(acquireLock(file, { staleMs: STALE, pid: 101, now: 9000, isAlive: alive }), false);
+  assert.ok(m.mock.callCount() < 15, 'gives up');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['history.lock']);
+  assert.deepEqual(readLock(file), { pid: 101, at: 5000 }, 'the old lock stays');
+});
