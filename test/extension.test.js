@@ -428,7 +428,7 @@ test('extension wiring', async (t) => {
     warnings.length = 0;
     failWith = new Error('no such column: model');
     await commands['copilotMeter.refresh']();
-    assert.match(lamp('stop').tooltip, /Warning: The usage cannot be read, so Copilot may not be stopped at a limit/);
+    assert.match(lamp('stop').tooltip, /Warning: The usage cannot be read, so Copilot may be blocked until it can be read again/);
     assert.equal(lamp('stop').color.id, 'charts.yellow');
     assert.equal(warnings.filter((w) => /Hard stops are not enforced/.test(w.m)).length, 1);
     failWith = null;

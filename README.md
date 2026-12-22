@@ -129,7 +129,7 @@ keeps them up to date.
 reported as outdated; install it again. Until then:
 
 - On macOS and Linux the bash version takes over and enforces the same limits.
-- On Windows the hook does not run: tool calls are allowed, or refused if `hardStopFailClosed` is on.
+- On Windows the hook does not run: with hard stops on, tool calls are refused, or allowed if `hardStopFailClosed` is off.
 
 **Windows without PowerShell 7**: hard stops and alerts work in Copilot CLI. Local agent sessions in VS
 Code then run only the hard-stop part of the hook. The hook does not see new prompts there, so a Stop
@@ -247,8 +247,9 @@ refused without asking.
 You can pause hard stops for 1, 4 or 24 hours from the status bar menu or the Settings form.
 
 If the hook cannot read the usage data, it logs the failure, warns you at most once an hour, and
-**lets the call through**. The hard-stop lamp says so when the extension cannot read it either. Turn on
-`hardStopFailClosed` to refuse every tool call in that case.
+**refuses the call** until the data can be read again. Pause hard stops to go on working. The hard-stop
+lamp warns when the extension cannot read the data either. Turn off `hardStopFailClosed` to let calls
+through in that case.
 
 > **Hard stops are a guard-rail against runaway cost, not a security control.** The agent being
 > limited runs as your user account and can edit or delete the hook, its settings, its state files and
@@ -334,7 +335,7 @@ path.
 | | `hardStopMonthlyUsd` | 0 | Billing-month limit in dollars, all sessions (0 = off) |
 | | `hardStopAskToContinue` | true | Ask whether to stop or continue instead of refusing outright |
 | | `hardStopRepeatUsd` | 20 | Dollars that continuing adds to the reached limit (0 = rest of the period) |
-| | `hardStopFailClosed` | false | Refuse tool calls when usage cannot be read |
+| | `hardStopFailClosed` | true | Refuse tool calls when usage cannot be read |
 | | `hardStopMaxEffort` | false | Block Copilot CLI sessions running on max reasoning effort |
 | Details view | `defaultDetailsPeriod` | month | Period the view opens with |
 | | `hidePrompts` | false | Show placeholders instead of prompt text and session summaries |

@@ -397,20 +397,20 @@ test('A session override does not apply to another session', (impl) => {
   assert.equal(h.dialogs(), 2);
 });
 
-test('HOOK-6 / D2: unreadable usage allows by default, logs, and denies with fail-closed', async (impl) => {
+test('HOOK-6 / D2: unreadable usage denies by default, logs, and allows with fail-closed off', async (impl) => {
   const h = hookHome({ impl });
   fs.writeFileSync(h.db, 'this is not a database');
-  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1 });
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_FAIL_CLOSED: 0 });
   const open = h.run('preToolUse', { sessionId: SESSION });
   assert.equal(open.stdout, '');
   assert.equal(open.status, 0);
   assert.match(h.log(), /error: usage query failed/);
   assert.match(await eventually(() => h.uiCalls(), /Hard stops are not enforced/), /Hard stops are not enforced/);
 
-  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_FAIL_CLOSED: 1 });
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1 });
   const closed = decision(h.run('preToolUse', { sessionId: SESSION }).stdout);
   assert.equal(closed?.permissionDecision, 'deny');
-  assert.match(closed.permissionDecisionReason, /cannot read Copilot usage/);
+  assert.match(closed.permissionDecisionReason, /cannot read Copilot usage.*pause hard stops/);
 });
 
 test('a missing session store is reported, and fail-closed denies', (impl) => {
@@ -852,7 +852,7 @@ test('system alerts off: unreadable usage leaves a notice at most once an hour, 
 
 test('system alerts off: quotes, backslashes, control and non-ASCII characters in a notice, cut to 300 characters', (impl) => {
   const h = hookHome({ impl });
-  h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_DAY: 1 });
+  h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_FAIL_CLOSED: 0 });
   // The text names the store, so a copilot home with such a name carries the characters into it.
   const names = [unix ? 'a "q" \\ b\tдом 😀' : "a 'q' дом 😀", 'ж'.repeat(120), `x${'ж'.repeat(120)}`, `xx${'😀'.repeat(60)}`];
   for (const name of names) {

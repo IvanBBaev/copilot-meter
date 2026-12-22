@@ -70,15 +70,18 @@ nodeTest('the bash hook opens the database read-only and in safe mode, with a bu
   assert.match(text, /"\$SQLITE" -safe -batch -noheader -list -separator '\|' :memory:/);
 });
 
-test('a corrupt database fails open in both implementations and is logged', () => {
+test('a corrupt database is logged in both implementations and denies, or allows with fail-closed off', () => {
   for (const impl of BASH_OK ? /** @type {const} */ (['node', 'bash']) : /** @type {const} */ (['node'])) {
     const h = hookHome({ impl });
     fs.writeFileSync(h.db, 'not a database');
     h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1 });
-    const r = h.run('preToolUse', { sessionId: SESSION });
-    assert.equal(r.status, 0);
-    assert.equal(r.stdout, '', `allowed (${impl})`);
+    const closed = h.run('preToolUse', { sessionId: SESSION });
+    assert.equal(closed.status, 0);
+    assert.equal(JSON.parse(closed.stdout).permissionDecision, 'deny', `denied (${impl})`);
     assert.match(h.log(), /error: usage query failed: .*not a database/);
+    h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_FAIL_CLOSED: 0 });
+    const open = h.run('preToolUse', { sessionId: SESSION });
+    assert.deepEqual([open.status, open.stdout], [0, ''], `allowed (${impl})`);
   }
 });
 

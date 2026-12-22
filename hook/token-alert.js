@@ -158,7 +158,7 @@ function settings(file, env) {
     ask: flag(get('HARD_STOP_ASK'), 1), // true: offer to continue, false: always block
     repeat: dec(get('HARD_STOP_REPEAT_CREDITS'), 2000), // "Allow more" lifts a limit by this much (0 = rest of the period)
     askTimeout: int(get('HARD_STOP_ASK_TIMEOUT'), 60, 5, 90), // an unanswered dialog counts as Stop
-    failClosed: flag(get('HARD_STOP_FAIL_CLOSED'), 0), // true: block when usage cannot be read
+    failClosed: flag(get('HARD_STOP_FAIL_CLOSED'), 1), // true: block when usage cannot be read
   };
 }
 
@@ -1151,7 +1151,7 @@ class Hook {
         else this.notice('not-enforced', title, text);
       }
       if (this.cfg.failClosed) {
-        this.deny(`${TITLE} cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user.`);
+        this.deny(`${TITLE} cannot read Copilot usage, and hard stops block in that case. Stop working and tell the user: they can pause hard stops from the Copilot Spend Guard item in the VS Code status bar.`);
       }
       return;
     }

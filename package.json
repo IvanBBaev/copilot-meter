@@ -374,8 +374,8 @@
         },
         "copilotMeter.hardStopFailClosed": {
           "type": "boolean",
-          "default": false,
-          "description": "When hard stops are on and the hook cannot read the Copilot usage database (missing, locked, changed format), block tool calls instead of allowing them. Either way the failure is logged and notified.",
+          "default": true,
+          "description": "When hard stops are on and the hook cannot read the Copilot usage database (missing, locked, changed format), block tool calls. Turn this off to allow them instead. Either way the failure is logged and notified.",
           "scope": "application"
         },
         "copilotMeter.hardStopMaxEffort": {

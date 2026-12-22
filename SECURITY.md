@@ -51,7 +51,7 @@ vulnerability. Spending limits set on the GitHub side remain the authoritative c
 
 Two documented behaviours are not vulnerabilities either:
 
-- When the hook cannot read the usage data it allows the tool call, unless `hardStopFailClosed` is on.
+- When the hook cannot read the usage data and `hardStopFailClosed` is off, it allows the tool call.
 - Stopping Local agent sessions in VS Code is experimental, has not been confirmed in a running session, and
   covers tool calls only, not plain text answers.
 

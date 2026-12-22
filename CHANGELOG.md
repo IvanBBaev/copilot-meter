@@ -44,8 +44,8 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
 - The daily and monthly limits also count Copilot CLI sessions that exist only as logs.
 - With several VS Code windows, the dialog moves to another window when the one showing it is closed. It can
   stay visible in a second window after it was answered; the first answer counts.
-- New setting `hardStopFailClosed` (off by default): refuse tool calls when usage cannot be read. In either
-  case you are warned.
+- With hard stops on, tool calls are refused when usage cannot be read. The new setting `hardStopFailClosed`
+  (on by default) turns that off. In either case you are warned.
 - "Copilot" sessions in VS Code run the hook in the same way as Copilot CLI. Hook runs in them have been seen
   on macOS; refusing a tool call there has not been tried yet with this version.
 - Experimental: the hook is written to stop tool calls of Local agent sessions in VS Code too, at the daily and

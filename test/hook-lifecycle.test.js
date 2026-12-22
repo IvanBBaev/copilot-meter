@@ -317,9 +317,11 @@ test('a runtime that is gone: token-alert.sh runs the bash hook instead, which s
   assert.match(h.log(), /hook runtime not found: \/nonexistent\/node; the bash hook runs instead/);
   assert.equal(status(h.home).state, 'outdated');
 
-  // Unreadable usage: allowed, or denied with fail-closed (first line wins, CRLF line ends).
+  // Unreadable usage: denied, or allowed with fail-closed off (first line wins, CRLF line ends).
   fs.writeFileSync(h.db, 'not a database');
   h.expireCache();
+  assert.equal(JSON.parse(h.run('preToolUse', { sessionId: 'sess-gone-1' }).stdout).permissionDecision, 'deny');
+  h.config({ HARD_STOP: 1, HARD_STOP_FAIL_CLOSED: 0 });
   assert.equal(h.run('preToolUse', { sessionId: 'sess-gone-1' }).stdout, '');
   fs.writeFileSync(path.join(h.hookDir, 'config.env'), 'TOKEN_ALERT_HARD_STOP=1\r\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\r\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=0\r\n');
   assert.equal(JSON.parse(h.run('preToolUse', { sessionId: 'sess-gone-1' }).stdout).permissionDecision, 'deny');
@@ -786,6 +788,7 @@ test('WIN-2: on Windows, the registered commands run, allows without a runtime a
     const cases = [
       ['TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\n', true],
       ['TOKEN_ALERT_HARD_STOP=1\r\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\r\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=0\r\n', true],
+      ['TOKEN_ALERT_HARD_STOP=1\n', true],
       ['TOKEN_ALERT_HARD_STOP=0\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\n', false],
       ['TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=0\n', false],
       [`TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=${now + 3600}\nTOKEN_ALERT_HARD_STOP_FAIL_CLOSED=1\n`, false],
@@ -1165,11 +1168,12 @@ test('a recorded runtime that fails to start: token-alert.sh exits 0 and runs th
   assert.match(s.reason, /failed to run the hook .* the bash version ran instead/);
   assert.equal(h.log().match(/hook runtime failed/g)?.length, 1, 'logged once an hour');
 
-  // Unreadable usage: allowed; denied only with fail-closed.
+  // Unreadable usage: denied; allowed only with fail-closed off.
   fs.writeFileSync(h.db, 'not a database');
+  h.config({ HARD_STOP: 1, HARD_STOP_FAIL_CLOSED: 0 });
   h.expireCache();
   assert.deepEqual([h.run('preToolUse', { sessionId: 'sess-fail-1' }).status, h.run('preToolUse', { sessionId: 'sess-fail-1' }).stdout], [0, '']);
-  h.config({ HARD_STOP: 1, HARD_STOP_FAIL_CLOSED: 1 });
+  h.config({ HARD_STOP: 1 });
   h.expireCache();
   const closed = h.run('preToolUse', { sessionId: 'sess-fail-1' });
   assert.equal(closed.status, 0);

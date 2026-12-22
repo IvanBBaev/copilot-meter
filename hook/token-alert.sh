@@ -193,7 +193,7 @@ HARD_PAUSED_UNTIL="${TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL:-}";     int HARD_PAUSED
 HARD_ASK="${TOKEN_ALERT_HARD_STOP_ASK:-}";                       flag HARD_ASK 1           # 1: offer to continue, 0: always block
 HARD_REPEAT="${TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS:-}";         dec HARD_REPEAT 2000      # "Allow more" lifts a limit by this many credits (0 = for the rest of the period)
 HARD_ASK_TIMEOUT="${TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT:-}";       int HARD_ASK_TIMEOUT 60 5 90  # unanswered dialog counts as Stop
-HARD_FAIL_CLOSED="${TOKEN_ALERT_HARD_STOP_FAIL_CLOSED:-}";       flag HARD_FAIL_CLOSED 0   # 1: block when usage cannot be read
+HARD_FAIL_CLOSED="${TOKEN_ALERT_HARD_STOP_FAIL_CLOSED:-}";       flag HARD_FAIL_CLOSED 1   # 1: block when usage cannot be read
 HARD_CACHE_SEC=15          # preToolUse runs before every tool call
 HOOK_BUDGET_SEC=110        # preToolUse timeoutSec in the registration is 120
 AGENT_LOOKUP_ROWS=20000    # a sub-agent without a map file is looked up in this many recent rows
@@ -656,7 +656,7 @@ usage_failed() {
       else notice not-enforced "$TITLE cannot read usage" "$text"; fi
     fi
     if [ "$HARD_FAIL_CLOSED" = 1 ]; then
-      emit_deny "$TITLE cannot read Copilot usage, and hard stops are set to block in that case. Stop working and tell the user."
+      emit_deny "$TITLE cannot read Copilot usage, and hard stops block in that case. Stop working and tell the user: they can pause hard stops from the Copilot Spend Guard item in the VS Code status bar."
     fi
     exit 0
   fi

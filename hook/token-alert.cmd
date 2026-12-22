@@ -7,8 +7,8 @@ rem
 rem Copilot CLI denies a preToolUse call whose hook cannot start or exits non-zero. This file runs
 rem token-alert.js with the runtime in TOKEN_ALERT_RUNTIME (set by the registration; not an argument,
 rem so cmd.exe never parses that path) and always exits 0. When the runtime is gone or fails, the
-rem call is allowed, or denied when config.env turns on hard stops with "fail closed" and they are
-rem not paused: the rule of token-alert.sh when usage cannot be read.
+rem call is denied when config.env turns on hard stops, unless "fail closed" is off or they are
+rem paused, and allowed otherwise: the rule of token-alert.sh when usage cannot be read.
 rem
 rem state\runtime-missing and state\runtime-failed tell hook-status about it by their file time.
 
@@ -57,7 +57,7 @@ for /f "tokens=1,* delims==" %%A in ('set TOKEN_ALERT_HARD_STOP 2^>nul') do (
   if /i "%%A"=="TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL" if not defined HOOK_PAUSED set "HOOK_PAUSED=%%B"
 )
 if not "%HOOK_STOP%"=="1" exit /b 0
-if not "%HOOK_CLOSED%"=="1" exit /b 0
+if "%HOOK_CLOSED%"=="0" exit /b 0
 if not defined HOOK_PAUSED goto deny
 if "%HOOK_PAUSED%"=="0" goto deny
 rem cmd.exe has no epoch clock. Exit code 10: the pause has not ended yet.
