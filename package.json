@@ -49,6 +49,12 @@
   "extensionKind": [
     "ui"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
   "main": "./extension.js",
   "bin": {
     "copilot-meter": "bin/cli.js"
