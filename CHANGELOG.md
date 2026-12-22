@@ -16,6 +16,7 @@ dates are those of the first commit.
   removed; `install-hook --bash` installs the bash hook. It reads usage with `node:sqlite` (Node.js
   22.13+, bound parameters) or `/usr/bin/sqlite3 -safe -readonly`. The extension keeps installing
   the bash hook, but its update keeps an existing Node.js install. Hook version 4.
+- **Copilot Meter: Analyse a Session** (`copilotMeter.showSession`): prompt timeline with cost per turn, context growth and compactions, cost per sub-agent run and type, cache rebuilds after idle gaps, and tools with estimated cost (`analytics.js`, `session-view.js`).
 
 ### Changed
 

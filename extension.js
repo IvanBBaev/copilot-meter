@@ -19,6 +19,7 @@ const { usd, tokens, highestLevel, MONTH_LEVELS, DAY_LEVELS } = require('./forma
 const status = require('./status');
 const { readOverrides } = require('./hook-state');
 const view = require('./view');
+const { createSessionCommand } = require('./session-view');
 
 /** @typedef {import('./usage').Period} Period */
 
@@ -624,6 +625,8 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.installHook', installHookCommand),
     vscode.commands.registerCommand('copilotMeter.removeHook', removeHookCommand),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
+    // Optional argument: a session id (string or { sessionId }); without one a quick pick opens.
+    vscode.commands.registerCommand('copilotMeter.showSession', createSessionCommand({ vscode, getConfig: () => cfg, getHistoryPath: history, logError })),
     vscode.commands.registerCommand('copilotMeter.showLog', () => log.show(true)),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
