@@ -682,18 +682,6 @@ test('system alerts off: an "ask off" hard stop still denies and leaves one noti
   assert.equal(h.calls().length, 0);
 });
 
-test('system alerts off: the hard-stop question is still asked and its answer holds', async (impl) => {
-  for (const [answer, denied] of /** @type {[string, boolean][]} */ ([[ALLOW, false], [STOP, true]])) {
-    const h = hookHome({ impl });
-    h.addUsage(SESSION, 500);
-    h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_SESSION: 100 });
-    const d = decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: answer }).stdout);
-    assert.equal(d?.permissionDecision === 'deny', denied);
-    assert.equal(h.dialogs(), 1);
-    assert.equal(stateName(h, 'vscode-notice-'), '');
-  }
-});
-
 test('system alerts off: unreadable usage leaves a notice at most once an hour, also with fail-closed', async (impl) => {
   for (const failClosed of [0, 1]) {
     const h = hookHome({ impl });
@@ -751,4 +739,463 @@ test('system alerts off: the popup command prints the summary instead', async (i
   assert.match(r.stdout, /^Month: {3}5 \/ 1,900 credits/m);
   await settle();
   assert.equal(h.calls().length, 0);
+});
+
+// ---------------------------------------------------------------------------------------------
+// The hard-stop question inside VS Code (TOKEN_ALERT_SYSTEM_ALERTS=0)
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+/** A hook home over its session limit, with the question in VS Code. */
+function vscodeHome(/** @type {'bash'|'node'} */ impl, /** @type {Record<string, string|number>} */ config = {}) {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_REPEAT_CREDITS: 50, HARD_STOP_ASK_TIMEOUT: 60, ...config });
+  fs.mkdirSync(h.state, { recursive: true });
+  alive(h);
+  return h;
+}
+const alive = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string|number} */ value = nowSec()) => fs.writeFileSync(path.join(h.state, 'vscode-alive'), `${value}\n`);
+const asks = (/** @type {ReturnType<typeof hookHome>} */ h) => fs.readdirSync(h.state).filter((f) => /^vscode-ask-.*\.json$/.test(f));
+/** Waits for `n` open questions and returns them. */
+async function questions(/** @type {ReturnType<typeof hookHome>} */ h, n = 1) {
+  await waitFor(() => asks(h).length >= n, 'the question in VS Code');
+  return asks(h).map((f) => JSON.parse(fs.readFileSync(path.join(h.state, f), 'utf8')));
+}
+/** Writes an answer file as VS Code does: temp file, then rename. */
+function answer(/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string} */ id, /** @type {unknown} */ body) {
+  const f = path.join(h.state, `vscode-answer-${id}.json`);
+  fs.writeFileSync(`${f}.t`, typeof body === 'string' ? body : JSON.stringify(body));
+  fs.renameSync(`${f}.t`, f);
+}
+/** No question or answer file is left, and no system dialog was opened. */
+function assertClean(/** @type {ReturnType<typeof hookHome>} */ h) {
+  assert.deepEqual(fs.readdirSync(h.state).filter((f) => /^vscode-(ask|answer)-|\.lock$/.test(f)), []);
+  assert.equal(h.calls().length, 0);
+}
+const stopped = (/** @type {ReturnType<typeof hookHome>} */ h) => h.stateFile(`stopped-${SESSION}`) !== null;
+
+test('VS Code question: contents, and Allow lifts the limit by the step', async (impl) => {
+  const h = vscodeHome(impl);
+  const run = h.start('preToolUse', { sessionId: SESSION, toolArgs: { command: 'SECRET-PROMPT' } });
+  const [q] = await questions(h);
+  assert.deepEqual(Object.keys(q), ['id', 'at', 'expires', 'text', 'allow']);
+  assert.match(q.id, /^[A-Za-z0-9-]{16,64}$/);
+  assert.equal(asks(h)[0], `vscode-ask-${q.id}.json`);
+  assert.ok(Number.isInteger(q.at) && Math.abs(nowSec() - q.at) < 10);
+  assert.equal(q.expires, q.at + 60);
+  assert.equal(q.text, 'This session has used 500 AI credits ($5.00). Limit: 100 ($1.00). Session $5.00 · today $5.00 · month $5.00.');
+  assert.equal(q.allow, 'Allow $0.50 more in this session');
+  answer(h, q.id, { id: q.id, answer: 'allow' });
+  const r = await run.done;
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.equal(h.stateFile(`allow-session-${SESSION}`), '550.00\n');
+  assertClean(h);
+});
+
+test('VS Code question: Stop denies and holds until the next prompt', async (impl) => {
+  const h = vscodeHome(impl);
+  const run = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  answer(h, q.id, { answer: 'stop', id: q.id });
+  assert.match(decision((await run.done).stdout).permissionDecisionReason, /The user chose Stop/);
+  assert.ok(stopped(h));
+  h.expireCache();
+  assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
+  assertClean(h);
+});
+
+test('VS Code question: no answer, and answers that are not valid, end as Stop when it expires', async (impl) => {
+  /** @type {Record<string, (h: ReturnType<typeof hookHome>, id: string) => void>} */
+  const cases = {
+    'no answer': () => {},
+    'not JSON': (h, id) => answer(h, id, 'allow'),
+    'wrong id': (h, id) => answer(h, id, { id: `${id}0`, answer: 'allow' }),
+    'no id': (h, id) => answer(h, id, { answer: 'allow' }),
+    'other value': (h, id) => answer(h, id, { id, answer: 'Allow' }),
+    'not a string': (h, id) => answer(h, id, { id, answer: ['allow'] }),
+    'an array': (h, id) => answer(h, id, [{ id, answer: 'allow' }]),
+    'too large': (h, id) => answer(h, id, { id, answer: 'allow', pad: 'x'.repeat(5000) }),
+    'SQL': (h, id) => answer(h, id, `{"id":"${id}","answer":"x'), ('allow"}`),
+    'a folder': (h, id) => fs.mkdirSync(path.join(h.state, `vscode-answer-${id}.json`)),
+  };
+  if (unix) {
+    cases['a symlink'] = (h, id) => {
+      const target = path.join(h.home, 'answer.json');
+      fs.writeFileSync(target, JSON.stringify({ id, answer: 'allow' }));
+      fs.symlinkSync(target, path.join(h.state, `vscode-answer-${id}.json`));
+    };
+  }
+  await Promise.all(Object.entries(cases).map(async ([name, write]) => {
+    const h = vscodeHome(impl, { HARD_STOP_ASK_TIMEOUT: 5 });
+    const run = h.start('preToolUse', { sessionId: SESSION });
+    const [q] = await questions(h);
+    write(h, q.id);
+    const r = await run.done;
+    assert.equal(r.status, 0, name);
+    assert.ok(Date.now() / 1000 >= q.expires, `${name}: waits until it expires`);
+    assert.match(decision(r.stdout)?.permissionDecisionReason || '', /The user chose Stop/, name);
+    assert.ok(stopped(h), name);
+    assertClean(h);
+    if (name === 'a symlink') assert.ok(fs.existsSync(path.join(h.home, 'answer.json')), 'the target is not removed');
+  }));
+});
+
+test('VS Code question: a valid answer that replaces a malformed one counts', async (impl) => {
+  const h = vscodeHome(impl);
+  const run = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  answer(h, q.id, '{"id":');
+  await new Promise((r) => setTimeout(r, 700));
+  answer(h, q.id, { id: q.id, answer: 'allow' });
+  assert.equal((await run.done).stdout, '');
+});
+
+test('VS Code not open: denied at once without a question or a recorded Stop', async (impl) => {
+  /** @type {Record<string, (h: ReturnType<typeof hookHome>) => void>} */
+  const cases = {
+    missing: (h) => fs.rmSync(path.join(h.state, 'vscode-alive')),
+    malformed: (h) => alive(h, 'yes'),
+    empty: (h) => fs.writeFileSync(path.join(h.state, 'vscode-alive'), ''),
+    stale: (h) => alive(h, nowSec() - 40),
+    future: (h) => alive(h, nowSec() + 60),
+  };
+  if (unix) {
+    cases['a symlink'] = (h) => {
+      const f = path.join(h.state, 'vscode-alive');
+      fs.renameSync(f, path.join(h.home, 'alive'));
+      fs.symlinkSync(path.join(h.home, 'alive'), f);
+    };
+  }
+  for (const [name, breakIt] of Object.entries(cases)) {
+    const h = vscodeHome(impl);
+    breakIt(h);
+    const started = Date.now();
+    const r = h.run('preToolUse', { sessionId: SESSION });
+    assert.ok(Date.now() - started < 4000, `${name}: no wait`);
+    const d = decision(r.stdout);
+    assert.equal(d?.permissionDecision, 'deny', name);
+    assert.match(d.permissionDecisionReason, /VS Code is not open.*open VS Code to allow more/, name);
+    assert.doesNotMatch(d.permissionDecisionReason, /user chose/);
+    assert.equal(stopped(h), false, name);
+    assert.ok(readNotice(h, 'hard-stop'), 'a notice for when VS Code opens');
+    assertClean(h);
+  }
+  // A clock a few seconds apart is fine, and the question comes once VS Code is open.
+  const h = vscodeHome(impl);
+  alive(h, nowSec() + 3);
+  const run = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  answer(h, q.id, { id: q.id, answer: 'allow' });
+  assert.equal((await run.done).stdout, '');
+});
+
+test('VS Code question: VS Code that closes meanwhile ends the wait, without a recorded Stop', async (impl) => {
+  for (const close of [(/** @type {ReturnType<typeof hookHome>} */ h) => alive(h, nowSec() - 31), (/** @type {ReturnType<typeof hookHome>} */ h) => fs.rmSync(path.join(h.state, 'vscode-alive'))]) {
+    const h = vscodeHome(impl);
+    const run = h.start('preToolUse', { sessionId: SESSION });
+    await questions(h);
+    const started = Date.now();
+    close(h);
+    const d = decision((await run.done).stdout);
+    assert.ok(Date.now() - started < 6000);
+    assert.match(d?.permissionDecisionReason || '', /VS Code is not open/);
+    assert.equal(stopped(h), false);
+    assertClean(h);
+  }
+});
+
+test('VS Code question: SIGTERM while waiting is Stop and removes the files', { skip: !unix && 'no POSIX signals on Windows' }, async (impl) => {
+  const h = vscodeHome(impl);
+  const run = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  answer(h, q.id, '{}');
+  run.child.kill('SIGTERM');
+  const r = await run.done;
+  assert.equal(r.status, 0);
+  assert.equal(decision(r.stdout)?.permissionDecision, 'deny');
+  assert.ok(stopped(h));
+  assertClean(h);
+});
+
+test('VS Code question: two sessions ask at once, each gets its own answer', async (impl) => {
+  const h = vscodeHome(impl);
+  h.addUsage('sess-other', 700);
+  const a = h.start('preToolUse', { sessionId: SESSION });
+  const b = h.start('preToolUse', { sessionId: 'sess-other' });
+  const qs = await questions(h, 2);
+  assert.notEqual(qs[0].id, qs[1].id);
+  for (const q of qs) answer(h, q.id, { id: q.id, answer: q.text.includes('used 700') ? 'allow' : 'stop' });
+  assert.equal(decision((await a.done).stdout)?.permissionDecision, 'deny');
+  assert.equal((await b.done).stdout, '');
+  assertClean(h);
+});
+
+test('VS Code question: a limit shared by two sessions is asked once', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_DAY: 100 });
+  const a = h.start('preToolUse', { sessionId: SESSION });
+  const [q] = await questions(h);
+  const b = h.start('preToolUse', { sessionId: 'sess-other' });
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.equal(asks(h).length, 1);
+  answer(h, q.id, { id: q.id, answer: 'allow' });
+  assert.deepEqual([(await a.done).stdout, (await b.done).stdout], ['', '']);
+  assertClean(h);
+});
+
+test('VS Code question: files of killed hooks are removed, those of a running hook stay', async (impl) => {
+  const h = vscodeHome(impl);
+  const old = new Date(Date.now() - 200000);
+  for (const f of ['vscode-ask-dead0000dead0000.json', 'vscode-answer-dead0000dead0000.json']) {
+    fs.writeFileSync(path.join(h.state, f), '{}');
+    fs.utimesSync(path.join(h.state, f), old, old);
+  }
+  fs.writeFileSync(path.join(h.state, 'vscode-ask-live0000live0000.json'), '{}');
+  const run = h.start('preToolUse', { sessionId: SESSION });
+  const own = () => asks(h).find((f) => !/dead0000|live0000/.test(f)) || '';
+  await waitFor(() => own() !== '', 'the question in VS Code');
+  const mine = own();
+  const { id } = JSON.parse(fs.readFileSync(path.join(h.state, mine), 'utf8'));
+  answer(h, id, { id, answer: 'stop' });
+  await run.done;
+  assert.deepEqual(fs.readdirSync(h.state).filter((f) => /^vscode-(ask|answer)-/.test(f)), ['vscode-ask-live0000live0000.json']);
+});
+
+test('system alerts on: the system dialog asks, whether VS Code is open or not', (impl) => {
+  const h = vscodeHome(impl, { SYSTEM_ALERTS: 1 });
+  assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '');
+  assert.equal(h.dialogs(), 1);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Copilot Chat credits (TOKEN_ALERT_CHAT_*)
+
+/** YYYYMMDD of a local date. */
+const ymd = (/** @type {Date} */ d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+const dayAt = (/** @type {number} */ delta) => {
+  const d = new Date();
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + delta);
+};
+const amounts = (/** @type {string} */ report) => [/^Today: +([\d,]+) credits/m.exec(report)?.[1], /^Month: +([\d,]+) \//m.exec(report)?.[1]];
+
+test('chat credits count toward the day and month limits and are shown in the reason', (impl) => {
+  for (const [scope, re] of /** @type {[string, RegExp][]} */ ([['DAY', /Today's usage is 120 AI credits \(\$1\.20\)\. Limit: 100/], ['MONTH', /This month's usage is 340 AI credits \(\$3\.40\)\. Limit: 100/]])) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 90);
+    h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 100, [`HARD_STOP_${scope}`]: 100, CHAT_DAY: 30.25, CHAT_MONTH: 250.25, CHAT_DATE: ymd(dayAt(0)) });
+    const reason = decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecisionReason || '';
+    assert.match(reason, re, 'the session limit is not affected');
+  }
+});
+
+test('chat credits count toward the alert levels', async (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 1);
+  h.config({ MONTHLY_BUDGET: 1000, CHAT_DAY: 0, CHAT_MONTH: 760, CHAT_DATE: ymd(dayAt(0)) });
+  h.run('agentStop', { sessionId: SESSION });
+  assert.match(await eventually(() => h.uiCalls(), /75% of monthly/), /75% of monthly[\s\S]*Month: {3}761 \/ 1,000/);
+});
+
+test('chat credits: the day only today, the month only in this billing cycle and not in the future', (impl) => {
+  const today = new Date();
+  // Cycle start days that make today, yesterday or tomorrow a cycle's first day (1 to 28 only).
+  const cases = /** @type {[number, Date, string, string][]} */ ([
+    [1, dayAt(0), '15', '105'],
+    [1, dayAt(1), '5', '5'],
+    [1, new Date(today.getFullYear(), today.getMonth(), 1), today.getDate() === 1 ? '15' : '5', '105'],
+    [1, new Date(today.getFullYear(), today.getMonth(), 0), '5', '5'],
+    [1, new Date(today.getFullYear() - 1, today.getMonth(), today.getDate()), '5', '5'],
+  ]);
+  const y = dayAt(-1);
+  if (today.getDate() <= 28) cases.push([today.getDate(), dayAt(0), '15', '105'], [today.getDate(), y, '5', '5']);
+  if (y.getDate() <= 28) cases.push([y.getDate(), y, '5', '105'], [y.getDate(), dayAt(-2), '5', '5']);
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 5);
+  for (const [start, date, day, month] of cases) {
+    h.config({ CYCLE_START_DAY: start, CHAT_DAY: 10, CHAT_MONTH: 100, CHAT_DATE: ymd(date) });
+    assert.deepEqual(amounts(h.run('report').stdout), [day, month], `cycle day ${start}, written ${ymd(date)}`);
+  }
+});
+
+test('chat credits: missing and invalid values count as 0', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 5);
+  const date = ymd(dayAt(0));
+  for (const v of /** @type {Record<string, string>[]} */ ([
+    { CHAT_DAY: '10', CHAT_MONTH: '100' },
+    { CHAT_DAY: '10', CHAT_MONTH: '100', CHAT_DATE: `${date}0` },
+    { CHAT_DAY: '10', CHAT_MONTH: '100', CHAT_DATE: `${date}.0` },
+    { CHAT_DAY: '10', CHAT_MONTH: '100', CHAT_DATE: `${date.slice(0, 6)}00` },
+    { CHAT_DAY: '10', CHAT_MONTH: '100', CHAT_DATE: '20260231' },
+    { CHAT_DAY: '-10', CHAT_MONTH: '1e3', CHAT_DATE: date },
+    { CHAT_DAY: '10;1', CHAT_MONTH: '1234567890123456', CHAT_DATE: date },
+    { CHAT_DAY: '0x10', CHAT_MONTH: '1.0000000001', CHAT_DATE: date },
+  ])) {
+    h.config(v);
+    assert.deepEqual(amounts(h.run('report').stdout), ['5', '5'], JSON.stringify(v));
+    // The same values from the environment, where nothing filters them first.
+    h.config({});
+    const env = Object.fromEntries(Object.entries(v).map(([k, x]) => [`TOKEN_ALERT_${k}`, x]));
+    assert.deepEqual(amounts(h.run('report', {}, env).stdout), ['5', '5'], `environment ${JSON.stringify(v)}`);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// VS Code Chat as the host. Payloads as VS Code 1.151.1 builds them ([ChatHookService]): snake_case
+// names, hook_event_name, no sessionId.
+
+const CHAT = '3f0c1a52-6a7e-4c1b-9d57-0c9a5b1f2e11';
+/** @param {string} name @param {object} [extra] */
+const chatPayload = (name, extra = {}) => ({
+  timestamp: new Date().toISOString(), hook_event_name: name, session_id: CHAT, transcript_path: `/tmp/ws/transcripts/${CHAT}.jsonl`, ...extra,
+});
+const chatTool = (/** @type {object} */ extra = {}) => chatPayload('PreToolUse', { tool_name: 'run_in_terminal', tool_input: { command: 'ls', sessionId: SESSION }, tool_use_id: 'call_1', ...extra });
+
+/** What VS Code Chat does with a hook result (its rules, reduced to what the hook can trigger). */
+function chatReads(/** @type {{ status: number|null, stdout: string }} */ r) {
+  if (r.status === 2) return 'blocked by exit code';
+  if (r.status !== 0) return 'warning';
+  if (!r.stdout) return 'allow';
+  const o = JSON.parse(r.stdout);
+  if (o.stopReason !== undefined || o.continue === false) return 'chat aborted';
+  const h = o.hookSpecificOutput;
+  if (!h || (h.hookEventName && h.hookEventName !== 'PreToolUse')) return 'allow';
+  return h.permissionDecision === 'deny' ? `deny: ${h.permissionDecisionReason}` : 'allow';
+}
+
+test('chat: the day and month limits deny in the form each host reads', (impl) => {
+  for (const scope of ['DAY', 'MONTH']) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 80);
+    h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, [`HARD_STOP_${scope}`]: 100, CHAT_DAY: 30, CHAT_MONTH: 30, CHAT_DATE: ymd(dayAt(0)) });
+    const r = h.run('preToolUse', chatTool());
+    assert.match(chatReads(r), /^deny: Copilot Spend Guard hard stop: .* usage is 110 AI credits \(\$1\.10\)\. Limit: 100/);
+    const o = JSON.parse(r.stdout);
+    assert.deepEqual(o.hookSpecificOutput, { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: o.permissionDecisionReason });
+    assert.equal(o.permissionDecision, 'deny');
+    assert.equal(chatReads(h.run('preToolUse', chatTool())), `deny: ${o.permissionDecisionReason}`, 'from the decision cache too');
+    // Copilot CLI's own output is unchanged.
+    assert.deepEqual(Object.keys(JSON.parse(h.run('preToolUse', { sessionId: SESSION }).stdout)), ['permissionDecision', 'permissionDecisionReason']);
+  }
+});
+
+test('chat: below the limits the call is allowed without output', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 50);
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_DAY: 100, HARD_STOP_FAIL_CLOSED: 1 });
+  const r = h.run('preToolUse', chatTool());
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+});
+
+test('chat: a session is never measured against a Copilot CLI session, and that is logged once', (impl) => {
+  const h = hookHome({ impl });
+  h.addSession(SESSION, '/work/repo');
+  h.addUsage(SESSION, 500, { effort: 'max' });
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 100, HARD_STOP_MAX_EFFORT: 1, HARD_STOP_FAIL_CLOSED: 1 });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(h.run('preToolUse', chatTool({ cwd: '/work/repo' })).stdout, '');
+    h.expireCache();
+  }
+  assert.equal(h.log().match(/the session and max-effort limit cannot be checked for chat/g)?.length, 1);
+  assert.doesNotMatch(h.log(), /measured against|error:/);
+  assert.equal(h.stateFile('last-error'), null, 'not a health problem');
+});
+
+test('chat: a payload in this form from a session in the store is Copilot CLI\'s and keeps its session limit', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 100 });
+  assert.match(chatReads(h.run('preToolUse', chatTool({ session_id: SESSION }))), /^deny: .*This session has used 500/);
+});
+
+test('chat: without a Copilot CLI store the chat credits alone are compared; an unreadable store still fails closed', (impl) => {
+  const h = hookHome({ impl });
+  fs.rmSync(h.db);
+  const base = { HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_DAY: 100, HARD_STOP_FAIL_CLOSED: 1, CHAT_MONTH: 50, CHAT_DATE: ymd(dayAt(0)) };
+  h.config({ ...base, CHAT_DAY: 50 });
+  assert.equal(h.run('preToolUse', chatTool()).stdout, '');
+  assert.equal(h.stateFile('last-error'), null);
+  h.config({ ...base, CHAT_DAY: 150.5 });
+  h.expireCache();
+  assert.match(chatReads(h.run('preToolUse', chatTool())), /^deny: .*Today's usage is 150 AI credits/);
+  assert.equal(fs.existsSync(h.db), false, 'no store is created');
+  // Copilot CLI's own call without a store is a failure, as before.
+  assert.match(h.run('preToolUse', { sessionId: SESSION }).stdout, /cannot read Copilot usage/);
+  fs.writeFileSync(h.db, 'garbage');
+  h.expireCache();
+  assert.match(chatReads(h.run('preToolUse', chatTool())), /^deny: .*cannot read Copilot usage/);
+});
+
+test('chat: an unreadable payload is denied in both forms when a limit applies', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_DAY: 100 });
+  assert.match(chatReads(h.run('preToolUse', 'not json')), /^deny: /);
+});
+
+test('chat: no other event prints anything or fails, also when usage cannot be read', async (impl) => {
+  const events = /** @type {[string, object][]} */ ([
+    ['agentStop', chatPayload('Stop', { stop_hook_active: false })],
+    ['subagentStart', chatPayload('SubagentStart', { agent_id: 'call_2', agent_type: 'default' })],
+    ['subagentStop', chatPayload('SubagentStop', { agent_id: 'call_2', agent_type: 'default', stop_hook_active: false })],
+    ['userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'hi' })],
+    ['postToolUse', chatPayload('PostToolUse', { tool_name: 'x', tool_input: {}, tool_response: 'y', tool_use_id: 'call_1' })],
+    ['sessionEnd', chatPayload('SessionEnd')],
+  ]);
+  for (const broken of [false, true]) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 1000);
+    if (broken) fs.writeFileSync(h.db, 'garbage');
+    h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_ASK: 0, HARD_STOP_FAIL_CLOSED: 1, THROTTLE_SEC: 0 });
+    for (const [event, payload] of events) {
+      const r = h.run(event, payload);
+      assert.deepEqual([r.status, r.stdout], [0, ''], `${event} ${broken}`);
+    }
+    if (!broken) {
+      const text = await eventually(() => h.uiCalls(), /50% of monthly/);
+      assert.match(text, /50% of monthly/);
+      assert.doesNotMatch(text, /session cost|Session:/, 'no session numbers for a chat');
+    }
+  }
+});
+
+test('chat: the question in VS Code works, with Stop and Allow kept per chat session', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_DAY: 100 });
+  let run = h.start('preToolUse', chatTool());
+  let [q] = await questions(h);
+  assert.equal(q.text, "Today's usage is 500 AI credits ($5.00). Limit: 100 ($1.00). Today $5.00 · month $5.00.");
+  assert.match(fs.readFileSync(path.join(h.state, 'ask-day.lock', 'owner'), 'utf8'), new RegExp(` ${CHAT}\n$`));
+  answer(h, q.id, { id: q.id, answer: 'stop' });
+  assert.match(chatReads(await run.done), /^deny: .*The user chose Stop/);
+  assert.notEqual(h.stateFile(`stopped-${CHAT}`), null);
+  assert.equal(stopped(h), false, 'the CLI session is not stopped');
+  h.expireCache();
+  assert.match(chatReads(h.run('preToolUse', chatTool())), /The user chose Stop/);
+  h.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'go on' }));
+  run = h.start('preToolUse', chatTool());
+  [q] = await questions(h);
+  answer(h, q.id, { id: q.id, answer: 'allow' });
+  assert.equal((await run.done).stdout, '');
+  assert.match(String(h.stateFile('allow-day')), /\|550\.00\n$/);
+  assertClean(h);
+});
+
+test('chat: a tool call without a session id is limited too, and a prompt lifts its Stop', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_DAY: 100 });
+  const run = h.start('preToolUse', chatTool({ session_id: undefined }));
+  const [q] = await questions(h);
+  answer(h, q.id, { id: q.id, answer: 'stop' });
+  await run.done;
+  assert.notEqual(h.stateFile('stopped-none'), null);
+  assert.equal(h.stateFile('last-error'), null);
+  h.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { session_id: undefined, prompt: 'go on' }));
+  assert.equal(h.stateFile('stopped-none'), null);
+});
+
+test('chat: SIGTERM (VS Code\'s timeout or cancel) while asking is a deny with exit 0', { skip: !unix && 'no POSIX signals on Windows' }, async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_DAY: 100 });
+  const run = h.start('preToolUse', chatTool());
+  await questions(h);
+  run.child.kill('SIGTERM');
+  assert.match(chatReads(await run.done), /^deny: /);
+  assertClean(h);
 });

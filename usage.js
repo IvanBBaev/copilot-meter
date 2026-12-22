@@ -291,8 +291,41 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {number} hourCredits Last 60 minutes (burn rate per hour).
  * @property {number} monthCalls
  * @property {number} dayCalls
+ * @property {number} [chatMonthCredits] Recorded cost of VS Code Chat requests over the same time as monthCredits, which
+ *   does not include it. 0 when none is recorded or there is no usable history database. getSummary sets all four.
+ * @property {number} [chatWeekCredits]
+ * @property {number} [chatDayCredits]
+ * @property {number} [chatHourCredits]
  * @property {LastSession|null} lastSession
  */
+
+const NO_CHAT_CREDITS = { chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0 };
+
+/**
+ * Recorded VS Code Chat credits per time window of the summary. A chat session whose id is also a
+ * CLI session, in the store or imported from its events.jsonl, is left out: its cost is in the CLI
+ * figures. A history database that fails here costs only these figures.
+ * @param {any} conn A connection with the history database attached.
+ * @param {string} bounds The common table expression b (m, w, d, h) with the window starts.
+ */
+function chatCredits(conn, bounds) {
+  try {
+    const c = conn.prepare(`WITH ${bounds}
+      SELECT
+        COALESCE(SUM(CASE WHEN v.created_at >= b.m THEN v.credits END), 0) AS chatMonthCredits,
+        COALESCE(SUM(CASE WHEN v.created_at >= b.w THEN v.credits END), 0) AS chatWeekCredits,
+        COALESCE(SUM(CASE WHEN v.created_at >= b.d THEN v.credits END), 0) AS chatDayCredits,
+        COALESCE(SUM(CASE WHEN v.created_at >= b.h THEN v.credits END), 0) AS chatHourCredits
+      FROM b CROSS JOIN vsc v
+      WHERE v.created_at >= min(b.m, b.w) AND v.credits IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM main.sessions s WHERE s.id = v.session_id)
+        AND NOT EXISTS (SELECT 1 FROM main.assistant_usage_events e WHERE e.session_id = v.session_id)
+        AND NOT EXISTS (SELECT 1 FROM h.extra_usage x WHERE x.session_id = v.session_id)`).get();
+    return { ...NO_CHAT_CREDITS, ...c };
+  } catch {
+    return NO_CHAT_CREDITS;
+  }
+}
 
 /**
  * getSummary on the calling thread (the worker's entry point).
@@ -303,11 +336,13 @@ function runQuery(dbPath, sql, historyPath) {
  */
 function summarySync(dbPath, historyPath = '', opts = {}) {
   const now = new Date();
-  return withStore(dbPath, historyPath || '', (conn) => {
-    const t = /** @type {Record<string, any>} */ (conn.prepare(`WITH b AS (
+  // Shared by the CLI and the chat figures, so that both cover exactly the same time.
+  const bounds = `b AS (
         SELECT ${sinceExpr('month', opts.cycleStartDay, now)} AS m, ${sinceExpr('week', 1, now)} AS w, ${sinceExpr('today', 1, now)} AS d,
-               strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') AS h
-      )
+               '${new Date(now.getTime() - 3600 * 1000).toISOString().slice(0, 19)}' AS h
+      )`;
+  return withStore(dbPath, historyPath || '', (conn, hasHistory) => {
+    const t = /** @type {Record<string, any>} */ (conn.prepare(`WITH ${bounds}
       SELECT
         COALESCE(SUM(CASE WHEN e.created_at >= b.m THEN e.total_nano_aiu END), 0) ${CR} AS monthCredits,
         COALESCE(SUM(CASE WHEN e.created_at >= b.w THEN e.total_nano_aiu END), 0) ${CR} AS weekCredits,
@@ -333,6 +368,7 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
       hourCredits: Number(t.hourCredits || 0),
       monthCalls: Number(t.monthCalls || 0),
       dayCalls: Number(t.dayCalls || 0),
+      ...(hasHistory ? chatCredits(conn, bounds) : NO_CHAT_CREDITS),
       lastSession: l
         ? /** @type {LastSession} */ ({ ...l, credits: Number(l.credits || 0), calls: Number(l.calls || 0), contextTokens: Number(l.contextTokens || 0) })
         : null,
@@ -342,6 +378,7 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
 
 /**
  * Totals for the status bar: day, last hour, week, month, plus the most recently active session.
+ * The chat* figures need historyPath; every other figure is Copilot CLI usage only.
  * @param {string} dbPath Absolute path to session-store.db.
  * @param {string} [historyPath] The extension's history database ('' when none).
  * @param {QueryOptions} [opts]

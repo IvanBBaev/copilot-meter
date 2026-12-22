@@ -32,7 +32,15 @@
  * TOKEN_ALERT_SYSTEM_ALERTS=0 leaves alerts to VS Code: the hook opens no notification and no
  * informational popup, and writes none of the "already shown" markers (month-*, day-*, max-*). What
  * only the hook knows goes to state/vscode-notice-<kind>.json for VS Code to show. The hard-stop
- * question and every allow / deny decision stay the same.
+ * question is asked in VS Code too (see Hook.askVsCode); while VS Code is not open a reached limit is
+ * blocked without asking. Every limit stays the same.
+ *
+ * Two hosts run this hook. VS Code Chat sends hook_event_name, session_id and tool_name instead of
+ * Copilot CLI's sessionId, and reads a decision only from hookSpecificOutput. Its sessions are not in
+ * the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the session and
+ * max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
+ * could then not stop), and any other failure allows. So every event exits 0, and only a deny on
+ * preToolUse prints anything.
  *
  * Copilot CLI denies the tool call when a preToolUse hook exits non-zero, and allows it when the
  * hook times out. So every preToolUse path exits 0, and a hard stop is a JSON deny on stdout.
@@ -61,6 +69,10 @@ const LOCK_STALE_MS = 15000; // a dialog lock not renewed for this long is aband
 const TEST_OVERRIDES = 'test-overrides.json';
 const TITLE = 'Copilot Spend Guard';
 const NOTICE_MAX_CHARS = 300; // VS Code ignores a longer notice text
+const ALIVE_MAX_AGE_SEC = 30; // VS Code renews state/vscode-alive every 10 s
+const ALIVE_MAX_AHEAD_SEC = 5; // clock steps
+const ASK_POLL_MS = 500;
+const ASK_LEFTOVER_MS = 120000; // question and answer files of a killed hook: past any askTimeout
 const RELAY_LIMIT_MS = 330000; // the relay ends a popup that ignored its own 300 s timeout
 
 // ---------------------------------------------------------------------------------------------
@@ -118,6 +130,11 @@ function settings(file, env) {
   return {
     monthlyBudget,
     usdPerCredit: dec(get('USD_PER_CREDIT'), 0.01),
+    // Copilot Chat credits of the billing month and of one day, as VS Code last wrote them on chatDate
+    // (local, YYYYMMDD). They count toward the monthly and daily totals: see chatCredits.
+    chatMonth: dec(get('CHAT_MONTH'), 0),
+    chatDay: dec(get('CHAT_DAY'), 0),
+    chatDate: get('CHAT_DATE') || '',
     workdays: int(get('WORKDAYS'), 21, 1, 31), // used to derive a daily budget
     cycleDay: int(get('CYCLE_START_DAY'), 1, 1, 28), // day of month the billing month starts
     throttleSec: int(get('THROTTLE_SEC'), 60, 0, 86400), // postToolUse fires very often
@@ -197,9 +214,25 @@ function periods(now, cycleDay) {
     dayStart: isoBound(dayStart),
     cycleKey: `${shifted.getFullYear()}-${pad(shifted.getMonth() + 1)}`,
     today: localDate(now),
+    cycleFirstDay: localDate(cycleStart),
     dayOfCycle,
     daysInMonth,
   };
+}
+
+/**
+ * The Copilot Chat credits that count now: the day's only when they were written today, the
+ * month's only when they were written in this billing cycle and not in the future.
+ * @param {Pick<Settings, 'chatMonth'|'chatDay'|'chatDate'>} cfg
+ * @param {{ today: string, cycleFirstDay: string }} p
+ */
+function chatCredits(cfg, p) {
+  const m = /^([0-9]{4})([0-9]{2})([0-9]{2})$/.exec(cfg.chatDate);
+  if (!m) return { month: 0, day: 0 };
+  const date = `${m[1]}-${m[2]}-${m[3]}`;
+  const real = localDate(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) === date;
+  const inCycle = real && date >= p.cycleFirstDay && date <= p.today;
+  return { month: inCycle ? cfg.chatMonth : 0, day: real && date === p.today ? cfg.chatDay : 0 };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -518,6 +551,25 @@ function pidAlive(/** @type {number} */ pid) {
     return /** @type {NodeJS.ErrnoException} */ (err).code === 'EPERM';
   }
 }
+/**
+ * The text of a small regular file written by this user, or null: no symlink, and where the system
+ * has user ids, no other owner.
+ * @param {string} file
+ */
+function readOwnSmall(file) {
+  let fd = -1;
+  try {
+    if (!fs.lstatSync(file).isFile()) return null;
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 1024 || (process.getuid && st.uid !== process.getuid())) return null;
+    return fs.readFileSync(fd, 'utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) fs.closeSync(fd);
+  }
+}
 /** Appends a line with a time stamp. @param {string} file @param {string} msg */
 function appendLog(file, msg) {
   const d = new Date();
@@ -791,6 +843,13 @@ class Hook {
     this.raw = '';
     /** agentId of the payload (subagentStart / subagentStop / userPromptSubmitted). */
     this.agentField = '';
+    /**
+     * Who sent the payload: 'cli', 'chat' (VS Code Chat's field names), or '' when it is unreadable.
+     * @type {''|'cli'|'chat'}
+     */
+    this.host = '';
+    /** A VS Code Chat session, after looking in the store: no session numbers exist for it. */
+    this.chat = false;
     /** cwd of the payload, used to place a sub-agent that has no mapping yet. */
     this.cwd = '';
     /** The session the call belongs to, and the sub-agent id when it comes from one. */
@@ -839,7 +898,9 @@ class Hook {
   }
   /** @param {string} reason */
   deny(reason) {
-    this.out = `${JSON.stringify({ permissionDecision: 'deny', permissionDecisionReason: reason.replace(/[\r\n\t]+/g, ' ') })}\n`;
+    const d = { permissionDecision: 'deny', permissionDecisionReason: reason.replace(/[\r\n\t]+/g, ' ') };
+    // Copilot CLI reads the top level, VS Code Chat only hookSpecificOutput.
+    this.out = `${JSON.stringify(this.host === 'cli' ? d : { ...d, hookSpecificOutput: { hookEventName: 'PreToolUse', ...d } })}\n`;
   }
   usd(/** @type {number} */ c) {
     return usdOf(c, this.cfg.usdPerCredit);
@@ -850,6 +911,7 @@ class Hook {
     this.raw = '';
     this.agentField = '';
     this.cwd = '';
+    this.host = '';
     if (this.event === 'report' || this.event === 'popup') return;
     let text = '';
     try {
@@ -869,6 +931,7 @@ class Hook {
     // carries no id at all.
     if (!o || typeof o !== 'object' || Array.isArray(o)) return;
     const id = (/** @type {unknown} */ v) => (typeof v === 'string' && ID_RE.test(v) ? v : '');
+    this.host = typeof o.hook_event_name === 'string' && (o.sessionId ?? null) === null ? 'chat' : 'cli';
     this.raw = id(o.sessionId ?? o.session_id);
     this.agentField = id(o.agentId ?? o.agent_id);
     if (typeof o.cwd === 'string' && o.cwd.length <= 4096) this.cwd = o.cwd;
@@ -888,12 +951,13 @@ class Hook {
       case 'userPromptSubmitted':
         // The user is back at the keyboard: a Stop chosen earlier in this session is answered.
         // Prompts that sub-agents receive carry an agentId and do not count.
-        if (!agent && raw) {
-          rm(path.join(state, `stopped-${raw}`), path.join(state, `hard-${raw}`));
+        // A chat without a session id is kept under 'none', like its Stop.
+        if (!agent && (raw || this.host === 'chat')) {
+          rm(path.join(state, `stopped-${raw || 'none'}`), path.join(state, `hard-${raw || 'none'}`));
           // So is a dialog whose hook was killed: takeLock must not record it as Stop after this prompt.
           for (const name of [raw, 'day', 'month']) {
             const lock = path.join(state, `ask-${name}.lock`);
-            if (lockOwner(lock)?.sid === raw && lockStale(lock)) rm(lock);
+            if (raw && lockOwner(lock)?.sid === raw && lockStale(lock)) rm(lock);
           }
         }
         return true;
@@ -966,10 +1030,33 @@ class Hook {
     }
   }
 
+  /** No store at all, as opposed to one that cannot be read: Copilot CLI has never run here. */
+  noStore() {
+    try {
+      fs.lstatSync(this.dbPath);
+      return false;
+    } catch (err) {
+      return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT';
+    }
+  }
+
+  /** The Copilot CLI totals plus the Copilot Chat credits. @param {number} month @param {number} day @param {ReturnType<typeof periods>} p */
+  withChat(month, day, p) {
+    const chat = chatCredits(this.cfg, p);
+    return { month: round2(round2(month / 1e9) + chat.month), day: round2(round2(day / 1e9) + chat.day) };
+  }
+
   /**
    * Reads every number the event needs. Returns null after usageFailed.
    */
   query() {
+    this.chat = this.host === 'chat';
+    if (this.chat && this.noStore()) {
+      // Someone who only uses VS Code Chat: Copilot CLI has spent nothing, which is a known total.
+      const p = periods(this.nowDate, this.cfg.cycleDay);
+      writeAtomic(path.join(this.state, 'last-ok'), `${this.now}\n`);
+      return { ...this.withChat(0, 0, p), dayCalls: 0, sess: 0, sessCalls: 0, effort: '-', ...p };
+    }
     if (!exists(this.dbPath)) {
       this.usageFailed(`session store not readable: ${this.dbPath}`);
       return null;
@@ -995,17 +1082,18 @@ class Hook {
           this.sessionId = parent;
           this.agentId = this.raw;
           writeAtomic(path.join(this.state, `agent-${this.raw}`), `${parent}\n`);
-        } else if (this.event === 'preToolUse' && !store.isSession(this.raw)) {
+        } else if (this.event === 'preToolUse' && !this.chat && !store.isSession(this.raw)) {
           unknown = !this.placeUnknown(store, maxId);
         }
       }
       let sess = { credits: 0, calls: 0, effort: '-' };
       if (this.sessionId && !unknown) sess = store.session(this.sessionId, this.agentId, maxId);
+      // A session with stored calls is Copilot CLI's, whatever the payload looks like.
+      if (sess.calls > 0) this.chat = false;
       // Health for the extension: time of the last successful usage check (compared with last-error).
       if (this.event !== 'report' && this.event !== 'popup') writeAtomic(path.join(this.state, 'last-ok'), `${this.now}\n`);
       return {
-        month: round2(t.month / 1e9),
-        day: round2(t.day / 1e9),
+        ...this.withChat(t.month, t.day, p),
         dayCalls: t.dayCalls,
         sess: round2(sess.credits / 1e9),
         sessCalls: sess.calls,
@@ -1084,6 +1172,70 @@ class Hook {
     writeAtomic(this.cacheFile(), `${Math.floor(Date.now() / 1000) + seconds}|${reason.replace(/[\r\n]+/g, ' ')}\n`);
   }
 
+  /** Whether VS Code is open: 'yes', 'no', or 'unreadable' when its heartbeat is missing or malformed. */
+  vscodeAlive() {
+    const text = (readOwnSmall(path.join(this.state, 'vscode-alive')) || '').trim();
+    if (!/^[0-9]{1,15}$/.test(text)) return 'unreadable';
+    const age = Math.floor(Date.now() / 1000) - Number(text);
+    return age <= ALIVE_MAX_AGE_SEC && age >= -ALIVE_MAX_AHEAD_SEC ? 'yes' : 'no';
+  }
+
+  /** Removes questions and answers left by hooks that were killed. */
+  dropAskLeftovers() {
+    let names = [];
+    try {
+      names = fs.readdirSync(this.state);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      if (!/^vscode-(ask|answer)-/.test(n)) continue;
+      const f = path.join(this.state, n);
+      try {
+        if (Date.now() - fs.lstatSync(f).mtimeMs > ASK_LEFTOVER_MS) rm(f);
+      } catch {
+        // gone
+      }
+    }
+  }
+
+  /**
+   * Asks the hard-stop question in VS Code: writes state/vscode-ask-<id>.json and polls for
+   * state/vscode-answer-<id>.json, {"id","answer":"stop"|"allow"}, until the question expires.
+   * Anything but a valid answer is ignored, so an unanswered or wrongly answered question is Stop,
+   * like the system dialog. `gone`: VS Code was closed meanwhile. The caller removes both files.
+   * @param {string} id @param {string} text @param {string} allow The Allow button's label.
+   * @returns {Promise<Answer|'gone'>}
+   */
+  async askVsCode(id, text, allow) {
+    const ask = path.join(this.state, `vscode-ask-${id}.json`);
+    const answerFile = path.join(this.state, `vscode-answer-${id}.json`);
+    this.dropAskLeftovers();
+    const at = Math.floor(Date.now() / 1000);
+    const expires = at + this.cfg.askTimeout;
+    const started = process.uptime(); // a clock set back must not prolong the wait
+    writeAtomic(ask, `${JSON.stringify({ id, at, expires, text, allow })}\n`);
+    if (!exists(ask)) return 'failed';
+    let missed = 0;
+    for (;;) {
+      const over = Date.now() / 1000 >= expires || process.uptime() - started >= this.cfg.askTimeout;
+      /** @type {any} */
+      let o = null;
+      try {
+        o = JSON.parse(readOwnSmall(answerFile) || 'null');
+      } catch {
+        // malformed
+      }
+      if (o && typeof o === 'object' && o.id === id && (o.answer === 'allow' || o.answer === 'stop')) return o.answer;
+      if (over) return 'stop';
+      // One unreadable heartbeat may be a write in progress; two in a row are not.
+      const alive = this.vscodeAlive();
+      missed = alive === 'unreadable' ? missed + 1 : 0;
+      if (alive === 'no' || missed >= 2) return 'gone';
+      await sleep(ASK_POLL_MS);
+    }
+  }
+
   /** @param {NonNullable<ReturnType<Hook['query']>>} u */
   async hardStop(u) {
     const { cfg, state } = this;
@@ -1126,14 +1278,15 @@ class Hook {
       scope = 'effort';
       reason = 'This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model.';
     }
-    if (!this.sessionId && cfg.hardSession > 0) this.logError('preToolUse without a session id: the session limit cannot apply');
+    if (this.chat) this.logChatLimits();
+    else if (!this.sessionId && cfg.hardSession > 0) this.logError('preToolUse without a session id: the session limit cannot apply');
 
     if (!reason) {
       this.writeCache('', HARD_CACHE_SEC);
       return;
     }
 
-    const spent = `Session ${this.usd(u.sess)} · today ${this.usd(u.day)} · month ${this.usd(u.month)}.`;
+    const spent = `${this.chat ? 'Today' : `Session ${this.usd(u.sess)} · today`} ${this.usd(u.day)} · month ${this.usd(u.month)}.`;
     const denyFor = (/** @type {string} */ text, /** @type {number} */ seconds) => {
       this.writeCache(text, seconds);
       this.deny(text);
@@ -1155,7 +1308,9 @@ class Hook {
       effort: ['Allow max effort in this session', 'Allowing applies to this session only.'],
     };
     const [button, scopeText] = labels[scope];
-    const dialog = cfg.ask
+    // With system alerts off the question is asked in VS Code instead of a system dialog.
+    const inVsCode = cfg.ask && !cfg.systemAlerts;
+    const dialog = cfg.ask && !inVsCode
       ? this.ui.dialog({
           title: `${TITLE}: hard stop`,
           message: `${reason}\n\n${spent}\n\n${scopeText} No answer in ${cfg.askTimeout} seconds stops this session.`,
@@ -1163,7 +1318,7 @@ class Hook {
           timeoutSec: cfg.askTimeout,
         })
       : null;
-    if (cfg.ask && !dialog) {
+    if (cfg.ask && !inVsCode && !dialog) {
       const marker = path.join(state, 'no-dialog');
       if (!exists(marker)) {
         touch(marker);
@@ -1172,7 +1327,7 @@ class Hook {
     }
 
     // Blocks without an answer from the user: nothing is recorded as their choice.
-    const blockUnasked = (why = '') => {
+    const blockUnasked = (why = '', seconds = HARD_CACHE_SEC) => {
       const marker = path.join(state, `hard-notified-${sid}`);
       if (!exists(marker)) {
         touch(marker);
@@ -1180,9 +1335,12 @@ class Hook {
         if (cfg.systemAlerts) this.popup(`${TITLE}: hard stop`, `${reason} ${spent}`, true);
         else this.notice('hard-stop', `${TITLE}: hard stop`, `${reason} ${spent}`);
       }
-      return denyFor(`${TITLE} hard stop: ${reason} ${why}Stop working and tell the user.`, HARD_CACHE_SEC);
+      return denyFor(`${TITLE} hard stop: ${reason} ${why}Stop working and tell the user.`, seconds);
     };
-    if (!dialog) return blockUnasked();
+    if (!dialog && !inVsCode) return blockUnasked();
+    // Cached briefly: the user may open VS Code at any moment.
+    const blockNoVsCode = () => blockUnasked('VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. ', 5);
+    if (inVsCode && this.vscodeAlive() !== 'yes') return blockNoVsCode();
 
     // One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
     // session share its lock and wait for the answer. The lock folder holds an owner file with the
@@ -1244,6 +1402,7 @@ class Hook {
 
     /** @type {import('child_process').ChildProcess|null} */
     let child = null;
+    const askId = crypto.randomBytes(16).toString('hex');
     const release = () => {
       if (heartbeat) clearInterval(heartbeat);
       heartbeat = null;
@@ -1254,6 +1413,7 @@ class Hook {
           // ignore
         }
       }
+      if (inVsCode) rm(path.join(state, `vscode-ask-${askId}.json`), path.join(state, `vscode-answer-${askId}.json`));
       // Only an own lock: a lock that was taken over as stale belongs to someone else now.
       if (lockOwner(lock)?.token === token) rm(lock);
     };
@@ -1284,10 +1444,11 @@ class Hook {
       // Not enough time left before Copilot CLI's hook timeout to show a full dialog.
       if (!(HOOK_BUDGET_SEC - this.elapsed() > cfg.askTimeout)) return denyFor(msgBusy, 5);
 
+      if (inVsCode && this.vscodeAlive() !== 'yes') return blockNoVsCode();
+
       this.log(`hard stop asked (${scope}, session ${sid}): ${reason} ${spent}`);
       let failure = '';
-      /** @type {Answer} */
-      const answer = await new Promise((resolve) => {
+      const answer = !dialog ? await this.askVsCode(askId, `${reason} ${spent}`, button) : await new Promise((/** @type {(a: Answer) => void} */ resolve) => {
         let out = '';
         let done = false;
         const finish = (/** @type {Answer} */ a) => {
@@ -1336,7 +1497,12 @@ class Hook {
         this.log(`hard stop: allowed (${scope}, session ${sid}): ${button}`);
         return allowNow();
       }
+      if (answer === 'gone') {
+        this.log(`hard stop: VS Code was closed before an answer; blocking without asking (${scope}, session ${sid})`);
+        return blockNoVsCode();
+      }
       if (answer === 'failed') {
+        if (inVsCode) failure = 'the question file cannot be written';
         this.log(`hard stop: the dialog could not be shown (${failure}); blocking without asking (${scope}, session ${sid})`);
         return blockUnasked('The confirmation dialog could not be shown. ');
       }
@@ -1350,6 +1516,15 @@ class Hook {
     }
   }
 
+  /** Says once per VS Code Chat session which of the limits that are on cannot be checked for it. */
+  logChatLimits() {
+    const off = [this.cfg.hardSession > 0 && 'session', this.cfg.hardMaxEffort && 'max-effort'].filter(Boolean);
+    const marker = path.join(this.state, `unknown-${this.raw || 'none'}`);
+    if (!off.length || exists(marker)) return;
+    touch(marker);
+    this.log(`VS Code Chat session ${this.raw || '(no id)'}: the ${off.join(' and ')} limit cannot be checked for chat; only the day and month limits apply`);
+  }
+
   /** @param {NonNullable<ReturnType<Hook['query']>>} u */
   summary(u) {
     const { cfg } = this;
@@ -1361,7 +1536,7 @@ class Hook {
       `Month:   ${num(u.month)} / ${num(cfg.monthlyBudget)} credits (${this.usd(u.month)}) — ${pct(u.month, cfg.monthlyBudget)}%`,
       `Forecast: ~${num(proj)} credits (${this.usd(proj)}) by month end`,
     ];
-    if (this.sessionId) lines.push(`Session: ${num(u.sess)} credits (${this.usd(u.sess)}), ${u.sessCalls} calls, effort ${u.effort}`);
+    if (this.sessionId && !this.chat) lines.push(`Session: ${num(u.sess)} credits (${this.usd(u.sess)}), ${u.sessCalls} calls, effort ${u.effort}`);
     if (cfg.hardStop) {
       if (cfg.pausedUntil > this.now) {
         const d = new Date(cfg.pausedUntil * 1000);
@@ -1416,7 +1591,7 @@ class Hook {
       this.notify('Copilot: reasoning effort is MAX', 'This session runs on max effort, the most expensive setting. Consider High or Auto.');
     }
 
-    if (event === 'sessionEnd' && this.sessionId && cfg.sessionSummary) {
+    if (event === 'sessionEnd' && this.sessionId && !this.chat && cfg.sessionSummary) {
       const title = `Copilot session cost: ${num(u.sess)} credits (${this.usd(u.sess)})`;
       const text = `Today ${num(u.day)} cr (${this.usd(u.day)}) · Month ${num(u.month)}/${num(cfg.monthlyBudget)} (${this.usd(u.month)})`;
       if (cfg.systemAlerts) this.notify(title, text);
@@ -1448,6 +1623,7 @@ class Hook {
     rm(path.join(this.state, 'allow-all'), path.join(this.state, 'last-check'), path.join(this.state, 'no-dialog'));
     touch(marker);
     const prefixes = ['day-', 'hard-', 'max-', 'allow-', 'month-', 'agent-', 'unknown-', 'stopped-', 'sess-', 'last-check-', '.sqlite-err.', '.answer.'];
+    this.dropAskLeftovers();
     const old = Date.now() - 40 * 86400 * 1000;
     for (const n of names) {
       const f = path.join(this.state, n);
@@ -1526,4 +1702,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { HOOK_VERSION, parseConfig, settings, periods, uiCommands, findTools, cFixed, num, usdOf, rm, Hook, main };
+module.exports = { HOOK_VERSION, parseConfig, settings, periods, chatCredits, uiCommands, findTools, cFixed, num, usdOf, rm, Hook, main };

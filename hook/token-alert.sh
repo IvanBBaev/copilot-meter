@@ -27,7 +27,15 @@
 # TOKEN_ALERT_SYSTEM_ALERTS=0 leaves alerts to VS Code: the hook opens no notification and no
 # informational popup, and writes none of the "already shown" markers (month-*, day-*, max-*). What
 # only the hook knows goes to state/vscode-notice-<kind>.json for VS Code to show. The hard-stop
-# question and every allow / deny decision stay the same.
+# question is asked in VS Code too (see ask_vscode); while VS Code is not open a reached limit is
+# blocked without asking. Every limit stays the same.
+#
+# Two hosts run this hook. VS Code Chat sends hook_event_name, session_id and tool_name instead of
+# Copilot CLI's sessionId, and reads a decision only from hookSpecificOutput. Its sessions are not in
+# the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the session and
+# max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
+# could then not stop), and any other failure allows. So every event exits 0, and only a deny on
+# preToolUse prints anything.
 #
 # Needs bash 3.2 or later and /usr/bin/sqlite3 (3.38 or later, for its JSON functions). Dialogs:
 # osascript on macOS; zenity or kdialog (notify-send for notifications) on Linux with a desktop
@@ -159,6 +167,12 @@ flag() {
 
 MONTHLY_BUDGET="${TOKEN_ALERT_MONTHLY_BUDGET:-}";        dec MONTHLY_BUDGET 1900   # included AI credits per month
 USD_PER_CREDIT="${TOKEN_ALERT_USD_PER_CREDIT:-}";        dec USD_PER_CREDIT 0.01
+# Copilot Chat credits of the billing month and of one day, as VS Code last wrote them on CHAT_DATE
+# (local, YYYYMMDD). They count toward the monthly and daily totals: see read_usage.
+CHAT_MONTH="${TOKEN_ALERT_CHAT_MONTH:-}";                dec CHAT_MONTH 0
+CHAT_DAY="${TOKEN_ALERT_CHAT_DAY:-}";                    dec CHAT_DAY 0
+CHAT_DATE="${TOKEN_ALERT_CHAT_DATE:-}"
+if [[ "$CHAT_DATE" =~ ^[0-9]{8}$ ]]; then CHAT_DATE="${CHAT_DATE:0:4}-${CHAT_DATE:4:2}-${CHAT_DATE:6:2}"; else CHAT_DATE=""; fi
 WORKDAYS="${TOKEN_ALERT_WORKDAYS:-}";                    int WORKDAYS 21 1 31      # used to derive a daily budget
 CYCLE_DAY="${TOKEN_ALERT_CYCLE_START_DAY:-}";            int CYCLE_DAY 1 1 28      # day of month the billing month starts
 THROTTLE_SEC="${TOKEN_ALERT_THROTTLE_SEC:-}";            int THROTTLE_SEC 60 0 86400  # postToolUse fires very often
@@ -184,6 +198,8 @@ HARD_CACHE_SEC=15          # preToolUse runs before every tool call
 HOOK_BUDGET_SEC=110        # preToolUse timeoutSec in the registration is 120
 AGENT_LOOKUP_ROWS=20000    # a sub-agent without a map file is looked up in this many recent rows
 LOCK_HEARTBEAT_SEC=2       # the owner of a dialog lock renews it this often
+ALIVE_MAX_AGE_SEC=30       # VS Code renews state/vscode-alive every 10 s
+ALIVE_MAX_AHEAD_SEC=5      # clock steps
 LOCK_STALE_SEC=15          # a dialog lock not renewed for this long is abandoned, whatever its pid
 
 # Percent-of-budget levels that trigger a popup, each once per period.
@@ -354,19 +370,23 @@ dialog_program() {
 read -r -d '' PARSE_SQL <<'SQL'
 '),
 j(j) AS (SELECT CASE WHEN json_valid(x) AND json_type(x) = 'object' THEN x END FROM p),
-v(sid, aid, cwd) AS (SELECT
+v(sid, aid, cwd, host) AS (SELECT
   CASE WHEN COALESCE(json_type(j, '$.sessionId'), 'null') <> 'null'
        THEN CASE WHEN json_type(j, '$.sessionId') = 'text' THEN json_extract(j, '$.sessionId') END
        WHEN json_type(j, '$.session_id') = 'text' THEN json_extract(j, '$.session_id') END,
   CASE WHEN COALESCE(json_type(j, '$.agentId'), 'null') <> 'null'
        THEN CASE WHEN json_type(j, '$.agentId') = 'text' THEN json_extract(j, '$.agentId') END
        WHEN json_type(j, '$.agent_id') = 'text' THEN json_extract(j, '$.agent_id') END,
-  CASE WHEN json_type(j, '$.cwd') = 'text' AND length(json_extract(j, '$.cwd')) <= 4096 THEN json_extract(j, '$.cwd') END
+  CASE WHEN json_type(j, '$.cwd') = 'text' AND length(json_extract(j, '$.cwd')) <= 4096 THEN json_extract(j, '$.cwd') END,
+  CASE WHEN j IS NULL THEN ''
+       WHEN json_type(j, '$.hook_event_name') = 'text' AND COALESCE(json_type(j, '$.sessionId'), 'null') = 'null' THEN 'chat'
+       ELSE 'cli' END
   FROM j)
 SELECT
   CASE WHEN sid GLOB '*[^A-Za-z0-9-]*' OR length(sid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(sid, '') END,
   CASE WHEN aid GLOB '*[^A-Za-z0-9-]*' OR length(aid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(aid, '') END,
-  COALESCE(hex(cwd), '')
+  COALESCE(hex(cwd), ''),
+  host
 FROM v;
 SQL
 
@@ -377,14 +397,17 @@ esac
 raw_id=""
 agent_field=""
 cwd_hex=""
+host=""   # who sent the payload: cli, chat (VS Code Chat's field names), or empty when it is unreadable
+chat=0    # 1: a VS Code Chat session, after looking in the store: no session numbers exist for it
 if [ -n "$payload" ] && [ -x "$SQLITE" ]; then
   q="'"
   parsed="$( { printf '%s' "WITH p(x) AS (SELECT '"; printf '%s' "${payload//$q/$q$q}"; printf '%s\n' "$PARSE_SQL"; } \
     | "$SQLITE" -safe -batch -noheader -list -separator '|' :memory: 2>/dev/null)"
-  IFS='|' read -r raw_id agent_field cwd_hex <<< "$parsed"
+  IFS='|' read -r raw_id agent_field cwd_hex host <<< "$parsed"
   [[ "$raw_id" =~ $ID_RE ]] || raw_id=""
   [[ "$agent_field" =~ $ID_RE ]] || agent_field=""
   [[ "$cwd_hex" =~ ^[0-9A-F]*$ ]] && [ ${#cwd_hex} -le 32768 ] || cwd_hex=""
+  case "$host" in cli|chat) ;; *) host="" ;; esac
 fi
 
 # Dialog locks (state/ask-*.lock, see the hard stop below). The owner file holds "<pid> <token>
@@ -427,13 +450,14 @@ case "$EVENT" in
   userPromptSubmitted)
     # The user is back at the keyboard: a Stop chosen earlier in this session is answered.
     # Prompts that sub-agents receive carry an agentId and do not count.
-    if [ -z "$agent_field" ] && [ -n "$raw_id" ]; then
-      rm -f "$STATE_DIR/stopped-$raw_id" "$STATE_DIR/hard-$raw_id"
+    # A chat without a session id is kept under "none", like its Stop.
+    if [ -z "$agent_field" ] && { [ -n "$raw_id" ] || [ "$host" = chat ]; }; then
+      rm -f "$STATE_DIR/stopped-${raw_id:-none}" "$STATE_DIR/hard-${raw_id:-none}"
       # So is a dialog whose hook was killed: take_lock must not record it as Stop after this prompt.
       for name in "$raw_id" day month; do
         lock="$STATE_DIR/ask-$name.lock"
         read_owner "$lock"
-        [ "$owner_sid" = "$raw_id" ] && lock_stale "$lock" && rm -rf "$lock"
+        [ -n "$raw_id" ] && [ "$owner_sid" = "$raw_id" ] && lock_stale "$lock" && rm -rf "$lock"
       done
     fi
     exit 0
@@ -456,11 +480,16 @@ end_session() {
   rm -f "$STATE_DIR/max-$s" "$STATE_DIR/hard-$s" "$STATE_DIR/hard-notified-$s" "$STATE_DIR/allow-session-$s" \
     "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
 }
+# Questions and answers left by hooks that were killed; two minutes is past any HARD_ASK_TIMEOUT.
+drop_ask_leftovers() {
+  find "$STATE_DIR" -maxdepth 1 \( -name 'vscode-ask-*' -o -name 'vscode-answer-*' \) -mmin +2 -exec rm -f {} + 2>/dev/null
+}
 # Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log.
 cleanup() { # today
   [ -e "$STATE_DIR/cleaned-$1" ] && return 0
   rm -f "$STATE_DIR"/cleaned-* "$STATE_DIR/allow-all" "$STATE_DIR/last-check" "$STATE_DIR/no-dialog"
   : > "$STATE_DIR/cleaned-$1"
+  drop_ask_leftovers
   find "$STATE_DIR" -maxdepth 1 -type f \( -name 'day-*' -o -name 'hard-*' -o -name 'max-*' -o -name 'allow-*' \
     -o -name 'month-*' -o -name 'agent-*' -o -name 'unknown-*' -o -name 'stopped-*' -o -name 'sess-*' -o -name 'last-check-*' \
     -o -name '.sqlite-err.*' -o -name '.answer.*' \) -mtime +40 -exec rm -f {} + 2>/dev/null
@@ -496,7 +525,13 @@ json_str() { # JSON string body: only our own text and numbers reach it, but esc
   s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/ }"; s="${s//$'\r'/ }"; s="${s//$'\t'/ }"
   printf '%s' "$s"
 }
-emit_deny() { printf '{"permissionDecision":"deny","permissionDecisionReason":"%s"}\n' "$(json_str "$1")"; }
+emit_deny() {
+  local d
+  d="\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"$(json_str "$1")\""
+  # Copilot CLI reads the top level, VS Code Chat only hookSpecificOutput.
+  if [ "$host" = cli ]; then printf '{%s}\n' "$d"
+  else printf '{%s,"hookSpecificOutput":{"hookEventName":"PreToolUse",%s}}\n' "$d" "$d"; fi
+}
 
 # notice KIND TITLE MESSAGE: with system alerts off, leaves a message for VS Code in
 # state/vscode-notice-<kind>.json. Every write is a new alert there, so callers keep the
@@ -561,7 +596,11 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
 fi
 
-[ -r "$DB" ] || usage_failed "session store not readable: $DB"
+# No store at all, for someone who only uses VS Code Chat: Copilot CLI has spent nothing, which is a
+# known total. A store that exists but cannot be read is still a failure.
+no_store=0
+[ "$host" = chat ] && [ ! -e "$DB" ] && [ ! -L "$DB" ] && no_store=1
+[ "$no_store" = 1 ] || [ -r "$DB" ] || usage_failed "session store not readable: $DB"
 [ -x "$SQLITE" ] || usage_failed "sqlite3 not found: $SQLITE"
 
 # Credits for this billing month / local day / session, the effort of the latest model call of this
@@ -573,9 +612,9 @@ fi
 shift_days=$(( CYCLE_DAY - 1 ))
 errf="$STATE_DIR/.sqlite-err.$$"
 run_usage_query() {
-  local lookup=0
+  local lookup=0 sql
   if [ -n "$raw_id" ] && [ -z "$agent_id" ]; then lookup=1; fi
-  "$SQLITE" -safe -readonly -batch -noheader -separator ' ' -cmd '.timeout 2000' "$DB" "
+  sql="
     WITH b AS (
       SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
              strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
@@ -608,22 +647,37 @@ run_usage_query() {
       CAST(strftime('%d', 'now', 'localtime') AS INTEGER),
       CAST(strftime('%d', 'now', 'localtime', '-$shift_days days', 'start of month', '+1 month', '-1 day') AS INTEGER),
       strftime('%H:%M', $HARD_PAUSED_UNTIL, 'unixepoch', 'localtime'),
-      (SELECT id FROM mx)
+      (SELECT id FROM mx),
+      date('now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days'),
+      COALESCE(date('$CHAT_DATE') = '$CHAT_DATE', 0)
     FROM assistant_usage_events e, b
-    WHERE e.created_at >= b.m;" 2>"$errf"
+    WHERE e.created_at >= b.m;"
+  if [ "$no_store" = 1 ]; then
+    "$SQLITE" -safe -batch -noheader -separator ' ' :memory: "CREATE TABLE assistant_usage_events
+      (id INTEGER, session_id TEXT, agent_id TEXT, total_nano_aiu INTEGER, reasoning_effort TEXT, created_at TEXT); $sql" 2>"$errf"
+  else
+    "$SQLITE" -safe -readonly -batch -noheader -separator ' ' -cmd '.timeout 2000' "$DB" "$sql" 2>"$errf"
+  fi
 }
 read_usage() {
   local out err=""
   out="$(run_usage_query)"
   [ -s "$errf" ] && err="$(head -c 300 "$errf" | tr '\n' ' ')"
   rm -f "$errf"
-  month_cr="" day_cr="" sess_cr="" sess_calls="" day_calls="" effort="" resolved="" cycle_key="" today="" dom="" dim="" paused_hm="" max_id=""
-  read -r month_cr day_cr sess_cr sess_calls day_calls effort resolved cycle_key today dom dim paused_hm max_id <<< "$out"
+  month_cr="" day_cr="" sess_cr="" sess_calls="" day_calls="" effort="" resolved="" cycle_key="" today="" dom="" dim="" paused_hm="" max_id="" cycle_first="" chat_real=""
+  read -r month_cr day_cr sess_cr sess_calls day_calls effort resolved cycle_key today dom dim paused_hm max_id cycle_first chat_real <<< "$out"
   num_re='^[0-9]+(\.[0-9]+)?$'
   if ! [[ "${month_cr:-}" =~ $num_re && "${day_cr:-}" =~ $num_re && "${sess_cr:-}" =~ $num_re && "${today:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ \
         && "${dom:-}" =~ ^[0-9]{1,2}$ && "${dim:-}" =~ ^[0-9]{1,2}$ && "${max_id:-}" =~ ^[0-9]{1,19}$ ]]; then
     usage_failed "usage query failed: ${err:-no result}"
   fi
+  # Copilot Chat credits: the day's only when written today, the month's only when written in this
+  # billing cycle and not in the future.
+  if [ "$chat_real" = 1 ] && ! [[ "$CHAT_DATE" < "$cycle_first" || "$CHAT_DATE" > "$today" ]]; then
+    month_cr="$(LC_ALL=C awk -v a="$month_cr" -v b="$CHAT_MONTH" 'BEGIN { printf "%.2f", a + b }')"
+    [ "$CHAT_DATE" = "$today" ] && day_cr="$(LC_ALL=C awk -v a="$day_cr" -v b="$CHAT_DAY" 'BEGIN { printf "%.2f", a + b }')"
+  fi
+  return 0
 }
 read_usage
 [[ "$effort" =~ ^[a-z-]{1,16}$ ]] || effort="-"
@@ -636,7 +690,8 @@ fi
 # subagentStart mapped (a sub-agent started before the hook was installed, or before its first
 # model call was stored). Measured against the session with the latest call in the same folder;
 # without one only the day and month limits can apply (its session total is 0). Logged once per id.
-if [ "$EVENT" = preToolUse ] && [ -n "$raw_id" ] && [ -z "$agent_id" ] && [ "${sess_calls:-0}" = 0 ]; then
+# Never for VS Code Chat: its session is known to be none of these.
+if [ "$EVENT" = preToolUse ] && [ "$host" != chat ] && [ -n "$raw_id" ] && [ -z "$agent_id" ] && [ "${sess_calls:-0}" = 0 ]; then
   cwd_sql="''"
   [ -n "$cwd_hex" ] && cwd_sql="CAST(X'$cwd_hex' AS TEXT)"
   known="$("$SQLITE" -safe -readonly -batch -noheader -separator ' ' -cmd '.timeout 2000' "$DB" "
@@ -661,6 +716,9 @@ if [ "$EVENT" = preToolUse ] && [ -n "$raw_id" ] && [ -z "$agent_id" ] && [ "${s
     fi
   fi
 fi
+
+# A session with stored calls is Copilot CLI's, whatever the payload looks like.
+[ "$host" = chat ] && [ "${sess_calls:-0}" = 0 ] && chat=1
 
 # Health for the extension: time of the last successful usage check (compared with last-error).
 case "$EVENT" in
@@ -722,7 +780,17 @@ if [ "$EVENT" = "preToolUse" ]; then
   elif [ "$HARD_MAX_EFFORT" = "1" ] && [ "$effort" = "max" ] && ! allowed effort; then
     scope=effort; reason="This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model."
   fi
-  if [ -z "$session_id" ] && awk -v b="$HARD_SESSION" 'BEGIN { exit !(b > 0) }'; then
+  if [ "$chat" = 1 ]; then
+    # Once per chat session: which of the limits that are on cannot be checked for it.
+    off=""
+    awk -v b="$HARD_SESSION" 'BEGIN { exit !(b > 0) }' && off="session"
+    [ "$HARD_MAX_EFFORT" = 1 ] && off="${off:+$off and }max-effort"
+    marker="$STATE_DIR/unknown-${raw_id:-none}"
+    if [ -n "$off" ] && [ ! -e "$marker" ]; then
+      : > "$marker"
+      log "VS Code Chat session ${raw_id:-(no id)}: the $off limit cannot be checked for chat; only the day and month limits apply"
+    fi
+  elif [ -z "$session_id" ] && awk -v b="$HARD_SESSION" 'BEGIN { exit !(b > 0) }'; then
     log_error "preToolUse without a session id: the session limit cannot apply"
   fi
 
@@ -732,6 +800,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
 
   spent="Session $(usd "$sess_cr") · today $(usd "$day_cr") · month $(usd "$month_cr")."
+  [ "$chat" = 1 ] && spent="Today $(usd "$day_cr") · month $(usd "$month_cr")."
   deny() { # model-facing text, seconds the denial is reused without querying again
     write_state "$cache" "$(( $(date +%s) + $2 ))|$1"
     emit_deny "$1"
@@ -757,16 +826,74 @@ if [ "$EVENT" = "preToolUse" ]; then
     case "$scope" in session) button="Allow for the rest of this session" ;; day) button="Allow for the rest of today" ;; month) button="Allow for the rest of this month" ;; esac
   fi
 
+  # Text of a small regular file written by this user (no symlink), else nothing.
+  read_own_small() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && [ "$(( $(wc -c < "$1" 2>/dev/null) ))" -le 1024 ] && head -c 1024 "$1" 2>/dev/null
+  }
+  # Whether VS Code is open. 0 yes, 1 no, 2 when its heartbeat is missing or malformed.
+  vscode_alive() {
+    local v age
+    v="$(read_own_small "$STATE_DIR/vscode-alive")"
+    v="${v%$'\r'}"
+    [[ "$v" =~ ^[0-9]{1,15}$ ]] || return 2
+    age=$(( $(date +%s) - 10#$v ))
+    (( age <= ALIVE_MAX_AGE_SEC && age >= -ALIVE_MAX_AHEAD_SEC ))
+  }
+  # The answer in a vscode-answer file when its id matches and its value is exact, else nothing.
+  vscode_answer() { # FILE ID
+    local text q="'"
+    text="$(read_own_small "$1")"
+    [ -n "$text" ] || return 0
+    printf '%s\n' "WITH p(x) AS (SELECT '${text//$q/$q$q}'), j(j) AS (SELECT CASE WHEN json_valid(x) AND json_type(x) = 'object' THEN x END FROM p)
+      SELECT json_extract(j, '\$.answer') FROM j WHERE json_type(j, '\$.id') = 'text' AND json_extract(j, '\$.id') = '$2'
+        AND json_type(j, '\$.answer') = 'text' AND json_extract(j, '\$.answer') IN ('allow', 'stop');" \
+      | "$SQLITE" -safe -batch -noheader -list :memory: 2>/dev/null
+  }
+  # Asks the hard-stop question in VS Code: writes state/vscode-ask-<id>.json and polls for
+  # state/vscode-answer-<id>.json, {"id","answer":"stop"|"allow"}, until the question expires.
+  # Anything but a valid answer is ignored, so an unanswered or wrongly answered question is Stop,
+  # like the system dialog. Sets answer; "gone": VS Code was closed meanwhile. release removes both
+  # files.
+  ask_vscode() { # text, label of the Allow button
+    local at expires missed=0 polls=0 over alive
+    drop_ask_leftovers
+    at=$(date +%s)
+    expires=$(( at + HARD_ASK_TIMEOUT ))
+    write_state "$ask_file" "{\"id\":\"$ask_id\",\"at\":$at,\"expires\":$expires,\"text\":\"$(json_str "$1")\",\"allow\":\"$(json_str "$2")\"}" 2>/dev/null
+    answer=failed
+    code="the question file cannot be written"
+    [ -n "$ask_id" ] && [ -e "$ask_file" ] || return 0
+    while :; do
+      over=0
+      # The count bounds the wait when the clock is set back.
+      { (( $(date +%s) >= expires )) || (( polls >= HARD_ASK_TIMEOUT * 2 )); } && over=1
+      answer="$(vscode_answer "$answer_json" "$ask_id")"
+      case "$answer" in allow|stop) return 0 ;; esac
+      answer=stop
+      [ "$over" = 1 ] && return 0
+      # One unreadable heartbeat may be a write in progress; two in a row are not.
+      vscode_alive; alive=$?
+      if [ "$alive" = 2 ]; then missed=$(( missed + 1 )); else missed=0; fi
+      if [ "$alive" = 1 ] || [ "$missed" -ge 2 ]; then answer=gone; return 0; fi
+      polls=$(( polls + 1 ))
+      sleep 0.5
+    done
+  }
+
   program=""
+  # With system alerts off the question is asked in VS Code instead of a system dialog.
+  in_vscode=0
+  [ "$HARD_ASK" = 1 ] && [ "$SYSTEM_ALERTS" = 0 ] && in_vscode=1
   ui_tools   # here, not in the subshell below, so the paths it finds stay set
   [ "$HARD_ASK" = 1 ] && program="$(dialog_program)"
+  [ "$in_vscode" = 1 ] && program=vscode
   if [ "$HARD_ASK" = 1 ] && [ -z "$program" ] && [ ! -e "$STATE_DIR/no-dialog" ]; then
     : > "$STATE_DIR/no-dialog"
     log "hard stop: no dialog program for $UI_OS (Linux needs zenity or kdialog and a desktop session); blocking without asking"
   fi
 
   # Blocks without an answer from the user: nothing is recorded as their choice.
-  block_unasked() { # why (may be empty, else ends with a space)
+  block_unasked() { # why (may be empty, else ends with a space), seconds the denial is reused
     local marker="$STATE_DIR/hard-notified-$sid"
     if [ ! -e "$marker" ]; then
       : > "$marker"
@@ -774,10 +901,13 @@ if [ "$EVENT" = "preToolUse" ]; then
       if [ "$SYSTEM_ALERTS" = 1 ]; then popup "$TITLE: hard stop" "$reason $spent" 1
       else notice hard-stop "$TITLE: hard stop" "$reason $spent"; fi
     fi
-    deny "$TITLE hard stop: $reason ${1}Stop working and tell the user." "$HARD_CACHE_SEC"
+    deny "$TITLE hard stop: $reason ${1}Stop working and tell the user." "${2:-$HARD_CACHE_SEC}"
   }
+  # Cached briefly: the user may open VS Code at any moment.
+  block_no_vscode() { block_unasked "VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. " 5; }
   # Without a dialog (asking is off, or this system has none) the call is blocked without asking.
   [ -n "$program" ] || block_unasked ""
+  [ "$in_vscode" = 0 ] || vscode_alive || block_no_vscode
 
   # One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
   # session share its lock and wait for the answer. The lock folder holds an owner file with the
@@ -833,12 +963,17 @@ if [ "$EVENT" = "preToolUse" ]; then
   dog=""
   beat=""
   answer_file="$STATE_DIR/.answer.$$"
+  ask_id=""
+  [ "$in_vscode" = 1 ] && ask_id="$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  ask_file="$STATE_DIR/vscode-ask-$ask_id.json"
+  answer_json="$STATE_DIR/vscode-answer-$ask_id.json"
   release() {
     [ -n "$beat" ] && kill "$beat" 2>/dev/null
     [ -n "$dog" ] && kill "$dog" 2>/dev/null
     [ -n "$child" ] && kill "$child" 2>/dev/null
     beat=""; dog=""; child=""
     rm -f "$answer_file"
+    [ -n "$ask_id" ] && rm -rf "$ask_file" "$answer_json"
     # Only an own lock: a lock that was taken over as stale belongs to someone else now.
     read_owner "$lock"
     [ "$owner_token" = "$token" ] && rm -rf "$lock"
@@ -855,37 +990,43 @@ if [ "$EVENT" = "preToolUse" ]; then
   [ -e "$stopped" ] && deny "$msg_stopped" "$HARD_CACHE_SEC"
   # Not enough time left before Copilot CLI's hook timeout to show a full dialog.
   (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny "$msg_busy" 5
+  [ "$in_vscode" = 0 ] || vscode_alive || block_no_vscode
 
   log "hard stop asked ($scope, session $sid): $reason $spent"
-  d_title="$TITLE: hard stop"
-  d_text="$reason"$'\n\n'"$spent"$'\n\n'"$scope_text No answer in $HARD_ASK_TIMEOUT seconds stops this session."
-  asked_at=$SECONDS
-  # Without --default-cancel Enter would press Allow in zenity.
-  case "$program" in
-    osascript) "$OSASCRIPT" -e "$(osa_dialog "$HARD_ASK_TIMEOUT")" "$d_title" "$d_text" "$button" </dev/null > "$answer_file" 2>/dev/null & ;;
-    zenity) "$ZENITY" --question --default-cancel --no-markup --title "$d_title" --text "$d_text" --ok-label "$button" --cancel-label Stop --timeout "$HARD_ASK_TIMEOUT" </dev/null > "$answer_file" 2>/dev/null & ;;
-    kdialog) "$KDIALOG" --title "$d_title" --warningyesno "$d_text" --yes-label "$button" --no-label Stop </dev/null > "$answer_file" 2>/dev/null & ;;
-  esac
-  child=$!
-  # The dialog's own timeout is not trusted alone (kdialog has none): give up a little later in any case.
-  ( sleep $(( HARD_ASK_TIMEOUT + 5 )); kill "$child" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
-  dog=$!
-  wait "$child"
-  code=$?
-  child=""
-  # Output or an exit code the program never gives for an answer means it did not run ("failed"):
-  # the call is blocked, but that is not a choice the user made.
-  answer=failed
-  case "$program" in
-    osascript)
-      out="$(cat "$answer_file" 2>/dev/null)"
-      case "$out" in *"gave up:true"*) answer=stop ;; *"button returned:Allow"*) answer=allow ;; *"button returned:"*) answer=stop ;; esac
-      ;;
-    zenity) case "$code" in 0) answer=allow ;; 1|5) answer=stop ;; esac ;;    # 1 Stop or closed, 5 timed out
-    kdialog) case "$code" in 0) answer=allow ;; 1|2) answer=stop ;; esac ;;
-  esac
-  # Ended by the timer above: unanswered.
-  [ "$answer" = failed ] && (( SECONDS - asked_at >= HARD_ASK_TIMEOUT )) && answer=stop
+  if [ "$in_vscode" = 1 ]; then
+    ask_vscode "$reason $spent" "$button"
+  else
+    d_title="$TITLE: hard stop"
+    d_text="$reason"$'\n\n'"$spent"$'\n\n'"$scope_text No answer in $HARD_ASK_TIMEOUT seconds stops this session."
+    asked_at=$SECONDS
+    # Without --default-cancel Enter would press Allow in zenity.
+    case "$program" in
+      osascript) "$OSASCRIPT" -e "$(osa_dialog "$HARD_ASK_TIMEOUT")" "$d_title" "$d_text" "$button" </dev/null > "$answer_file" 2>/dev/null & ;;
+      zenity) "$ZENITY" --question --default-cancel --no-markup --title "$d_title" --text "$d_text" --ok-label "$button" --cancel-label Stop --timeout "$HARD_ASK_TIMEOUT" </dev/null > "$answer_file" 2>/dev/null & ;;
+      kdialog) "$KDIALOG" --title "$d_title" --warningyesno "$d_text" --yes-label "$button" --no-label Stop </dev/null > "$answer_file" 2>/dev/null & ;;
+    esac
+    child=$!
+    # The dialog's own timeout is not trusted alone (kdialog has none): give up a little later in any case.
+    ( sleep $(( HARD_ASK_TIMEOUT + 5 )); kill "$child" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    dog=$!
+    wait "$child"
+    code=$?
+    child=""
+    # Output or an exit code the program never gives for an answer means it did not run ("failed"):
+    # the call is blocked, but that is not a choice the user made.
+    answer=failed
+    case "$program" in
+      osascript)
+        out="$(cat "$answer_file" 2>/dev/null)"
+        case "$out" in *"gave up:true"*) answer=stop ;; *"button returned:Allow"*) answer=allow ;; *"button returned:"*) answer=stop ;; esac
+        ;;
+      zenity) case "$code" in 0) answer=allow ;; 1|5) answer=stop ;; esac ;;    # 1 Stop or closed, 5 timed out
+      kdialog) case "$code" in 0) answer=allow ;; 1|2) answer=stop ;; esac ;;
+    esac
+    # Ended by the timer above: unanswered.
+    [ "$answer" = failed ] && (( SECONDS - asked_at >= HARD_ASK_TIMEOUT )) && answer=stop
+    code="exit code $code"
+  fi
 
   if [ "$answer" = allow ]; then
     threshold() { awk -v a="$1" -v r="$step_cr" -v f="$forever" 'BEGIN { if (f == 1) print "999999999999"; else printf "%.2f", a + r }'; }
@@ -898,8 +1039,12 @@ if [ "$EVENT" = "preToolUse" ]; then
     log "hard stop: allowed ($scope, session $sid): $button"
     allow_now
   fi
+  if [ "$answer" = gone ]; then
+    log "hard stop: VS Code was closed before an answer; blocking without asking ($scope, session $sid)"
+    block_no_vscode
+  fi
   if [ "$answer" = failed ]; then
-    log "hard stop: the dialog could not be shown (exit code $code); blocking without asking ($scope, session $sid)"
+    log "hard stop: the dialog could not be shown ($code); blocking without asking ($scope, session $sid)"
     block_unasked "The confirmation dialog could not be shown. "
   fi
   : > "$stopped"
@@ -923,7 +1068,7 @@ summary() {
   printf 'Month:   %s / %s credits (%s) — %s%%\n' \
     "$(num "$month_cr")" "$(num "$MONTHLY_BUDGET")" "$(usd "$month_cr")" "$month_pct"
   printf 'Forecast: ~%s credits (%s) by month end\n' "$(num "$proj_cr")" "$(usd "$proj_cr")"
-  if [ -n "$session_id" ]; then
+  if [ -n "$session_id" ] && [ "$chat" = 0 ]; then
     printf 'Session: %s credits (%s), %s calls, effort %s\n' \
       "$(num "$sess_cr")" "$(usd "$sess_cr")" "$sess_calls" "$effort"
   fi
@@ -983,7 +1128,7 @@ if [ "$SYSTEM_ALERTS" = 1 ] && [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_
   notify "Copilot: reasoning effort is MAX" "This session runs on max effort, the most expensive setting. Consider High or Auto."
 fi
 
-if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ] && [ "$SESSION_SUMMARY" = "1" ]; then
+if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ] && [ "$chat" = 0 ] && [ "$SESSION_SUMMARY" = "1" ]; then
   s_title="Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))"
   s_text="Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
   if [ "$SYSTEM_ALERTS" = 1 ]; then notify "$s_title" "$s_text"; else notice session-end "$s_title" "$s_text"; fi

@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { hookHome, decision, eventually } = require('./hook-helpers');
-const { parseConfig, settings, periods, num, usdOf } = require('../hook/token-alert');
+const { parseConfig, settings, periods, chatCredits, num, usdOf } = require('../hook/token-alert');
 
 const SESSION = 'sess-parent-1';
 const AGENT = 'agent-child-1';
@@ -41,6 +41,21 @@ test('periods: billing cycle starting on the 15th', () => {
   assert.equal(q.cycleKey, '2026-12');
   assert.equal(q.dayOfCycle, 22);
   assert.equal(q.daysInMonth, 31);
+});
+
+test('chatCredits: boundaries of a cycle that starts on the 15th, across a year and with dates that do not exist', () => {
+  const at = (/** @type {Date} */ now, /** @type {string} */ chatDate) => {
+    const c = chatCredits({ chatMonth: 100, chatDay: 10, chatDate }, periods(now, 15));
+    return [c.month, c.day];
+  };
+  const jan = new Date(2027, 0, 5, 12); // cycle 15 December to 14 January
+  assert.deepEqual(at(jan, '20261214'), [0, 0], 'the day before the cycle');
+  assert.deepEqual(at(jan, '20261215'), [100, 0], 'its first day');
+  assert.deepEqual(at(jan, '20270105'), [100, 10], 'today');
+  assert.deepEqual(at(jan, '20270106'), [0, 0], 'the future');
+  assert.deepEqual(at(new Date(2027, 0, 15, 0, 0, 1), '20270114'), [0, 0], 'a new cycle has begun');
+  assert.deepEqual(at(new Date(2027, 2, 5), '20270230'), [0, 0], '30 February');
+  for (const bad of ['', '2027015', '2027-01-05', '202701050', '20271305']) assert.deepEqual(at(jan, bad), [0, 0], bad);
 });
 
 test('number formatting matches the bash hook', () => {

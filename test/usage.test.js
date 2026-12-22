@@ -32,16 +32,17 @@ test('toBudget maps every field computeStatus reads', () => {
 
 const fs = require('fs');
 const path = require('path');
-const { getSummary, getDetails, runQuery, summarySync, detailsSync } = require('../usage');
+const usage = require('../usage');
+const { getSummary, getDetails, runQuery, summarySync, detailsSync } = usage;
 const { buildHistory } = require('../history');
-const { tempDir, createStore, writeSessionEvents, usageRecord, openDb } = require('./helpers');
+const { tempDir, createStore, writeSessionEvents, usageRecord, openDb, insertRows } = require('./helpers');
 
 const close = (/** @type {number} */ a, /** @type {number} */ b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
 
 test('an empty store gives zeros, not NaN or a rejection', async () => {
   const dbPath = createStore(tempDir());
   const s = await getSummary(dbPath);
-  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, lastSession: null });
+  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0, lastSession: null });
   const d = await getDetails(dbPath, 'all');
   assert.equal(d.totals.calls, 0);
   assert.equal(d.totals.credits, 0);
@@ -336,4 +337,79 @@ test('DATA-1: a history database without the credits column still answers every 
   assert.equal(d.vscode.totals.requests, 4);
   assert.deepEqual(chatCost(d.vscode.totals), [null, 0, 4]);
   assert.deepEqual(await runQuery(dbPath, 'SELECT COUNT(*) AS n, COUNT(credits) AS c FROM vsc', historyPath), [{ n: 4, c: 0 }]);
+});
+
+/**
+ * A history database holding only the given VS Code Chat requests, and CLI usage rows.
+ * @param {string} dir
+ * @param {Array<{ session?: string, at: number, credits: number|null }>} requests
+ * @param {string[]} [importedSessions] CLI sessions imported from events.jsonl.
+ */
+async function chatHistory(dir, requests, importedSessions = []) {
+  const historyPath = path.join(dir, 'history.db');
+  await buildHistory({ dbPath: path.join(dir, 'none.db'), copilotDir: path.join(dir, 'none'), outPath: historyPath, vscodeUserDir: path.join(dir, 'none') });
+  const conn = openDb(historyPath);
+  insertRows(conn, 'vscode_requests', requests.map((r) => ({ session_id: r.session || 'chat', created_at: new Date(r.at).toISOString(), credits: r.credits })));
+  insertRows(conn, 'extra_usage', importedSessions.map((id) => ({ session_id: id, total_nano_aiu: 1e9, created_at: new Date().toISOString() })));
+  conn.close();
+  return historyPath;
+}
+
+/** @param {import('../usage').Summary} s */
+const chatFigures = (s) => [s.chatMonthCredits, s.chatWeekCredits, s.chatDayCredits, s.chatHourCredits];
+
+test('getSummary: chat credits cover exactly the windows of the CLI credits, for every cycle start day', async () => {
+  const now = new Date();
+  const midnight = (/** @type {number} */ daysBack) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack).getTime();
+  for (const cycleStartDay of [1, now.getDate() > 28 ? 28 : now.getDate(), 15, 28]) {
+    const cycle = usage.billingCycle(cycleStartDay, now).start.getTime();
+    // Each boundary: the first instant inside and the last second outside. Powers of two name the rows in a sum.
+    // The hour boundary moves with the clock, so its rows keep a minute's distance.
+    const times = [cycle, cycle - 1000, midnight(6), midnight(6) - 1000, midnight(0), midnight(0) - 1000, now.getTime() - 59 * 60000, now.getTime() - 61 * 60000];
+    const dir = tempDir();
+    const dbPath = createStore(dir, { events: times.map((t, i) => ({ session_id: 'cli', credits: 2 ** i, created_at: new Date(t).toISOString() })) });
+    const historyPath = await chatHistory(dir, times.map((at, i) => ({ at, credits: 2 ** i })));
+    const s = await getSummary(dbPath, historyPath, { cycleStartDay });
+    const sum = (/** @type {number} */ from) => times.reduce((a, t, i) => a + (t >= from ? 2 ** i : 0), 0);
+    assert.deepEqual(chatFigures(s), [sum(cycle), sum(midnight(6)), sum(midnight(0)), sum(now.getTime() - 3600000)], `cycle day ${cycleStartDay}`);
+    assert.deepEqual(chatFigures(s), [s.monthCredits, s.weekCredits, s.dayCredits, s.hourCredits], `cycle day ${cycleStartDay}`);
+  }
+});
+
+test('getSummary: chat requests without a recorded cost count as 0, fractions are kept', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir, { events: [{ session_id: 'cli', credits: 3 }] });
+  const at = Date.now();
+  const some = await getSummary(dbPath, await chatHistory(dir, [{ at, credits: null }, { at, credits: 1.25 }, { at, credits: 0 }]));
+  assert.deepEqual(chatFigures(some), [1.25, 1.25, 1.25, 1.25]);
+  close(some.monthCredits, 3);
+  assert.deepEqual(chatFigures(await getSummary(dbPath, await chatHistory(dir, [{ at, credits: null }]))), [0, 0, 0, 0]);
+});
+
+test('getSummary: a chat session that is also a CLI session is not counted twice', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir, { events: [{ session_id: 'used', credits: 10 }], sessions: [{ id: 'listed' }] });
+  const at = Date.now();
+  const historyPath = await chatHistory(dir, ['used', 'listed', 'imported', 'chat'].map((session, i) => ({ session, at, credits: 2 ** i })), ['imported']);
+  const s = await getSummary(dbPath, historyPath);
+  assert.deepEqual(chatFigures(s), [8, 8, 8, 8]);
+  close(s.monthCredits, 11);
+});
+
+test('getSummary: chat credits are 0 without a usable history database', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir, { events: [{ session_id: 'cli', credits: 3 }] });
+  const historyPath = await chatHistory(dir, [{ at: Date.now(), credits: 5 }]);
+  assert.deepEqual(chatFigures(await getSummary(dbPath, historyPath)), [5, 5, 5, 5]);
+  const junk = path.join(dir, 'junk.db');
+  fs.writeFileSync(junk, 'not a database, only text'.repeat(100));
+  for (const file of [undefined, '', path.join(dir, 'missing.db'), junk]) {
+    const s = await getSummary(dbPath, file);
+    assert.deepEqual(chatFigures(s), [0, 0, 0, 0], String(file));
+    close(s.monthCredits, 3);
+  }
+  const conn = openDb(historyPath);
+  conn.exec('ALTER TABLE vscode_requests DROP COLUMN credits');
+  conn.close();
+  assert.deepEqual(chatFigures(await getSummary(dbPath, historyPath)), [0, 0, 0, 0], 'a history built before the credits column');
 });
