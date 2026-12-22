@@ -340,5 +340,25 @@ test('extension wiring', async (t) => {
     assert.deepEqual(state.get('copiedSettings'), [], 'forgotten with the old value');
   });
 
+  await t.test('system notifications are off by default; the hook\'s messages show in VS Code', async () => {
+    const paths = lifecycle.hookPaths(home);
+    await setSettings({});
+    assert.match(fs.readFileSync(paths.config, 'utf8'), /^TOKEN_ALERT_SYSTEM_ALERTS=0$/m);
+    /** @type {string[]} */
+    const shown = [];
+    const { showInformationMessage, showWarningMessage } = vscode.window;
+    vscode.window.showInformationMessage = async (/** @type {any[]} */ ...a) => { shown.push(`info ${a[0]}`); return undefined; };
+    vscode.window.showWarningMessage = async (/** @type {any[]} */ ...a) => { shown.push(`warn ${a[0]}`); return undefined; };
+    const at = Math.floor(Date.now() / 1000);
+    for (const kind of ['session-end', 'hard-stop']) fs.writeFileSync(path.join(paths.state, `vscode-notice-${kind}.json`), JSON.stringify({ at, kind, text: `T ${kind}` }));
+    await commands['copilotMeter.refresh']();
+    await commands['copilotMeter.refresh']();
+    assert.deepEqual(shown.filter((s) => / T /.test(s)).sort(), ['info Copilot Spend Guard: T session-end', 'warn Copilot Spend Guard: T hard-stop']);
+    Object.assign(vscode.window, { showInformationMessage, showWarningMessage });
+    await setSettings({ hookSystemAlerts: true });
+    assert.match(fs.readFileSync(paths.config, 'utf8'), /^TOKEN_ALERT_SYSTEM_ALERTS=1$/m);
+    await setSettings({ hookSystemAlerts: undefined });
+  });
+
   for (const s of context.subscriptions) s.dispose();
 });

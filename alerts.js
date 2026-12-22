@@ -8,6 +8,8 @@
  * One alert, one channel:
  * - Every window shares <storage>/alerts. A level or session is claimed by creating a marker file
  *   exclusively ('wx'), so exactly one window shows it, once, also after a reload.
+ * - With system notifications off (hookSystemAlerts, the default) the hook shows nothing itself: VS
+ *   Code alerts at once, and shows what only the hook knows from <hook dir>/state/vscode-notice-*.json.
  * - When the hook pops up budget alerts (or the max-effort notice) itself, the levels it recorded in
  *   <hook dir>/state/month-<cycle> and day-<YYYY-MM-DD> (and max-<sid>) count as shown. The state
  *   is only read here, and validated the way hook-state.js validates the hook's override files. A
@@ -33,6 +35,9 @@ const DAY_STEPS = [100, 200, 500, 1000];
 const ACTION_DETAILS = 'Details';
 const ACTION_PAUSE = 'Pause hard stops for 1 hour';
 const ACTION_SNOOZE = 'Snooze today';
+
+/** What the hook leaves for VS Code to say, and how long it is worth saying (ms). */
+const NOTICE_KINDS = /** @type {const} */ ({ 'not-enforced': 12 * 3600000, 'hard-stop': 12 * 3600000, 'session-end': 3600000 });
 
 const LEVEL_RE = /^[0-9]{1,9}(\.[0-9]{1,9})?$/;
 const DAY_MS = 86400000;
@@ -372,7 +377,7 @@ function migrateLegacy(dir, entries, now, cycleStartDay, budget) {
 
 /**
  * @typedef {Object} Notice
- * @property {'month'|'day'|'effort'|'context'} kind
+ * @property {'month'|'day'|'effort'|'context'|'not-enforced'|'hard-stop'|'session-end'} kind
  * @property {string} text
  * @property {string[]} actions
  */
@@ -381,6 +386,7 @@ function migrateLegacy(dir, entries, now, cycleStartDay, budget) {
  * @typedef {Object} CollectInput
  * @property {string} dir Shared marker folder (<storage>/alerts).
  * @property {string} stateDir The hook's state folder; '' when the hook is not working.
+ * @property {string} [noticeDir] The state folder to read the hook's messages from, also when the hook is failing.
  * @property {import('./usage').Summary} summary
  * @property {import('./usage').Status} status
  * @property {Record<string, any>} cfg
@@ -389,6 +395,54 @@ function migrateLegacy(dir, entries, now, cycleStartDay, budget) {
  * @property {Grace} grace
  * @property {Date} [now]
  */
+
+/**
+ * A message the hook left for VS Code, or null. The file is written by another process, so only a
+ * small regular file with the expected fields counts, and its text is shown as plain text.
+ * @param {string} stateDir
+ * @param {keyof typeof NOTICE_KINDS} kind
+ * @param {number} now Epoch ms.
+ * @returns {{ at: number, text: string } | null}
+ */
+function readHookNotice(stateDir, kind, now) {
+  let v;
+  try {
+    const file = path.join(stateDir, `vscode-notice-${kind}.json`);
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.size > 4096) return null;
+    v = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== 'object' || v.kind !== kind || typeof v.text !== 'string' || !Number.isSafeInteger(v.at)) return null;
+  const age = now - v.at * 1000;
+  // A minute of tolerance for a clock that was just adjusted.
+  if (age < -60000 || age > NOTICE_KINDS[kind]) return null;
+  // VS Code turns "[label](target)" in a notification into a link; keep it text.
+  // eslint-disable-next-line no-control-regex
+  const text = v.text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\]\(/g, '] (').replace(/\s+/g, ' ').trim().slice(0, 300);
+  return text ? { at: v.at, text } : null;
+}
+
+/**
+ * The hook's messages not shown in any window yet, each claimed for this one.
+ * @param {CollectInput} input
+ * @param {number} now Epoch ms.
+ * @returns {Notice[]}
+ */
+function hookNotices(input, now) {
+  const { dir, noticeDir, cfg } = input;
+  if (!noticeDir || cfg.hookSystemAlerts !== false) return [];
+  /** @type {Notice[]} */
+  const out = [];
+  for (const kind of /** @type {Array<keyof typeof NOTICE_KINDS>} */ (Object.keys(NOTICE_KINDS))) {
+    if (kind === 'session-end' && cfg.hookSessionSummary === false) continue;
+    const n = readHookNotice(noticeDir, kind, now);
+    if (!n || !claim(dir, `notice-${kind}-${n.at}`)) continue;
+    out.push({ kind, text: n.text.startsWith(PRODUCT) ? n.text : `${PRODUCT}: ${n.text}`, actions: [ACTION_DETAILS] });
+  }
+  return out;
+}
 
 /**
  * Remembers that the hook has shown its max-effort notice. The hook deletes its own marker when the
@@ -401,7 +455,7 @@ function migrateLegacy(dir, entries, now, cycleStartDay, budget) {
  */
 function noteHookEffort(dir, stateDir, summary, cfg, live) {
   const sid = summary.lastSession ? String(summary.lastSession.id) : '';
-  if (live && stateDir && cfg.hookMaxEffortNotice !== false && hookNotifiedEffort(stateDir, sid)) claim(dir, `effort-${sid}`);
+  if (live && stateDir && cfg.hookSystemAlerts !== false && cfg.hookMaxEffortNotice !== false && hookNotifiedEffort(stateDir, sid)) claim(dir, `effort-${sid}`);
 }
 
 /**
@@ -420,9 +474,10 @@ function collect(input) {
   const out = [];
   prune(dir, now);
   noteHookEffort(dir, stateDir, summary, cfg, input.live);
+  out.push(...hookNotices(input, ms));
 
   if (cfg.notifyThresholds) {
-    const hookBudget = !!stateDir && cfg.hookPopups !== false;
+    const hookBudget = !!stateDir && cfg.hookSystemAlerts !== false && cfg.hookPopups !== false;
     const prefixes = periodPrefixes(now, cycleStartDay, cfg.monthlyBudget);
     const since = budgetSince(dir, cfg.monthlyBudget, ms);
     const alert = decideBudgetAlert({
@@ -444,7 +499,7 @@ function collect(input) {
   const sid = last && typeof last.id === 'string' && ID_RE.test(last.id) ? last.id : '';
   if (input.live && last && sid) {
     if (cfg.warnOnMaxEffort && last.effort === 'max') {
-      const hookEffort = !!stateDir && cfg.hookMaxEffortNotice !== false;
+      const hookEffort = !!stateDir && cfg.hookSystemAlerts !== false && cfg.hookMaxEffortNotice !== false;
       const key = `effort-${sid}`;
       const hookSaid = hookEffort && hookNotifiedEffort(stateDir, sid);
       if (!hookSaid && (!hookEffort || grace.due(key, ms, graceMs)) && claim(dir, key)) {
@@ -462,5 +517,5 @@ function collect(input) {
 module.exports = {
   PRODUCT, MONTH_STEPS, DAY_STEPS, ACTION_DETAILS, ACTION_PAUSE, ACTION_SNOOZE,
   monthLevel, dayLevel, decideBudgetAlert, budgetActions, budgetMessage, Grace,
-  readHookLevels, hookNotifiedEffort, noteHookEffort, shownLevels, claim, isSnoozed, snoozeToday, prune, migrateLegacy, collect,
+  readHookLevels, readHookNotice, hookNotifiedEffort, noteHookEffort, shownLevels, claim, isSnoozed, snoozeToday, prune, migrateLegacy, collect,
 };

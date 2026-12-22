@@ -279,7 +279,7 @@ function activate(context) {
       vscode.window.showInformationMessage(`Copilot Spend Guard: the Copilot CLI hook is not installed in ${paths.hooksDir}.`);
       return;
     }
-    const consequence = cfg.hardStopEnabled ? ' Hard stops, budget popups and session summaries in Copilot CLI stop working.' : ' Budget popups and session summaries in Copilot CLI stop.';
+    const consequence = cfg.hardStopEnabled ? ' Hard stops and the cost at the end of a session stop working.' : ' The cost at the end of a session is no longer shown.';
     const ok = await vscode.window.showWarningMessage(
       `Remove the Copilot CLI hook from ${paths.hooksDir}? Its state and config.env are removed too.${consequence}`,
       { modal: true }, 'Remove hook');
@@ -667,13 +667,14 @@ function activate(context) {
       // Before the focus check: the hook's marker is gone once the session has ended.
       alerts.noteHookEffort(alertDir, stateDir, summary, cfg, live);
       if (vscode.window.state && !vscode.window.state.focused) return;
-      notices = alerts.collect({ dir: alertDir, stateDir, summary, status: st, cfg, live, pausedUntil: pausedUntil(), grace: alertGrace });
+      notices = alerts.collect({ dir: alertDir, stateDir, noticeDir: lifecycle.hookPaths(copilotHome()).state, summary, status: st, cfg, live, pausedUntil: pausedUntil(), grace: alertGrace });
     } catch (err) {
       logError('Could not check the alerts', err);
       return;
     }
     for (const n of notices) {
-      vscode.window.showWarningMessage(n.text, ...n.actions).then(async (/** @type {string|undefined} */ a) => {
+      const show = n.kind === 'session-end' ? vscode.window.showInformationMessage : vscode.window.showWarningMessage;
+      show(n.text, ...n.actions).then(async (/** @type {string|undefined} */ a) => {
         if (a === alerts.ACTION_DETAILS) await showDetails();
         else if (a === alerts.ACTION_SNOOZE) alerts.snoozeToday(alertDir, new Date());
         else if (a === alerts.ACTION_PAUSE) {

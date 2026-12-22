@@ -48,7 +48,7 @@ function menuItems(o) {
     for (const p of PAUSE_CHOICES) items.push({ label: `$(debug-pause) Pause hard stops for ${p.label}`, action: 'pause', minutes: p.minutes });
   }
 
-  if (o.hookFix === 'install') items.push({ label: '$(plug) Install the Copilot CLI hook', description: 'Needed for popups and hard stops in Copilot CLI', action: 'hook' });
+  if (o.hookFix === 'install') items.push({ label: '$(plug) Install the Copilot CLI hook', description: 'Needed for hard stops in Copilot CLI', action: 'hook' });
   else if (o.hookFix === 'update') items.push({ label: '$(sync) Update the Copilot CLI hook', description: 'The installed hook is outdated', action: 'hook' });
   else items.push({ label: '$(plug) Reinstall the Copilot CLI hook', description: o.hookInstalled ? 'Installed' : '', action: 'hook' });
 

@@ -48,14 +48,15 @@ const SETTINGS = [
   { key: 'statusBarLamps', group: 'Status bar', type: 'boolean', default: true, label: 'Show warning lamps', description: 'Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. When off, a pulse icon marks a live session.' },
 
   // Alerts in VS Code
-  { key: 'notifyThresholds', group: 'Alerts in VS Code', type: 'boolean', default: false, label: 'Warn when budget thresholds are crossed', description: 'Show a VS Code warning when a monthly or daily budget threshold is crossed. The Copilot CLI hook shows its own popups.' },
+  { key: 'notifyThresholds', group: 'Alerts in VS Code', type: 'boolean', default: true, label: 'Warn when budget thresholds are crossed', description: 'Show a VS Code warning when a monthly or daily budget threshold is crossed.' },
   { key: 'warnOnMaxEffort', group: 'Alerts in VS Code', type: 'boolean', default: true, label: 'Warn when a session runs on max effort', description: 'Show a VS Code warning, once per session, when the live session uses reasoning effort "max".' },
   { key: 'warnContextTokens', group: 'Alerts in VS Code', type: 'number', default: 400000, min: 0, step: 50000, integer: true, label: 'Warn when context exceeds (tokens, 0 = off)', description: 'Show a VS Code warning, once per session, when the live session sends more than this many tokens of context per call.' },
 
   // Copilot CLI hook
-  { key: 'hookPopups', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Budget popups', description: 'The token-alert hook shows a popup when a budget threshold is crossed.' },
-  { key: 'hookMaxEffortNotice', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Max-effort notification', description: 'The token-alert hook notifies once per session that reasoning effort is "max".' },
-  { key: 'hookSessionSummary', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Cost notification when a session ends', description: 'The token-alert hook shows what the session cost when it ends.' },
+  { key: 'hookSystemAlerts', group: 'Copilot CLI hook', type: 'boolean', default: false, label: 'Also show system notifications', description: 'Let the Copilot CLI hook show its own notifications and popups outside VS Code. When off, alerts appear only in VS Code, so none are shown while VS Code is closed. The question at a hard stop is always a system dialog.' },
+  { key: 'hookPopups', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'System notifications: budget thresholds', description: 'With system notifications on, the hook shows a popup when a budget threshold is crossed.' },
+  { key: 'hookMaxEffortNotice', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'System notifications: max effort', description: 'With system notifications on, the hook notifies once per session that reasoning effort is "max".' },
+  { key: 'hookSessionSummary', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Show the cost when a session ends', description: 'Show what a Copilot CLI session cost when it ends, in VS Code or, with system notifications on, as a system notification. Needs the hook.' },
 
   // Hard stops: the hook denies tool calls, which ends the agent's run. Off unless enabled.
   { key: 'hardStopEnabled', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Enable hard stops', description: 'Let the token-alert hook block Copilot CLI tool calls once a limit below is reached. After Stop, the session stays blocked until you send it a new prompt, raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.' },

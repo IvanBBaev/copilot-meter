@@ -226,13 +226,57 @@ test('P4-7: with an unwritable marker folder an alert shows once per window, not
   assert.equal(alerts.collect(a).length, 0);
 });
 
+test('hookSystemAlerts off: VS Code alerts at once and ignores what the hook recorded', () => {
+  const state = tempDir();
+  fs.writeFileSync(path.join(state, `month-${cycleKey(1, NOW)}`), '100\n');
+  fs.writeFileSync(path.join(state, 'max-sess-1'), '');
+  const a = /** @type {any} */ (input({ stateDir: state, cfg: { ...cfg, hookSystemAlerts: false } }));
+  assert.deepEqual(alerts.collect(a).map((n) => n.kind), ['month', 'effort', 'context']);
+});
+
+test('messages of the hook show once across windows, only with system alerts off', () => {
+  const state = tempDir();
+  const at = Math.floor(NOW.getTime() / 1000);
+  const put = (/** @type {string} */ kind, over = {}) => fs.writeFileSync(path.join(state, `vscode-notice-${kind}.json`), JSON.stringify({ at, kind, text: `text of ${kind}`, ...over }));
+  put('not-enforced');
+  put('hard-stop', { text: 'Copilot Spend Guard: stopped' });
+  put('session-end');
+  const quiet = { ...cfg, notifyThresholds: false, warnOnMaxEffort: false, warnContextTokens: 0, hookSystemAlerts: false };
+  const a = /** @type {any} */ (input({ noticeDir: state, live: false, cfg: quiet }));
+  assert.deepEqual(alerts.collect({ ...a, cfg: { ...quiet, hookSystemAlerts: true } }), [], 'the hook shows them itself');
+  assert.deepEqual(alerts.collect({ ...a, cfg: { ...quiet, hookSessionSummary: false } }).map((n) => n.text), ['Copilot Spend Guard: text of not-enforced', 'Copilot Spend Guard: stopped']);
+  assert.deepEqual(alerts.collect({ ...a, grace: new alerts.Grace() }).map((n) => n.kind), ['session-end']);
+  assert.deepEqual(alerts.collect(a), []);
+  put('hard-stop', { at: at + 30 });
+  assert.deepEqual(alerts.collect(a).map((n) => n.kind), ['hard-stop'], 'a new time is a new message');
+});
+
+test('messages of the hook are validated and shown as plain text', () => {
+  const state = tempDir();
+  const ms = NOW.getTime();
+  const at = Math.floor(ms / 1000);
+  const file = path.join(state, 'vscode-notice-session-end.json');
+  const read = (/** @type {any} */ v) => {
+    fs.writeFileSync(file, typeof v === 'string' ? v : JSON.stringify({ at, kind: 'session-end', text: 'ok', ...v }));
+    return alerts.readHookNotice(state, 'session-end', ms);
+  };
+  assert.equal(alerts.readHookNotice(state, 'session-end', ms), null, 'no file');
+  assert.deepEqual(read({}), { at, text: 'ok' });
+  assert.equal(read({ text: 'a\n\x1b[1mb [x](command:evil)' })?.text, 'a [1mb [x] (command:evil)');
+  assert.equal(read({ text: 'x'.repeat(1000) })?.text.length, 300);
+  for (const bad of ['', '{', 'null', '[]', { kind: 'hard-stop' }, { text: 5 }, { text: ' \n' }, { at: '1' }, { at: 1.5 }, { at: at - 3700 }, { at: at + 120 }, { text: 'x'.repeat(5000) }]) assert.equal(read(bad), null, JSON.stringify(bad).slice(0, 60));
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  assert.equal(alerts.readHookNotice(state, 'session-end', ms), null, 'a directory');
+});
+
 for (const impl of /** @type {const} */ (['node', 'bash'])) {
   test(`contract (${impl} hook): dollar settings reach the hook through config.env, and its levels and max-effort marker are read back`, { skip: impl === 'bash' && !BASH_OK && 'the bash hook needs /bin/bash and /usr/bin/sqlite3' }, () => {
     const sid = '11111111-2222-3333-4444-555555555555';
     const h = hookHome({ impl });
     h.addUsage(sid, 1000, { effort: 'max' });
     /** @type {Record<string, any>} */
-    const values = { ...defaultValues(), monthlyBudgetUsd: 10, hardStopEnabled: true, hardStopDailyUsd: 5, hardStopAskToContinue: false };
+    const values = { ...defaultValues(), monthlyBudgetUsd: 10, hardStopEnabled: true, hardStopDailyUsd: 5, hardStopAskToContinue: false, hookSystemAlerts: true };
     deriveConfig(values, new Set(['monthlyBudgetUsd', 'hardStopDailyUsd']), {});
     lifecycle.writeHookConfigFile(h.home, lifecycle.hookConfigText(values, 0));
     const cfg = readHookConfig(h.paths.config);
