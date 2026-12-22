@@ -44,10 +44,19 @@ function fixture(t, nanoCredits, monthly, workdays) {
     },
     sessionOverride: path.join(dir, 'state', 'allow-sample'),
     /** @param {string} event */
-    run: (event) => execFileSync('bash', [hook, event], { env, input: '{}', encoding: 'utf8' }),
+    run: (event, input = '{}') => execFileSync('bash', [hook, event], { env, input, encoding: 'utf8' }),
+    dbPath: path.join(dir, 'session-store.db'),
     log: path.join(dir, 'state', 'alerts.log'),
   };
 }
+
+test('a late write cannot replace the current session effort in the hook report', options, (t) => {
+  const hook = fixture(t, 1000000000, '10', '1');
+  execFileSync('sqlite3', [hook.dbPath, `
+    INSERT INTO assistant_usage_events VALUES (2, 'sample', '2001-01-01T00:00:00Z', 1000000000, 'max');
+  `]);
+  assert.match(hook.run('report', JSON.stringify({ sessionId: 'sample' })), /effort low/);
+});
 
 for (const scope of ['SESSION', 'DAY', 'MONTH']) {
   test(`${scope} hard stop waits for the full credit`, options, (t) => {

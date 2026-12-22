@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { buildHistory } = require('../history');
-const { getSummary, runQuery } = require('../usage');
+const { getDetails, getSummary, runQuery } = require('../usage');
 
 test('live usage takes precedence over imported history without multiplying session and turn rows', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-meter-history-'));
@@ -85,4 +85,32 @@ test('a session without usage leaves no orphaned prompt in the history database'
     data: { usage: { copilotUsage: { totalNanoAiu: 1e9 } } } }));
   assert.equal((await buildHistory(opts)).cliSessions, 1);
   assert.deepEqual(await runQuery(opts.outPath, query), [{ user_message: 'Pending' }]);
+});
+
+test('late writes do not replace the latest live session or its reasoning effort', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-late-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'store.db');
+  const outPath = path.join(dir, 'history.db');
+  await buildHistory({ dbPath, outPath, copilotDir: dir, vscodeUserDir: dir });
+  execFileSync('sqlite3', [dbPath], { input: `
+    ATTACH '${outPath.replace(/'/g, "''")}' AS h;
+    CREATE TABLE assistant_usage_events AS SELECT 0 AS id, * FROM h.extra_usage WHERE 0;
+    CREATE TABLE sessions AS SELECT * FROM h.extra_sessions WHERE 0;
+    CREATE TABLE turns AS SELECT * FROM h.extra_turns WHERE 0;
+    CREATE TABLE session_files(session_id, tool_name, first_seen_at);
+    CREATE TABLE session_refs(ref_type, created_at);
+    INSERT INTO assistant_usage_events (id, session_id, created_at, reasoning_effort, total_nano_aiu) VALUES
+      (1, 'current', '2026-01-02T03:04:05.001Z', 'low', 1000000000),
+      (2, 'current', '2026-01-02T03:04:05.001Z', 'high', 2000000000),
+      (3, 'current', '2026-01-02T03:04:05.000Z', 'max', 3000000000),
+      (4, 'old', '2026-01-01T10:00:00.000Z', 'max', 4000000000);
+  ` });
+  const { lastSession } = await getSummary(dbPath, outPath);
+  assert.equal(lastSession?.id, 'current');
+  assert.equal(lastSession?.effort, 'high');
+  assert.equal(lastSession?.credits, 6);
+  assert.equal(lastSession?.calls, 3);
+  const { topSessions } = await getDetails(dbPath, 'all', outPath);
+  assert.equal(topSessions[0].effort, 'high');
 });

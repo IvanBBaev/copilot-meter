@@ -108,7 +108,7 @@ read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano effort 
       COALESCE(SUM(e.total_nano_aiu), 0),
       COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0),
       COALESCE((SELECT NULLIF(reasoning_effort, '') FROM assistant_usage_events
-                WHERE session_id = '$session_id' ORDER BY id DESC LIMIT 1), '-')
+                WHERE session_id = '$session_id' ORDER BY created_at DESC, id DESC LIMIT 1), '-')
     FROM assistant_usage_events e, b
     WHERE e.created_at >= b.m;" 2>/dev/null
 )

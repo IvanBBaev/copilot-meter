@@ -84,7 +84,7 @@ function viewArgs(dbPath, historyPath) {
   // The CLI can persist a previously imported session between history rebuilds.
   // Match buildHistory's usage ownership, but prefer live metadata independently.
   const archivedUsage = h ? `
-    UNION ALL SELECT ${USAGE_COLUMNS} FROM h.extra_usage
+    UNION ALL SELECT ${USAGE_COLUMNS}, rowid AS event_id FROM h.extra_usage
     WHERE ${sameStore} AND session_id NOT IN (
       SELECT session_id FROM main.assistant_usage_events WHERE session_id IS NOT NULL
     )` : '';
@@ -96,7 +96,7 @@ function viewArgs(dbPath, historyPath) {
     WHERE ${sameStore} AND NOT EXISTS (
       SELECT 1 FROM main.turns AS t WHERE t.session_id = a.session_id AND t.turn_index = a.turn_index
     )` : '';
-  stmts.push(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS} FROM main.assistant_usage_events${archivedUsage}`);
+  stmts.push(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS}, id AS event_id FROM main.assistant_usage_events${archivedUsage}`);
   stmts.push(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${archivedSessions}`);
   stmts.push(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${archivedTurns}`);
   stmts.push(h
@@ -183,7 +183,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
     runQuery(
       dbPath,
       `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
-                  FROM assistant_usage_events ORDER BY id DESC LIMIT 1)
+                  FROM assistant_usage_events ORDER BY created_at DESC, id DESC LIMIT 1)
       SELECT l.session_id AS id, l.created_at AS lastAt, s.summary AS summary, s.cwd AS cwd,
         (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id) ${CR} AS credits,
         (SELECT COUNT(*) FROM ev WHERE session_id = l.session_id) AS calls,
@@ -327,7 +327,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
           AND ${promptFilter}) AS prompts,
         (SELECT COUNT(*) FROM session_files f WHERE f.session_id = top.id
           AND replace(f.first_seen_at, ' ', 'T') >= p.s) AS files,
-        (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id ORDER BY x.created_at DESC LIMIT 1) AS effort
+        (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id ORDER BY x.created_at DESC, x.event_id DESC LIMIT 1) AS effort
       FROM top CROSS JOIN p LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`),
     q(`WITH ${P}, top AS (
         SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
