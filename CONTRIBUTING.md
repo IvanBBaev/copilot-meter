@@ -57,13 +57,6 @@ commit with `git commit -s`, which adds a `Signed-off-by:` line with your name a
 ## Releases (maintainer)
 
 Bump `version` in `package.json`, move the **Unreleased** entries in `CHANGELOG.md` under the new
-version with its date, commit, then push a matching tag:
-
-```bash
-git tag vX.Y.Z && git push origin vX.Y.Z
-```
-
-`.github/workflows/release.yml` checks the code, builds the macOS packages (arm64 and x64) with
-`vsce`, publishes to the VS Code Marketplace, Open VSX and npm when the `VSCE_PAT`, `OVSX_PAT` and
-`NPM_TOKEN` repository secrets are set, and attaches the `.vsix` files to a GitHub release. Never
-move a tag that has been pushed; release a new patch version instead.
+version, merge to `main` and push a `vX.Y.Z` tag. The release workflow, its one-time setup and how
+to re-run or dry-run it are described in [RELEASING.md](RELEASING.md). Never move a tag that has
+been pushed; release a new patch version instead.
