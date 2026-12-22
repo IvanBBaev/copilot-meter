@@ -150,3 +150,112 @@ test('detailsParts carries the setting values and changed keys for in-place upda
   // The page script is valid JavaScript.
   assert.doesNotThrow(() => new Function(view.SCRIPT));
 });
+
+/** A details object with plain values for the layout tests. */
+function plainDetails(period = 'month') {
+  const d = /** @type {any} */ (hostileDetails(period));
+  d.daily = [{ day: '2026-12-21', credits: 200, calls: 9 }, { day: '2026-12-01', credits: 50, calls: 2 }];
+  d.hourly = [{ hour: 9, credits: 40, calls: 3 }];
+  d.monthly = [{ month: '2026-12', credits: 950, calls: 30 }, { month: '2026-11', credits: 2100, calls: 50 }];
+  return d;
+}
+const liveSummary = { ...summary, lastSession: { id: 's', lastAt: new Date(NOW - 30000).toISOString(), summary: `LIVE${EVIL}`, cwd: '/r/proj', credits: 42, calls: 7, effort: 'max', model: 'm1', contextTokens: 500000 } };
+
+test('4.3: live session, budget, period, insights, charts, breakdowns, then settings', () => {
+  const html = markup(view.detailsHtml(/** @type {any} */ (model({ summary: liveSummary, details: plainDetails() })), 'n'));
+  const order = ['Live Copilot CLI session', 'class="budget"', 'role="toolbar"', 'Spend over time', '>Breakdown<', 'Most expensive sessions', 'id="more-metrics"', '<details id="settings">'];
+  const at = order.map((s) => html.indexOf(s));
+  at.forEach((i, k) => assert.ok(i > 0, `${order[k]} is present`));
+  assert.deepEqual([...at].sort((a, b) => a - b), at, 'in this order');
+  assert.ok(html.indexOf('</main>') < html.indexOf('<details id="settings">'), 'settings below the report');
+  assert.match(html, /data-action="showSettings"/);
+  assert.match(html, /Your budget: /, 'the header calls monthlyBudget a budget');
+  assert.match(html, /effort max <span class="flag">expensive<\/span>/);
+  assert.match(html, /context 500K tokens <span class="flag">large<\/span>/);
+  assert.match(html, /LIVE&lt;script/);
+  // Performance tiles moved behind "More metrics".
+  assert.ok(html.indexOf('Time to first token') > html.indexOf('id="more-metrics"'));
+});
+
+test('4.3: no live panel without a recent call; hidePrompts hides the live summary', () => {
+  const old = { ...liveSummary, lastSession: { ...liveSummary.lastSession, lastAt: new Date(NOW - 3600000).toISOString() } };
+  assert.doesNotMatch(view.detailsHtml(/** @type {any} */ (model({ summary: old, details: plainDetails() })), 'n'), /Live Copilot CLI session/);
+  const hidden = markup(view.detailsHtml(/** @type {any} */ (model({ summary: liveSummary, details: plainDetails() }, cfg({ hidePrompts: true }))), 'n'));
+  assert.match(hidden, /Live Copilot CLI session/);
+  assert.doesNotMatch(hidden, /LIVE/);
+});
+
+test('4.4: daily chart with the daily budget line and a cumulative chart for this month', () => {
+  const html = markup(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails() })), 'n'));
+  assert.match(html, /<svg class="chart" viewBox="0 0 720 220" role="img" aria-labelledby="ch-daily-t ch-daily-d"><title id="ch-daily-t">Daily spend<\/title><desc id="ch-daily-d">/);
+  assert.match(html, /Daily budget \$0\.90/);
+  assert.match(html, /<line class="ref"/);
+  assert.match(html, /aria-labelledby="ch-cum-t ch-cum-d"/);
+  assert.match(html, /<polyline class="cum"/);
+  assert.match(html, /class="pace"/);
+  assert.match(html, /Budget \$19\.00/);
+  assert.match(html, /<title>Dec 21: \$2\.00 · 221% of the daily budget · 9 calls<\/title>/);
+  assert.match(html, /<details class="astable" id="tbl-daily" data-keep><summary>Show as table<\/summary>/);
+  assert.doesNotMatch(html, /NaN|undefined|Infinity/);
+});
+
+test('4.4: today charts hours, all time charts months against the monthly budget, other periods no cumulative chart', () => {
+  const today = markup(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails('today') })), 'n'));
+  assert.match(today, /Spend by hour today/);
+  assert.doesNotMatch(today, /ch-daily|ch-cum/);
+  const all = markup(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails('all') })), 'n'));
+  assert.match(all, /Spend per calendar month/);
+  assert.match(all, /Monthly budget \$19\.00/);
+  assert.match(all, /Nov 2026/);
+  const week = markup(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails('week') })), 'n'));
+  assert.match(week, /ch-daily/);
+  assert.doesNotMatch(week, /ch-cum/);
+  for (const h of [today, all, week]) assert.doesNotMatch(h, /NaN|Infinity/);
+});
+
+test('4.4: chart helpers: round dollar ticks, period days, bars without inline styles', () => {
+  assert.deepEqual(view.ticks(950, 0.01), { top: 1000, list: [0, 250, 500, 750, 1000] });
+  assert.deepEqual(view.ticks(0, 0.01).list, [0, 1]);
+  assert.equal(view.ticks(130, 0).top, 150);
+  const month = view.periodDays('month', new Date(2026, 11, 22, 12), 15);
+  assert.equal(month.keys[0], '2026-12-15');
+  assert.equal(month.keys.length, 31);
+  assert.equal(month.keys[month.todayIdx], '2026-12-22');
+  const week = view.periodDays('week', new Date(2026, 0, 3, 12), 1);
+  assert.deepEqual([week.keys[0], week.keys[6], week.todayIdx], ['2025-12-28', '2026-01-03', 6]);
+  const svg = view.barChart({ id: 'x', title: 'T <b>', desc: 'D', price: 0.01, fmt: String, ref: { value: 5, label: 'Ref <i>' },
+    points: [{ label: 'a', value: 10, tip: 'tip <s>' }, { label: 'b', value: 0, tip: '' }] });
+  assert.match(svg, /T &lt;b&gt;/);
+  assert.match(svg, /tip &lt;s&gt;/);
+  assert.match(svg, /Ref &lt;i&gt;/);
+  assert.equal((svg.match(/class="col"/g) || []).length, 1, 'no column for a zero');
+  assert.doesNotMatch(svg, /style=/);
+});
+
+test('6.7: the comparison line and tile deltas say the change in words', () => {
+  const comparison = { period: 'month', label: 'the same point of the previous billing month', from: '2026-11-01T00:00:00.000Z', to: '2026-11-22T12:00:00.000Z',
+    previous: { credits: 100, calls: 10, sessions: 2 }, previousFull: { credits: 300, calls: 20, sessions: 4, label: 'the whole previous billing month' } };
+  const html = markup(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails(), comparison })), 'n'));
+  assert.match(html, /Compared with the same point of the previous billing month/);
+  assert.match(html, /▲ 20% more than then/, '120 credits against 100');
+  assert.match(html, /The whole previous billing month: \$3\.00/);
+  assert.match(html, /▲ 200% more than before/, '30 calls against 10');
+  // A comparison for another period (a stale one) is not shown.
+  assert.doesNotMatch(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails('week'), comparison })), 'n'), /Compared with/);
+  assert.match(view.deltaHtml(50, 100, 'x'), /class="delta down">▼ 50% less than x/);
+  assert.match(view.deltaHtml(100, 100.4, 'x'), /about the same as x/);
+  assert.match(view.deltaHtml(5, 0, 'x'), /new: nothing in x/);
+  assert.equal(view.deltaHtml(0, 0, 'x'), '');
+});
+
+test('6.7: filterable tables, a filter box and name cells that set the filter', () => {
+  const html = markup(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails() })), 'n'));
+  assert.match(html, /<input type="search" id="flt"/);
+  assert.match(html, /<select id="flt-scope"/);
+  for (const scope of ['repo', 'model', 'session', 'prompt', 'day']) assert.match(html, new RegExp(`class="tbl" data-filter="${scope}"`));
+  assert.match(html, /<button class="link" data-set-filter="&lt;script&gt;alert\(1\)&lt;\/script&gt;&lt;img src=x onerror=alert\(2\)&gt;&quot;&#39;&amp;" data-scope="model"/);
+  assert.match(view.table(['A'], ['<tr></tr>'], 'repo'), /<p class="muted nomatch" hidden>/);
+  assert.doesNotMatch(view.table(['A'], ['<tr></tr>']), /data-filter|nomatch/);
+  // The page script handles the filter and keeps disclosures open across updates.
+  for (const s of ['applyFilter', 'setFilter', 'applyOpen', "'showSettings'", "'clearFilter'"]) assert.ok(view.SCRIPT.includes(s), s);
+});

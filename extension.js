@@ -11,6 +11,8 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { runQuery, getSummary, getDetails, computeStatus, toBudget, PERIOD_LABELS } = require('./usage');
+const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
+const { getComparison } = require('./compare');
 const { buildHistory } = require('./history');
 const { ALL_SETTINGS, LEGACY_SETTINGS, validateSetting, reconcileSettings } = require('./settings');
 const { deriveConfig, migrationUpdates } = require('./settings-migration');
@@ -637,8 +639,13 @@ function activate(context) {
   async function viewModel() {
     if (!fs.existsSync(cfg.dbPath)) return { ...baseModel(), noStore: true };
     if (cfg.importHistory && !historyStats) await loadHistoryStats();
+    // The comparison is extra: if its query fails the view still shows the period.
+    const comparison = getComparison(cfg.dbPath, panelPeriod, history(), { cycleStartDay: cfg.billingCycleStartDay }).catch((err) => {
+      logError('Could not compare with the previous period', err);
+      return null;
+    });
     const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
-    return { ...baseModel(), summary, status: computeStatus(summary, toBudget(cfg)), details };
+    return { ...baseModel(), summary, status: computeStatus(summary, toBudget(cfg)), details, comparison: await comparison };
   }
 
   /**

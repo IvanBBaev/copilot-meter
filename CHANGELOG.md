@@ -10,6 +10,7 @@ dates are those of the first commit.
 ### Added
 
 - `SECURITY.md`, `CONTRIBUTING.md`, issue templates and Dependabot configuration.
+- Details view: live session panel, budget meter, insights and a daily spend chart (daily budget line; cumulative month against the budget and an even pace) come first, breakdowns follow, rarer metrics sit under "More metrics" and the settings form moved to the end; the period is compared with as long a stretch of the previous one, and a filter box narrows the repository, model, session and prompt tables.
 - A Node.js implementation of the Copilot CLI hook (`hook/token-alert.js`) with the same behaviour,
   settings and state files as the bash one. `copilot-meter install-hook` now installs it, run with
   the absolute path of the current `node` and falling back to the bash script if that binary is
