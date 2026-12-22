@@ -70,7 +70,7 @@ const SETTINGS = [
   // Details view
   { key: 'defaultDetailsPeriod', group: 'Details view', type: 'enum', default: 'month', options: [{ value: 'today', label: 'Today' }, { value: 'week', label: 'Last 7 days' }, { value: 'month', label: 'This month' }, { value: '30d', label: 'Last 30 days' }, { value: 'all', label: 'All time' }], label: 'Opens with period', description: 'Period the details view opens with.' },
   { key: 'hidePrompts', group: 'Details view', type: 'boolean', default: false, label: 'Hide prompt and session text', description: 'Replace prompt text and session summaries with placeholders, for screen sharing.' },
-  { key: 'showVscodeChat', group: 'Details view', type: 'boolean', default: true, label: 'Show the VS Code Copilot Chat section', description: 'Show token usage of Copilot Chat in VS Code (no cost is recorded for it).' },
+  { key: 'showVscodeChat', group: 'Details view', type: 'boolean', default: true, label: 'Show the VS Code Copilot Chat section', description: 'Show token usage of Copilot Chat in VS Code, and its cost where VS Code recorded one. It is not part of the budget.' },
 
   // Data: kept in the form, because the no-store panel points here.
   { key: 'dbPath', group: 'Data', type: 'string', default: '', label: 'Path to session-store.db', description: 'Absolute path to the Copilot CLI session-store.db (~ is allowed). Empty uses $COPILOT_HOME or ~/.copilot. Only the user setting is read.' },

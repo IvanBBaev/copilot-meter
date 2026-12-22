@@ -259,3 +259,28 @@ test('6.7: filterable tables, a filter box and name cells that set the filter', 
   // The page script handles the filter and keeps disclosures open across updates.
   for (const s of ['applyFilter', 'setFilter', 'applyOpen', "'showSettings'", "'clearFilter'"]) assert.ok(view.SCRIPT.includes(s), s);
 });
+
+test('2.1: VS Code Chat cost is shown apart: partial, complete, not recorded, never $0', () => {
+  const render = (/** @type {Record<string, any>} */ over) => {
+    const details = hostileDetails();
+    const cost = { credits: 810.3, requestsWithCost: 64, requestsWithoutCost: 453 };
+    details.vscode = /** @type {any} */ ({
+      totals: { requests: 517, sessions: 3, promptTokens: 10, ...cost, ...over },
+      byModel: [{ model: 'partial', requests: 517, promptTokens: 5, ...cost }, { model: 'none', requests: 2, promptTokens: 5, credits: null, requestsWithCost: 0, requestsWithoutCost: 2 }],
+      byWorkspace: [{ workspace: '/w/full', sessions: 1, requests: 4, promptTokens: 5, credits: 100, requestsWithCost: 4, requestsWithoutCost: 0 }],
+      daily: [{ day: '2026-12-01', requests: 1, promptTokens: 5 }],
+    });
+    return markup(view.detailsHtml(/** @type {any} */ (model({ details }, cfg({ usdPerCredit: 0.01 }))), 'n'));
+  };
+  const row = (/** @type {string} */ html, /** @type {string} */ name) => (html.match(/<tr>.*?<\/tr>/gs) || []).find((r) => r.includes(name)) || '';
+  const html = render({});
+  assert.match(html, /Recorded cost<\/div><div class="v">\$8\.10<\/div><div class="s">recorded for 64 of 517 requests · not part of the budget above/);
+  assert.match(row(html, '>partial<'), /\$8\.10 <span class="muted">\(64 of 517 requests\)/);
+  assert.match(row(html, '>none<'), /<td class="n">not recorded<\/td>/);
+  assert.match(row(html, '>full<'), /<td class="n">\$1\.00<\/td>/);
+  assert.match(row(html, '2026-12-01'), /not recorded/, 'a usage.js without the cost fields');
+  assert.match(render({ credits: null, requestsWithCost: 0, requestsWithoutCost: 517 }), /<div class="v">not recorded<\/div><div class="s">VS Code recorded no cost/);
+  assert.doesNotMatch(html, /tokens only|does not record cost/);
+  const without = markup(view.detailsHtml(/** @type {any} */ (model({}, cfg({ showVscodeChat: false, usdPerCredit: 0.01 }))), 'n'));
+  assert.doesNotMatch(without, /Recorded cost/);
+});

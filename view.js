@@ -101,6 +101,20 @@ function tile(label, value, sub, cls = '') {
   return `<div class="tile ${cls}"><div class="l">${escapeHtml(label)}${flag}</div><div class="v">${value}</div><div class="s">${sub}</div></div>`;
 }
 
+/**
+ * Recorded cost of a group of VS Code Chat requests. VS Code records it for some requests only, so
+ * a group without any says "not recorded" (never $0) and a partial one says how much it covers.
+ * @param {Record<string, any>} r credits, requestsWithCost, requestsWithoutCost
+ * @param {Record<string, any>} cfg
+ * @returns {{ cost: string, coverage: string }} Escaped HTML; coverage is '' when the cost is complete.
+ */
+function chatCost(r, cfg) {
+  const known = num(r.requestsWithCost);
+  if (known === 0 || r.credits == null) return { cost: 'not recorded', coverage: '' };
+  const missing = num(r.requestsWithoutCost);
+  return { cost: escapeHtml(usd(r.credits, cfg)), coverage: missing > 0 ? `${int(known)} of ${int(known + missing)}` : '' };
+}
+
 /** @param {HookView} hookInfo */
 function hookLine(hookInfo) {
   const buttons = [
@@ -704,13 +718,24 @@ function dataHtml(m) {
   </details>`;
   }
 
-  // VS Code Chat records tokens per request but no cost, so it gets its own section without dollars.
+  // VS Code Chat records a cost for some requests only, and an overlap with the CLI figures cannot be
+  // ruled out, so its cost stays in this section and never enters totals, budget or forecast.
   const v = d.vscode;
   const vt = v.totals || {};
+  const chatTotal = chatCost(vt, cfg);
+  const chatCostSub = num(vt.requestsWithCost) === 0
+    ? 'VS Code recorded no cost for these requests'
+    : `${chatTotal.coverage ? `recorded for ${chatTotal.coverage} requests` : 'recorded for every request'} · not part of the budget above`;
+  /** @param {Record<string, any>} r */
+  const chatCell = (r) => {
+    const c = chatCost(r, cfg);
+    return `<td class="n">${c.cost}${c.coverage ? ` <span class="muted">(${c.coverage} requests)</span>` : ''}</td>`;
+  };
   const vscodeHtml = num(vt.requests) === 0
     ? '<p class="muted">No VS Code Chat requests with token data in this period.</p>'
     : `<div class="tiles">
         ${tile('Requests', int(vt.requests), `${int(vt.sessions)} chat sessions`)}
+        ${tile('Recorded cost', chatTotal.cost, chatCostSub)}
         ${tile('Prompt tokens', tokens(vt.promptTokens), `avg ${tokens(vt.avgPrompt)} per request`)}
         ${tile('Output tokens', tokens(vt.outputTokens), '')}
         ${tile('Tool rounds', int(vt.toolRounds), `${dec1(num(vt.toolRounds) / Math.max(1, num(vt.requests)))} per request`)}
@@ -718,12 +743,12 @@ function dataHtml(m) {
         ${tile('Avg response time', duration(vt.avgElapsedMs), `${e(localTime(vt.firstAt))} – ${e(localTime(vt.lastAt))}`)}
       </div>
       <div class="grid2">
-        <section><h2>VS Code Chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', ''],
-          v.byModel.map((r) => `<tr><td>${e(r.model)}</td><td class="n">${int(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxOf(v.byModel, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'model')}</section>
-        <section><h2>VS Code Chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', ''],
-          v.byWorkspace.map((r) => `<tr><td>${e(path.basename(String(r.workspace || '')) || r.workspace)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${bar(r.promptTokens, maxOf(v.byWorkspace, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'repo')}</section>
-        <section><h2>VS Code Chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', ''],
-          v.daily.map((r) => `<tr><td>${e(r.day)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxOf(v.daily, 'promptTokens'), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`), 'day')}</section>
+        <section><h2>VS Code Chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', '#Recorded cost', ''],
+          v.byModel.map((r) => `<tr><td>${e(r.model)}</td><td class="n">${int(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byModel, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'model')}</section>
+        <section><h2>VS Code Chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', '#Recorded cost', ''],
+          v.byWorkspace.map((r) => `<tr><td>${e(path.basename(String(r.workspace || '')) || r.workspace)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byWorkspace, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'repo')}</section>
+        <section><h2>VS Code Chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', '#Recorded cost', ''],
+          v.daily.map((r) => `<tr><td>${e(r.day)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.daily, 'promptTokens'), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`), 'day')}</section>
       </div>`;
 
   const history = cfg.importHistory ? m.history || null : null;
@@ -740,7 +765,7 @@ function dataHtml(m) {
   ${toolbar}
   ${compareLine}
   ${periodHtml}
-  ${cfg.showVscodeChat ? `<h2 class="big">VS Code Copilot Chat <span class="muted">(tokens only: VS Code does not record cost)</span></h2>
+  ${cfg.showVscodeChat ? `<h2 class="big">VS Code Copilot Chat <span class="muted">(separate from the Copilot CLI figures and your budget)</span></h2>
   ${vscodeHtml}` : ''}
   <p class="muted">Sources: Copilot CLI session store (${e(cfg.dbPath)})${cfg.importHistory ? ', Copilot CLI session-state/*/events.jsonl and VS Code chatSessions' : ''}. ${historyNote}
     Dollar amounts assume ${e(usd(1, cfg))} per AI credit and 10⁹ nano-AIU per credit. ${cfg.importHistory ? '<button data-action="rebuild">Re-import history</button>' : ''}</p>`;

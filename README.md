@@ -30,8 +30,9 @@ sessions and prompts.
 - **Details view**: cost and usage per period with plain-language insights and breakdowns by
   reasoning effort, initiator, model, context size, repository, session, prompt and time.
 
-It covers **GitHub Copilot CLI**. Copilot Chat in VS Code is shown in tokens only, because VS Code
-does not record its cost. Cloud agents, code review and other clients are not recorded locally and
+It covers **GitHub Copilot CLI**. Copilot Chat in VS Code is shown separately, in tokens and with
+its cost where VS Code recorded one (it does so for some requests only); that cost is not part of
+the totals, budget or hard stops. Cloud agents, code review and other clients are not recorded locally and
 are not included.
 
 ## Requirements

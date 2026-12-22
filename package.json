@@ -391,7 +391,7 @@
         "copilotMeter.showVscodeChat": {
           "type": "boolean",
           "default": true,
-          "description": "Show token usage of Copilot Chat in VS Code (no cost is recorded for it).",
+          "description": "Show token usage of Copilot Chat in VS Code, and its cost where VS Code recorded one. It is not part of the budget.",
           "scope": "application"
         },
         "copilotMeter.dbPath": {
