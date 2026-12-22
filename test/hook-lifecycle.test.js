@@ -407,12 +407,55 @@ test('Windows: PowerShell 7 decides between a PowerShell and an exec registratio
       assert.equal('powershell' in e, pwsh);
       const now = status(home, { platform: 'win32', pwsh });
       assert.equal(now.state, 'ok', now.reason);
-      assert.equal(/not in the Local agent of VS Code Chat/.test(now.reason), !pwsh);
+      assert.equal(/Local agent of VS Code Chat the hook runs only before tool calls/.test(now.reason), !pwsh);
       const changed = status(home, { platform: 'win32', pwsh: !pwsh });
       assert.equal(changed.state, 'outdated');
       assert.match(changed.reason, pwsh ? /can block every tool call/ : /VS Code Chat ignores/);
     }, pwsh);
   }
+});
+
+test('Windows without PowerShell 7: a second preToolUse entry that only the Local agent of VS Code runs', () => {
+  for (const [hookDir, kind] of /** @type {const} */ ([['C:\\Users\\Ivan B\\hooks', 'electron'], ['C:\\R&D\\hooks', 'node'], ["C:\\it's 100%\\\u0418\u0432\u0430\u043d $x `y`", 'node']])) {
+    const opts = { root: ROOT, hookDir, runtime: { path: 'D:\\bin\\rt.exe', kind }, platform: 'win32' };
+    const exec = /** @type {Record<string, any[]>} */ (lifecycle.buildRegistration({ ...opts, format: 'exec' }).hooks);
+    const shell = /** @type {Record<string, any[]>} */ (lifecycle.buildRegistration(opts).hooks);
+    for (const [event, entries] of Object.entries(exec)) {
+      assert.equal(entries.length, event === 'preToolUse' ? 2 : 1, event);
+      assert.deepEqual(['exec' in entries[0], 'matcher' in entries[0], lifecycle.vscodeCommand(entries[0], 'win32')], [true, false, ''], 'for Copilot CLI alone');
+    }
+    const only = exec.preToolUse[1];
+    // Copilot CLI refuses "exec" next to a shell key, and runs a "windows" command itself.
+    assert.deepEqual(only, { type: 'command', matcher: lifecycle.VSCODE_ONLY, powershell: shell.preToolUse[0].powershell, timeoutSec: 120 });
+    assert.equal(lifecycle.vscodeCommand(only, 'win32'), only.powershell);
+    assert.doesNotMatch(only.powershell, /&&|\|\||\?\?|\?\./, 'no syntax that Windows PowerShell 5.1 lacks');
+    // Copilot CLI matches the whole name of a tool.
+    for (const tool of ['bash', 'powershell', 'view', 'edit', 'task', 'github-mcp-server-search_code']) assert.doesNotMatch(tool, new RegExp(`^(?:${only.matcher})$`));
+  }
+  for (const platform of ['darwin', 'linux']) {
+    const reg = lifecycle.buildRegistration({ root: ROOT, hookDir: '/h', runtime: NODE, platform, format: 'exec' });
+    assert.equal(reg.hooks.preToolUse.length, 1, platform);
+  }
+});
+
+test('Windows without PowerShell 7: an exec registration without the second entry is outdated; the self-test runs both', () => {
+  withWindowsInstall(({ home, p, install: again }) => {
+    const win = () => status(home, { platform: 'win32', pwsh: false });
+    const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
+    reg.hooks.preToolUse.pop();
+    fs.writeFileSync(p.json, JSON.stringify(reg));
+    assert.deepEqual([win().state, win().blocking], ['outdated', false]);
+    again();
+    assert.equal(win().state, 'ok', win().reason);
+
+    /** @type {any[][]} */
+    const calls = [];
+    assert.equal(lifecycle.selfTest(home, { platform: 'win32', spawn: (...a) => { calls.push(a); return { status: 0 }; } }).ok, true);
+    assert.deepEqual(calls.map((c) => path.win32.basename(c[0])), ['cmd.exe', 'powershell.exe']);
+    assert.match(calls[1][1].at(-1), /token-alert\.cmd' subagentStop; exit 0$/, 'not preToolUse, which could deny or alert');
+    let n = 0;
+    assert.match(String(lifecycle.selfTest(home, { platform: 'win32', spawn: () => ({ status: n++ }) }).error), /exit 1 \(started as VS Code Chat does\)/);
+  });
 });
 
 test('the registered command runs in both shells from a home with special characters', { skip: !unix && 'POSIX shells' }, () => {
@@ -460,13 +503,18 @@ function withWindowsInstall(fn, pwsh = false) {
   /** @param {(entry: any) => void} f */
   const edit = (f) => {
     const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
-    for (const entries of Object.values(reg.hooks)) f(entries[0]);
+    for (const e of Object.values(reg.hooks).flat()) if (!e.matcher) f(e);
     fs.writeFileSync(p.json, JSON.stringify(reg));
   };
   const doInstall = () => {
     const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: { path: exe, kind: 'node' }, platform: 'win32', pwsh, selfTest: false });
     assert.equal(r.ok, true, r.message);
     // On a POSIX test machine the win32 paths have backslashes: name the real files instead.
+    if (unix) {
+      const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
+      for (const e of reg.hooks.preToolUse) if (e.matcher) e.powershell = e.powershell.replace(/\\/g, '/');
+      fs.writeFileSync(p.json, JSON.stringify(reg));
+    }
     if (unix && pwsh) edit((e) => { e.powershell = e.powershell.replace(/\\/g, '/'); });
     else if (unix) edit((e) => { e.exec = e.exec.replace(/\\/g, '/'); e.args = e.args.map((/** @type {string} */ a) => a.replace(/\\/g, '/')); });
   };
@@ -896,7 +944,7 @@ test('install --bash refuses Windows and a missing sqlite3', () => {
   const win = lifecycle.installHook({ root: ROOT, copilotHome: home, impl: 'bash', platform: 'win32', selfTest: false });
   assert.equal(win.ok, false);
   assert.match(win.message, /does not run on Windows/);
-  const nobin = lifecycle.installHook({ root: ROOT, copilotHome: home, impl: 'bash', requiredBins: [path.join(home, 'no-such-sqlite3')], selfTest: false });
+  const nobin = lifecycle.installHook({ root: ROOT, copilotHome: home, impl: 'bash', platform: 'darwin', requiredBins: [path.join(home, 'no-such-sqlite3')], selfTest: false });
   assert.equal(nobin.ok, false);
   assert.match(nobin.message, /needs .*no-such-sqlite3/);
   assert.equal(fs.existsSync(lifecycle.hookPaths(home).json), false, 'nothing registered');

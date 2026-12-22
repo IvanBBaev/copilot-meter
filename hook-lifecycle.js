@@ -36,8 +36,8 @@
  * enforces the same limits itself. PowerShell runs token-alert.cmd. The launchers exist because
  * Copilot CLI denies every tool call when the command fails, and the recorded runtime can
  * disappear. For the same reason Windows without PowerShell 7, which Copilot CLI starts for
- * "powershell", keeps an "exec" entry (cmd.exe and token-alert.cmd): VS Code's Local agent then
- * does not run the hook.
+ * "powershell", keeps an "exec" entry (cmd.exe and token-alert.cmd), and preToolUse has a second,
+ * "powershell" entry for VS Code's Local agent alone: see VSCODE_ONLY.
  */
 
 const fs = require('fs');
@@ -402,6 +402,15 @@ function system32(...parts) {
   return path.win32.join(path.win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', ...parts);
 }
 
+/**
+ * The matcher of an entry meant for VS Code's Local agent alone. Copilot CLI (1.0.125 was tested)
+ * runs an entry with a matcher only for the tools whose whole name it matches, and no tool has this
+ * name; the Local agent (read in VS Code 1.151) ignores matchers. For preToolUse only: Copilot CLI
+ * ignores the matcher of events without a tool. The entry uses "powershell", not "windows": Copilot
+ * CLI 1.0.125 takes "windows" as a command of its own, and 1.0.67 does not know it.
+ */
+const VSCODE_ONLY = 'token-alert-vscode-local-agent-only';
+
 /** Whether PowerShell 7, which Copilot CLI starts for a "powershell" hook, is on PATH. */
 function hasPwsh() {
   return String(process.env.PATH || '').split(';').some((dir) => {
@@ -441,7 +450,8 @@ function cmdCanCall(launcher) {
 
 /**
  * The registration Copilot CLI and VS Code Chat read. format "shell" (default) uses the bash /
- * powershell keys; "exec" is for Windows without PowerShell 7 (see the top of this file). A Windows
+ * powershell keys; "exec" is for Windows without PowerShell 7 (see the top of this file), where
+ * preToolUse has a second entry that only VS Code's Local agent runs (VSCODE_ONLY). A Windows
  * home whose path cmd.exe cannot take (cmdCanCall) is registered without the launcher: the runtime
  * runs token-alert.js directly.
  * @param {{ root: string, hookDir: string, runtime?: Runtime, platform?: string, format?: 'exec' | 'shell' }} o
@@ -465,14 +475,15 @@ function buildRegistration(o) {
   /** @type {Record<string, object[]>} */
   const hooks = {};
   for (const [event, timeoutSec] of hookEvents(o.root)) {
+    // $input: PowerShell may read stdin itself, so the payload is passed on. PowerShell does not
+    // wait for a GUI program (Code.exe) unless its output is piped; cmd.exe does. exit 0: a
+    // failure to start anything must not deny the tool call.
+    const powershell = `${psEnv}$input | & ${launch ? `${psQuote(launcher)} ${event}` : `${psQuote(rt.path)} ${psQuote(script)} ${event} | Write-Output`}; exit 0`;
     /** @type {Record<string, unknown>} */
     let entry;
     if (o.format !== 'exec') {
       entry = win
-        // $input: PowerShell may read stdin itself, so the payload is passed on. PowerShell does not
-        // wait for a GUI program (Code.exe) unless its output is piped; cmd.exe does. exit 0: a
-        // failure to start anything must not deny the tool call.
-        ? { type: 'command', powershell: `${psEnv}$input | & ${launch ? `${psQuote(launcher)} ${event}` : `${psQuote(rt.path)} ${psQuote(script)} ${event} | Write-Output`}; exit 0` }
+        ? { type: 'command', powershell }
         : { type: 'command', bash: `exec ${BASH} ${shellQuote(bashScript)} ${event}` };
     } else {
       entry = win
@@ -480,6 +491,7 @@ function buildRegistration(o) {
         : { type: 'command', exec: BASH, args: [bashScript, event] };
     }
     hooks[event] = [{ ...entry, timeoutSec }];
+    if (win && o.format === 'exec' && event === 'preToolUse') hooks[event].push({ type: 'command', matcher: VSCODE_ONLY, powershell, timeoutSec });
   }
   return { version: 1, hooks };
 }
@@ -656,7 +668,7 @@ function hookStatus(opts) {
     return result('outdated', `${p.json} registers a PowerShell command, but PowerShell 7 (pwsh.exe) was not found; without it Copilot CLI can block every tool call. Install PowerShell 7, or install the hook again.`);
   }
   if (!shell && pwsh && Object.values(registered.hooks || {}).flat().some((/** @type {any} */ e) => e && typeof e.exec === 'string')) {
-    return result('outdated', `${p.json} registers the hook with "exec", which VS Code Chat ignores: the hook runs in Copilot CLI only. Install the hook again.`);
+    return result('outdated', `${p.json} registers the hook with "exec", which VS Code Chat ignores: there the hook runs before tool calls at most, or not at all. Install the hook again.`);
   }
   if (!shell && !(win && matches('exec'))) {
     return result('outdated', `${p.json} does not match the hook registration this extension writes.`);
@@ -685,7 +697,7 @@ function hookStatus(opts) {
 }
 
 /** The limit of an "exec" registration. */
-const NO_PWSH = 'PowerShell 7 (pwsh.exe) was not found, so the hook runs in Copilot CLI but not in the Local agent of VS Code Chat; install PowerShell 7 and then the hook again.';
+const NO_PWSH = 'PowerShell 7 (pwsh.exe) was not found, so in the Local agent of VS Code Chat the hook runs only before tool calls (hard stops work); for the other events install PowerShell 7 and then the hook again.';
 
 /** What to do about a home inside WSL. */
 const WSL_HINT = 'This Copilot CLI home is inside WSL, where the hook cannot be installed from Windows: run `copilot-meter install-hook` inside WSL.';
@@ -727,7 +739,8 @@ function unstartable(registered, platform) {
   /** @param {string} f */
   const concrete = (f) => typeof f === 'string' && f !== '' && !/\$|%/.test(f) && (path.isAbsolute(f) || path.win32.isAbsolute(f));
   for (const e of entries) {
-    if (!e || typeof e !== 'object') continue;
+    // An entry Copilot CLI never starts cannot block it.
+    if (!e || typeof e !== 'object' || e.matcher === VSCODE_ONLY) continue;
     /** @type {string[]} */
     let files = [];
     if (typeof e.exec === 'string') {
@@ -749,8 +762,8 @@ function unstartable(registered, platform) {
 }
 
 /**
- * Runs the registered subagentStop command as Copilot CLI would and, for a shell command, once more
- * as VS Code's Local agent would (its shell, its payload): proves that the registration, the
+ * Runs the registered subagentStop command as Copilot CLI would and, when there is a command for
+ * VS Code's Local agent, that one as the Local agent would (its shell, its payload): proves that the registration, the
  * launcher, the runtime and the script fit together. subagentStop without an agent id changes
  * nothing and shows nothing. What VS Code itself does with the result is not covered.
  * @param {string} copilotHome
@@ -776,20 +789,28 @@ function selfTest(copilotHome, o = {}) {
   const started = Date.now();
   /** @type {Array<{ file: string, args: string[], input: string, as: string }>} */
   const runs = [];
+  /** @param {string} command */
+  const asVscode = (command) => ({
+    ...(win
+      ? { file: system32('WindowsPowerShell', 'v1.0', 'powershell.exe'), args: ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-Command', command] }
+      : { file: '/bin/sh', args: ['-c', command] }),
+    input: JSON.stringify({ timestamp: new Date().toISOString(), hook_event_name: 'SubagentStop', session_id: 'self-test', cwd: copilotHome }),
+    as: ' (started as VS Code Chat does)',
+  });
   if (typeof e.exec === 'string') {
     runs.push({ file: e.exec, args: Array.isArray(e.args) ? e.args : [], input: cliPayload, as: '' });
+    const only = win && Array.isArray(reg.hooks.preToolUse) && reg.hooks.preToolUse.find((/** @type {any} */ x) => x?.matcher === VSCODE_ONLY);
+    // Its own event could deny or alert: run the same command for subagentStop.
+    if (only) runs.push(asVscode(String(only.powershell).replace(/ preToolUse(?=(?: \| Write-Output)?; exit 0$)/, ' subagentStop')));
   } else {
     const command = vscodeCommand(e, o.platform || process.platform);
     if (!command) return { ok: false, ms: 0, error: 'the registration has no command for this system' };
-    const input = JSON.stringify({ timestamp: new Date().toISOString(), hook_event_name: 'SubagentStop', session_id: 'self-test', cwd: copilotHome });
-    const as = ' (started as VS Code Chat does)';
     if (win) {
       runs.push({ file: 'pwsh.exe', args: ['-NoProfile', '-NonInteractive', '-Command', e.powershell], input: cliPayload, as: '' });
-      runs.push({ file: system32('WindowsPowerShell', 'v1.0', 'powershell.exe'), args: ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-Command', command], input, as });
     } else {
       runs.push({ file: BASH, args: ['-c', e.bash], input: cliPayload, as: '' });
-      runs.push({ file: '/bin/sh', args: ['-c', command], input, as });
     }
+    runs.push(asVscode(command));
   }
   let ms = 0;
   for (const run of runs) {
@@ -1097,6 +1118,7 @@ module.exports = {
   REQUIRED_BINS,
   BASH,
   shellQuote,
+  VSCODE_ONLY,
   vscodeCommand,
   defaultCopilotHome,
   isWslHome,
