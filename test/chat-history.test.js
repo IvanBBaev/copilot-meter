@@ -300,3 +300,17 @@ test('undated CLI usage contributes to lifetime spending without inflating the c
     assert.equal(rows[0].calls, 1);
   }
 });
+
+test('invalid chat timings do not skew average response time or drop measured requests', async (t) => {
+  const f = fixture(t);
+  const requests = [0, -1, 'unknown', 12.5].map((totalElapsed, i) => ({
+    requestId: String(i), elapsedMs: i === 1 ? 20.5 : null,
+    result: { metadata: { promptTokens: 1 }, timings: { totalElapsed } },
+  }));
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({ sessionId: 'one', requests }));
+  await f.rebuild();
+  f.createStore();
+  const { totals } = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
+  assert.equal(totals.requests, 4);
+  assert.equal(totals.avgElapsedMs, 11);
+});

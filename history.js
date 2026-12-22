@@ -208,9 +208,15 @@ function eventTimestamp(value) {
 }
 
 /** @param {unknown} value */
+function measurement(value) {
+  const n = typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : value;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** @param {unknown} value */
 function tokenCount(value) {
-  const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
-  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null;
+  const count = measurement(value);
+  return Number.isSafeInteger(count) ? count : null;
 }
 
 /**
@@ -279,7 +285,7 @@ async function importVscodeChat(vscodeUserDir, out) {
         prompt_tokens: promptTokens,
         output_tokens: outputTokens,
         tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
-        elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
+        elapsed_ms: measurement(r.result?.timings?.totalElapsed) ?? measurement(r.elapsedMs),
         agent: m.agentId || null,
         workspace,
         title: state.customTitle || null,
