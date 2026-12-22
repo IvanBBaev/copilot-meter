@@ -206,7 +206,6 @@ test('noStoreItem and failedItem: empty and error states of the item (UX-12, EXT
 });
 
 test('explainError turns common failures into sentences and keeps only one line', () => {
-  assert.match(s.explainError(new Error('spawn sqlite3 ENOENT')), /sqlite3 command line tool was not found/);
   assert.match(s.explainError(new Error('Parse error: no such table: main.assistant_usage_events')), /layout this version does not know/);
   assert.match(s.explainError('Error: database is locked'), /busy/);
   assert.equal(s.explainError(new Error('first line\nSELECT secret FROM x')), 'first line');

@@ -30,10 +30,11 @@ to be.
 
 - A way to make the hook allow a tool call that a configured hard stop should block, other than
   the tampering described below (for example through session data, ids or timing).
-- Shell, PowerShell, SQL or AppleScript injection through Copilot session content, chat history, settings or
-  `config.env`.
+- Shell, PowerShell, SQL or AppleScript injection through Copilot session content, chat history,
+  settings or `config.env`.
 - Anything that writes outside `~/.copilot/hooks/token-alert/`, `~/.copilot/hooks/token-alert.json`
-  (or the same paths under `$COPILOT_HOME`) and the extension's own VS Code storage, or that changes Copilot's or VS Code's data.
+  (or the same paths under `$COPILOT_HOME`) and the extension's own VS Code storage, or that changes
+  Copilot's or VS Code's data.
 - Any data leaving the machine.
 - A workspace (`.vscode/settings.json` or repository content) changing budgets, hard stops or the
   data path.
@@ -42,14 +43,17 @@ to be.
 
 Hard stops are a **guard-rail against runaway cost, not a security boundary**. The Copilot CLI
 agent runs as your user account, and so can edit or delete the hook script, `config.env`, the
-hook's state files (including the open questions and their answers) and the Copilot usage store. An agent (or any process running as you) that
-deliberately tampers with those files to get around a limit is a known limitation, not a
+hook's state files (including the open questions and their answers) and the Copilot usage store. When a
+call is refused while VS Code is closed, the message to the agent even names the command that turns
+hard stops off; it is meant for you, and the agent is told not to run it. An agent (or any process
+running as you) that deliberately gets around a limit in these ways is a known limitation, not a
 vulnerability. Spending limits set on the GitHub side remain the authoritative control.
 
 Two documented behaviours are not vulnerabilities either:
 
 - When the hook cannot read the usage data it allows the tool call, unless `hardStopFailClosed` is on.
-- Stopping Local agent sessions in VS Code is experimental and covers tool calls only, not plain text answers.
+- Stopping Local agent sessions in VS Code is experimental, has not been confirmed in a running session, and
+  covers tool calls only, not plain text answers.
 
 Also out of scope: other local users or processes with access to your home directory, and the
 accuracy of the dollar amounts (these are estimates from local records).

@@ -276,7 +276,7 @@
         "copilotMeter.notifyThresholds": {
           "type": "boolean",
           "default": true,
-          "description": "Show a VS Code warning when 75% and 100% of the monthly budget are used.",
+          "description": "Show a VS Code warning when 75% and when 100% of the monthly budget is used.",
           "scope": "application"
         },
         "copilotMeter.notifyDaily": {
@@ -294,13 +294,13 @@
         "copilotMeter.notifyContext": {
           "type": "boolean",
           "default": false,
-          "description": "Show a VS Code warning, once per session, when a call of the live session reaches the large-context size below.",
+          "description": "Show a VS Code warning, once per session, when a call of the live session reaches the large-context size (copilotMeter.warnContextTokens).",
           "scope": "application"
         },
         "copilotMeter.warnContextTokens": {
           "type": "integer",
           "default": 400000,
-          "description": "From this many tokens of context per call the lamp and the tooltip mark the live session as expensive. 0 turns it off.",
+          "description": "From this many tokens of context per call the lamp and the tooltip mark the live session as expensive, and the large-context warning is shown when it is on. 0 turns all of this off.",
           "scope": "application",
           "minimum": 0
         },
@@ -313,7 +313,7 @@
         "copilotMeter.hookPopups": {
           "type": "boolean",
           "default": true,
-          "description": "With system notifications on, the hook shows a popup when a budget threshold is crossed.",
+          "description": "With system notifications on, the hook shows one when a monthly or daily budget threshold is crossed. It uses more levels than the alerts in VS Code, starting at 50% of the month.",
           "scope": "application"
         },
         "copilotMeter.hookMaxEffortNotice": {
@@ -361,13 +361,13 @@
         "copilotMeter.hardStopAskToContinue": {
           "type": "boolean",
           "default": true,
-          "description": "When a limit is reached, hold the tool call and ask in VS Code (or in a system dialog, with system notifications on): Stop or Allow more. Allowing lifts only the limit that was reached: the session limit for that session, the daily limit for today, the monthly limit for this billing month. No answer within 60 seconds stops. When off, the call is blocked without asking.",
+          "description": "When a limit is reached, hold the tool call and ask in a VS Code dialog: Stop, Continue this session or Continue all sessions. Continuing lifts only the limit that was reached; max effort can be allowed for this session only. No answer within 60 seconds counts as Stop. With system notifications on, a system dialog asks instead: Stop or Allow more. When off, the call is blocked without asking.",
           "scope": "application"
         },
         "copilotMeter.hardStopRepeatUsd": {
           "type": "number",
           "default": 20,
-          "description": "How much more the Allow button lets the reached limit spend before you are asked again. 0 lifts the limit until the session ends or the day or billing month resets.",
+          "description": "How much more can be spent after you choose to continue, before you are asked again. 0 lifts the limit until the session ends or the day or billing month resets.",
           "scope": "application",
           "minimum": 0,
           "maximum": 100000
@@ -449,13 +449,13 @@
         "copilotMeter.importHistory": {
           "type": "boolean",
           "default": true,
-          "description": "Import Copilot CLI sessions that exist only as events.jsonl, and requests of Local agent sessions in VS Code, into the extension's own history database. Off deletes that database and the saved cost of chat requests, and the cost of Local sessions then no longer counts toward the budget and limits.",
+          "description": "Import Copilot CLI sessions that exist only as events.jsonl, and requests of Local agent sessions in VS Code, into the extension's own history database. Off deletes that database and the saved cost of chat requests, and the cost of these sessions then no longer counts toward the budget and limits.",
           "scope": "application"
         },
         "copilotMeter.historyRebuildMinutes": {
           "type": "integer",
           "default": 15,
-          "description": "How often the history database is rebuilt. The details view and exports read older sessions and Local agent sessions in VS Code from it; the budget and limits do not wait for it.",
+          "description": "How often the history database is rebuilt. The details view and exports read older sessions and Local agent sessions in VS Code from it. The budget and limits take only sessions kept as logs from it; the cost of Local sessions there does not wait for it.",
           "scope": "application",
           "minimum": 1,
           "maximum": 1440

@@ -14,7 +14,7 @@ sessions and prompts.
 <!-- TODO screenshots (real captures only, PNG under images/):
      1. status bar with the four lamps and the hover table
      2. details view: budget row and insights
-     3. the hard-stop question in VS Code -->
+     3. the hard-stop dialog in VS Code -->
 
 ## What it does
 
@@ -22,10 +22,10 @@ sessions and prompts.
   session, optionally two amounts side by side. Turns yellow and red as you approach your budget.
 - **Warning lamps** for the budget, expensive settings in the live session, hard stops and the live
   session.
-- **Alerts in VS Code** at 50, 75, 90 and 100% of the monthly budget, at higher levels after that,
-  and when a session runs on max reasoning effort or with a very large context.
+- **Alerts in VS Code** at 75 and 100% of the monthly budget. Alerts for the daily budget, max reasoning
+  effort, a very large context and the cost of a finished session are optional.
 - **Optional hard stops**: a limit per session, per day or per billing month. At the limit Copilot
-  CLI pauses before its next tool call and VS Code asks you: stop, or allow more.
+  CLI pauses before its next tool call and VS Code asks you: stop, continue this session, or continue all sessions.
 - **Details view**: cost and usage per period, with plain-language notes on what drives the cost and
   breakdowns by reasoning effort, sub-agent, model, context size, repository, session and prompt.
 - **Command line**: the same totals in a terminal, without VS Code.
@@ -47,19 +47,23 @@ running in them on macOS; refusing a tool call there has not been tried yet with
 For **Local** sessions the amount is a lower bound. It comes from VS Code's chat files, which the
 extension reads at every refresh (`refreshSeconds`). VS Code saves them about once a minute and seems to
 record the cost of a request only when it ends. A cost that was read keeps counting after you delete the
-chat. With `importHistory` off, Local sessions are not counted.
+chat, and a chat copied with **Fork Conversation** counts once. With `importHistory` off, Local sessions are
+not counted.
 
-If you use only Local sessions, so that there is no Copilot CLI data on this computer, the daily and
-monthly limits still get their cost. The status bar amount, the budget alerts in VS Code and the details
-view do need Copilot CLI data; until then the status bar shows **Set up**.
+You can use only Local sessions, without any Copilot CLI data on this computer. The status bar amount, the
+lamps, the budget alerts and the daily and monthly limits then work from the first cost VS Code records in a
+billing month; before that the status bar shows **Set up**. The details view needs Copilot CLI data.
+
+Copilot CLI sessions that exist only as logs (`events.jsonl`) count too. The hook gets their cost from the
+extension, for the daily and monthly limits, after each history import.
 
 ## Requirements
 
 - **macOS, Windows or Linux.** The code supports all three, but so far it has been run only on
   macOS: treat Windows and Linux as untested, and please
   [report](https://github.com/IvanBBaev/copilot-meter/issues) what you find.
-- **GitHub Copilot CLI** or a "Copilot" session in VS Code, used at least once. Both write
-  the usage data to `~/.copilot` (on Windows `%USERPROFILE%\.copilot`), or to `$COPILOT_HOME`.
+- **GitHub Copilot CLI** or Copilot Chat in VS Code. Copilot CLI and "Copilot" sessions write their usage to
+  `~/.copilot` (on Windows `%USERPROFILE%\.copilot`), or to `$COPILOT_HOME`.
 - **VS Code 1.101 or later** for the extension.
 - **Node.js 22.13 or later (on the 23 line, 23.4 or later)** for the command line. The extension and
   the hook it installs use the runtime inside VS Code and need no Node.js.
@@ -92,8 +96,8 @@ optional hard stops, and the hook. **Copilot Meter: Open Setup** opens it again.
 
 ### Copilot CLI hook
 
-You need the hook for hard stops, for the cost shown when a session ends, and for system
-notifications. The status bar, the budget alerts and the details view work without it.
+You need the hook for hard stops, for the optional message with the cost of a finished session, and for
+system notifications. The status bar, the budget alerts and the details view work without it.
 
 In VS Code, run **Copilot Meter: Install / update Copilot CLI hook**. Or in a terminal:
 
@@ -128,8 +132,8 @@ reported as outdated; install it again. Until then:
 - On Windows the hook does not run: tool calls are allowed, or refused if `hardStopFailClosed` is on.
 
 **Windows without PowerShell 7**: hard stops and alerts work in Copilot CLI. Local agent sessions in VS
-Code then run only the hard-stop part of the hook. To get the rest, install PowerShell 7 and then the
-hook again.
+Code then run only the hard-stop part of the hook. The hook does not see new prompts there, so a Stop
+ends after 5 minutes instead. To get the rest, install PowerShell 7 and then the hook again.
 
 ### Upgrading from 0.5.0
 
@@ -160,7 +164,7 @@ hook again.
 The item sits just left of the Language Mode / Copilot icons.
 
 - **Amount**: the total chosen by `statusBarPeriod`. `statusBarSecondPeriod` adds a second one before
-  it, e.g. `$4.12 · $86`. **Set up** means that there is no Copilot CLI data yet. A warning sign
+  it, e.g. `$4.12 · $86`. **Set up** means that there is no usage to show yet. A warning sign
   means that the last read failed; the tooltip says why.
 - **Colour** follows one budget, chosen by `colorBy`: yellow at 75%, red at 100%
   (`warningAtPercent`, `errorAtPercent`).
@@ -180,7 +184,7 @@ icon marks a live session instead.
 |---|---|---|
 | **Budget** ($) | never | green, yellow or red, by the same rule as the background colour |
 | **Expensive settings** (triangle) | nothing expensive | yellow: the live session runs on max effort, or its context reached `warnContextTokens` |
-| **Hard stops** (stop sign) | hard stops are off | no colour: armed. Yellow: paused, lifted by Allow, or the hook needs attention. Red: a limit is reached, or the hook is missing or failing |
+| **Hard stops** (stop sign) | hard stops are off | no colour: armed. Yellow: paused, limit lifted by Continue, the hook needs attention, or limits may not hold because usage cannot be read; the tooltip says which. Red: a limit is reached, or the hook is missing or failing |
 | **Live session** (clock) | no live session | blue: a session is live |
 
 A session is live while its latest model call is less than 2 minutes old.
@@ -195,44 +199,56 @@ Alerts appear in VS Code, each one once, in the window that has the focus:
 
 These are off until you turn them on in the settings:
 
-- `notifyDaily`: 100, 200, 500 and 1000% of today's share.
+- `notifyDaily`: 100, 200, 500 and 1000% of today's share. It needs `notifyThresholds`, which is on.
 - `warnOnMaxEffort` and `notifyContext`: a live Copilot CLI session with max reasoning effort, or with
-  a context of 400K tokens or more.
+  a context of 400K tokens or more (`warnContextTokens`).
 - `hookSessionSummary`: what a Copilot CLI session cost when it ends.
 
 **While VS Code is closed there are no budget alerts**, unless you turn on `hookSystemAlerts`. The
-hook then shows system notifications of its own. They use what the system ships: `osascript` on
-macOS, Windows PowerShell on Windows, and `notify-send`, `zenity` or `kdialog` on Linux.
+hook then shows system notifications of its own, at more levels: from 50% of the month and from 100% of
+today's share. They also cover max effort. `hookPopups` and `hookMaxEffortNotice` turn the two kinds off.
+They use what the system ships: `osascript` on macOS, Windows PowerShell on Windows, and `notify-send`,
+`zenity` or `kdialog` on Linux.
 
 ## Hard stops (off by default)
 
 Turn them on in the setup or with `hardStopEnabled`, and set at least one limit in dollars: per
 session, per day or per billing month. You can also block sessions that run on max reasoning effort.
-Sub-agents count toward the session that started them. Hard stops need the hook.
+Sub-agents, also those started by other sub-agents, count toward the session that started them. Hard
+stops need the hook.
 
 The hook checks the limits before every Copilot CLI tool call. At a limit it holds the call and VS
-Code asks:
+Code asks in a dialog:
 
-- **Stop** refuses the call and tells the agent to stop and report to you. The session stays stopped
-  until **you send it a new prompt**. Raising the limit, pausing hard stops, or a new day or billing
-  month also lifts it.
-- **Allow $20.00 more** lifts **only the limit that was reached**: the session limit for that session,
-  the daily limit for every session today, the monthly limit for every session this billing month.
-  You are asked again after that much more. `hardStopRepeatUsd` sets the amount; 0 lifts the limit for
-  the rest of the session, day or month.
-- **No answer within 60 seconds counts as Stop**, and so does closing the question.
-- With several VS Code windows open, the question can appear in more than one and stay visible in another
-  window after you answered it. The first answer counts; later ones are ignored.
+- **Stop** refuses the call and tells the agent to stop and report to you. It is the default button, and
+  Escape means the same. The session stays stopped until **you send it a new prompt**. Raising the limit,
+  pausing hard stops, or a new day or billing month also lifts it.
+- **Continue this session** lets only this session go on.
+- **Continue all sessions** lets every session go on: today for a session or daily limit, this billing month
+  for the monthly limit.
+- **No answer within 60 seconds counts as Stop.**
 
-**While VS Code is closed nobody can answer, so a call over the limit is refused at once.** With
-`hookSystemAlerts` on, the question is a system dialog instead, whether VS Code is open or not (on
-Linux this needs `zenity` or `kdialog`; without them the call is refused). With
-`hardStopAskToContinue` off, calls are refused without asking.
+Continuing lifts **only the limit that was reached**, and you are asked again after another $20 of usage.
+`hardStopRepeatUsd` sets that amount; 0 lifts the limit for the rest of the session, day or month. A block
+for max reasoning effort can be lifted for this session only.
+
+With several VS Code windows open, the dialog can appear in more than one and stay open in another window
+after you answered it. The first answer counts; later ones are ignored.
+
+**While VS Code is closed nobody can answer, so a call over the limit is refused at once.** The
+refusal names a terminal command that turns hard stops off, in case you no longer use the extension. It
+changes the hook's settings only: if `hardStopEnabled` is still on, VS Code turns them on again when it opens.
+
+With `hookSystemAlerts` on, the question is a system dialog instead, whether VS Code is open or not. Its
+buttons are **Stop** and **Allow $20.00 more**, which lifts a daily or monthly limit for all sessions. On Linux
+it needs `zenity` or `kdialog`; without them the call is refused. With `hardStopAskToContinue` off, calls are
+refused without asking.
 
 You can pause hard stops for 1, 4 or 24 hours from the status bar menu or the Settings form.
 
 If the hook cannot read the usage data, it logs the failure, warns you at most once an hour, and
-**lets the call through**. Turn on `hardStopFailClosed` to refuse every tool call in that case.
+**lets the call through**. The hard-stop lamp says so when the extension cannot read it either. Turn on
+`hardStopFailClosed` to refuse every tool call in that case.
 
 > **Hard stops are a guard-rail against runaway cost, not a security control.** The agent being
 > limited runs as your user account and can edit or delete the hook, its settings, its state files and
@@ -240,11 +256,13 @@ If the hook cannot read the usage data, it logs the failure, warns you at most o
 
 ### Local agent sessions (experimental)
 
-"Copilot" sessions in VS Code run the hook in the same way as Copilot CLI. For **Local** agent sessions
-the hook is written to stop them too, but **this has not been confirmed in a running VS Code**. Do not
+"Copilot" sessions in VS Code run the hook in the same way as Copilot CLI, unless the VS Code setting
+`chat.useHooks` is off: that turns it off for them too. For **Local** agent sessions
+the hook is written to stop them too, but **this has not been confirmed in a running session**. Do not
 rely on it.
 
-- It needs the VS Code setting `chat.useHooks`, a preview feature of VS Code, and a trusted workspace.
+- It needs the VS Code setting `chat.useHooks`, a preview feature of VS Code, and a trusted workspace. The
+  hard-stop lamp warns when either is missing.
 - It stops **tool calls**, not plain text answers.
 - Only the daily and monthly limits apply. There is no session limit and no max-effort block.
 - VS Code seems to record the cost of a request only when it ends, so one long request can run past a limit
@@ -261,13 +279,13 @@ Metrics**. From top to bottom:
   before, what drives the cost, and spend over time.
 - Breakdowns by token type, initiator (you, agent, sub-agent, compaction), reasoning effort,
   repository, model, session and prompt, with a filter box. Rarer figures are under **More metrics**.
-- **VS Code Copilot Chat**: requests, tokens and the recorded cost of Local sessions by model, workspace
+- **Local agent sessions in VS Code**: requests, tokens and the recorded cost by model, workspace
   and day. The other breakdowns cover Copilot CLI only.
 - **Settings**: a form for the settings below, plus the hard-stop pause.
 
 Older Copilot CLI sessions and Local chat requests are imported into the extension's own database
-shortly after start-up and then every 15 minutes (`historyRebuildMinutes`). **Copilot Meter: Re-import History** does it
-now. The charts and tables of Local sessions and the exports use this database, so they can lag behind the
+shortly after start-up and then every 15 minutes (`historyRebuildMinutes`). **Copilot Meter: Re-import
+History** does it now. The charts and tables of Local sessions and the exports use this database, so they can lag behind the
 budget amounts.
 
 ### Analyse a session
@@ -314,19 +332,19 @@ path.
 | | `hardStopSessionUsd` | 0 | Limit per Copilot CLI session in dollars (0 = off) |
 | | `hardStopDailyUsd` | 0 | Daily limit in dollars, all sessions (0 = off) |
 | | `hardStopMonthlyUsd` | 0 | Billing-month limit in dollars, all sessions (0 = off) |
-| | `hardStopAskToContinue` | true | Ask Stop / Allow instead of refusing outright |
-| | `hardStopRepeatUsd` | 20 | Dollars the Allow button adds to the reached limit (0 = rest of the period) |
+| | `hardStopAskToContinue` | true | Ask whether to stop or continue instead of refusing outright |
+| | `hardStopRepeatUsd` | 20 | Dollars that continuing adds to the reached limit (0 = rest of the period) |
 | | `hardStopFailClosed` | false | Refuse tool calls when usage cannot be read |
 | | `hardStopMaxEffort` | false | Block Copilot CLI sessions running on max reasoning effort |
 | Details view | `defaultDetailsPeriod` | month | Period the view opens with |
 | | `hidePrompts` | false | Show placeholders instead of prompt text and session summaries |
-| | `showVscodeChat` | true | Show the VS Code Copilot Chat section (its cost counts either way) |
+| | `showVscodeChat` | true | Show the Local agent sessions section (its cost counts either way) |
 | Data | `dbPath` | (empty) | Absolute path to `session-store.db`; empty uses `$COPILOT_HOME` or `~/.copilot` |
 | Advanced (VS Code Settings only) | `refreshSeconds` | 30 | Refresh interval (5-3600), also for the cost of Local sessions in the budget and limits |
 | | `hookThrottleSeconds` | 60 | Minimum time between budget checks after tool calls |
 | | `topN` | 15 | Rows in the "most expensive" tables |
-| | `importHistory` | true | Import older CLI sessions and Local chat requests; off deletes the imported data and stops counting Local sessions |
-| | `historyRebuildMinutes` | 15 | Re-import interval (1-1440) for the details view and exports |
+| | `importHistory` | true | Import older CLI sessions and Local chat requests; off deletes the imported data and stops counting both |
+| | `historyRebuildMinutes` | 15 | Re-import interval (1-1440) for the details view, exports and sessions kept only as logs |
 
 ### Using the hook without the extension
 
@@ -342,7 +360,7 @@ file wins.
 | `SYSTEM_ALERTS`, `POPUPS`, `MAX_EFFORT_NOTICE`, `SESSION_SUMMARY` | Notifications; `SYSTEM_ALERTS=0` leaves all of them and the question to VS Code |
 | `THROTTLE_SEC` | Seconds between budget checks after tool calls |
 | `HARD_STOP`, `HARD_STOP_SESSION`, `HARD_STOP_DAY`, `HARD_STOP_MONTH`, `HARD_STOP_MAX_EFFORT` | Hard stops and their limits |
-| `HARD_STOP_ASK`, `HARD_STOP_ASK_TIMEOUT`, `HARD_STOP_REPEAT_CREDITS`, `HARD_STOP_FAIL_CLOSED` | The question, its time limit (5-90 seconds), the Allow step, and what happens when usage cannot be read |
+| `HARD_STOP_ASK`, `HARD_STOP_ASK_TIMEOUT`, `HARD_STOP_REPEAT_CREDITS`, `HARD_STOP_FAIL_CLOSED` | The question, its time limit (5-90 seconds), how much continuing adds, and what happens when usage cannot be read |
 
 ## Command line
 
@@ -370,8 +388,9 @@ npx copilot-meter --version
 `doctor` for private text and paths before you share it.
 
 The command line reads the usage data in `$COPILOT_HOME` or `~/.copilot`, and the budget the extension
-saved for the hook. It does not use `dbPath` or the imported history. Today and this month include the
-cost of Local sessions that the extension last reported; the tables cover Copilot CLI only.
+saved for the hook. It does not read `dbPath` or the imported history. Today and this month include the
+cost of Local sessions and of sessions kept only as logs, as the extension last reported it; the tables cover
+only what is in the Copilot CLI store.
 
 ## Privacy
 
@@ -391,13 +410,13 @@ session data and VS Code's chat data are only read, never changed.
 | Where | Contains |
 |---|---|
 | `<VS Code user folder>/globalStorage/ivanbbaev.copilot-meter/` | `history.db`, the imported data. For older CLI sessions: the first 400 characters of every prompt, the first 100 of the first prompt as a summary, working directory, branch and usage per call. For Local chat sessions: workspace path, chat title, model, agent, token counts and cost. `chat-spend.json`: request and session id, time and credits of Local chat requests, kept for 62 days, no text. Also small files for the alerts already shown and the hard-stop pause. |
-| `~/.copilot/hooks/token-alert.json`, `~/.copilot/hooks/token-alert/` | The hook, the path of the program that runs it, and `config.env` with its numeric settings and the chat cost |
+| `~/.copilot/hooks/token-alert.json`, `~/.copilot/hooks/token-alert/` | The hook, the path of the program that runs it, and `config.env` with its numeric settings and the cost of Local sessions and of sessions kept only as logs. After removal: a script that does nothing |
 | `~/.copilot/hooks/token-alert/state/` | Hook state: files named after session ids, open questions and answers, and `alerts.log` with times, amounts and session ids. No prompt text. |
 | VS Code's own extension state | Whether the setup was offered, which old settings were copied, and the hard-stop pause |
 
 `hidePrompts` only changes what is displayed; the text is still imported. Turning `importHistory` off
-deletes `history.db` and `chat-spend.json`. Treat `history.db` like your shell history: backups and sync tools that include the
-VS Code user folder include it too.
+deletes `history.db` and `chat-spend.json`. Treat `history.db` like your shell history: backups and sync
+tools that include the VS Code user folder include it too.
 
 The VS Code user folder is `~/Library/Application Support/Code/User` on macOS,
 `%APPDATA%\Code\User` on Windows and `~/.config/Code/User` on Linux (`Code - Insiders`, `VSCodium`

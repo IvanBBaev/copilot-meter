@@ -369,7 +369,6 @@ function noStoreItem(dbPath) {
  */
 function explainError(err) {
   const raw = String(err instanceof Error ? err.message : err ?? '');
-  if (/ENOENT/.test(raw) && /sqlite3/.test(raw)) return 'The sqlite3 command line tool was not found.';
   if (/no such (table|column)/i.test(raw)) return 'The Copilot CLI session store has a layout this version does not know; a Copilot CLI update may have changed it.';
   if (/database is locked|SQLITE_BUSY/i.test(raw)) return 'The Copilot CLI session store is busy; the next refresh tries again.';
   if (/not a database|malformed|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(raw)) return 'The Copilot CLI session store is not a readable SQLite database.';

@@ -298,7 +298,7 @@ function checkRuntime(runtime, opts = {}) {
     node: typeof info.node === 'string' ? info.node : null,
     electron: info.electron || null,
     sqlite: ok,
-    ...(ok ? {} : { error: `node:sqlite is not available (needs Node >= 22.13)${info.error ? `: ${info.error}` : ''}` }),
+    ...(ok ? {} : { error: `node:sqlite is not available (needs Node.js 22.13 or later, on the 23 line 23.4 or later)${info.error ? `: ${info.error}` : ''}` }),
   };
 }
 

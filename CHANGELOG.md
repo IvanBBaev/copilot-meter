@@ -24,22 +24,25 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
 
 - Alerts now appear in VS Code, once each and in one window. System notifications are off unless you turn
   on `hookSystemAlerts`; without them there are no budget alerts while VS Code is closed.
-- Fewer alerts by default: 75 and 100% of the monthly budget, and problems with the hard stops. Alerts for
+- Fewer alerts in VS Code by default: 75 and 100% of the monthly budget, and problems with the hard stops. Alerts for
   today's share (`notifyDaily`), max effort (`warnOnMaxEffort`), a large context (`notifyContext`) and the
-  cost at the end of a session (`hookSessionSummary`) are off until you turn them on.
+  cost at the end of a session (`hookSessionSummary`) are off until you turn them on. The hook's own system
+  notifications keep more levels.
 - Alerts have buttons for details, a pause of the hard stops for 1 hour, and **Snooze today**.
 
 ### Hard stops
 
-- The question at a limit is asked in VS Code, with **Stop** and **Allow $20.00 more**. While VS Code is
-  closed a call over the limit is refused at once. With `hookSystemAlerts` on, a system dialog asks
-  instead.
-- Allowing lifts only the limit that was reached: for that session, for today, or for this billing month.
-  The step (`hardStopRepeatUsd`) is $20 by default instead of $1,000. "Continue this session" and
-  "Continue all sessions" are gone.
+- The question at a limit is a dialog in VS Code: **Stop** (the default, also Escape), **Continue this session**
+  or **Continue all sessions**. No answer within 60 seconds counts as Stop. With `hookSystemAlerts` on, a system
+  dialog asks instead.
+- Continuing lifts only the limit that was reached, and you are asked again after another $20
+  (`hardStopRepeatUsd`) instead of $1,000. A max-effort block can be lifted for this session only.
+- While VS Code is closed a call over the limit is refused at once. The refusal names a terminal command that
+  turns hard stops off.
 - After **Stop** the session stays blocked until you send it a new prompt.
-- Sub-agent tool calls count toward the session that started them.
-- With several VS Code windows, the question moves to another window when the one showing it is closed. It can
+- Tool calls of sub-agents, nested ones included, count toward the session that started them.
+- The daily and monthly limits also count Copilot CLI sessions that exist only as logs.
+- With several VS Code windows, the dialog moves to another window when the one showing it is closed. It can
   stay visible in a second window after it was answered; the first answer counts.
 - New setting `hardStopFailClosed` (off by default): refuse tool calls when usage cannot be read. In either
   case you are warned.
@@ -47,7 +50,7 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
   on macOS; refusing a tool call there has not been tried yet with this version.
 - Experimental: the hook is written to stop tool calls of Local agent sessions in VS Code too, at the daily and
   monthly limits. It needs `chat.useHooks`, a preview feature of VS Code, and has not been confirmed in a
-  running VS Code. The hard-stop lamp says when `chat.useHooks` is off or the workspace is not trusted.
+  running session. The hard-stop lamp says when `chat.useHooks` is off or the workspace is not trusted.
 
 ### Cost of Local agent sessions in VS Code
 
@@ -55,8 +58,9 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
   limits. VS Code records it for some requests only.
 - For the budget and the limits it is read at every refresh (`refreshSeconds`). VS Code saves chats about once a
   minute and seems to record the cost of a request only when it ends, so one long request can pass a limit.
-- The daily and monthly limits count it also without any Copilot CLI data. The status bar amount, the budget
-  alerts in VS Code and the details view still need that data.
+- The status bar amount, the lamps, the budget alerts and the daily and monthly limits work with Local sessions
+  alone, without any Copilot CLI data. The details view still needs that data.
+- A chat copied with **Fork Conversation** counts once.
 - A cost that was read keeps counting after the chat is deleted. For this the extension keeps the ids, time and
   credits of each request for 62 days in `chat-spend.json`, without any text.
 - The details view shows it by model, workspace and day, with "not recorded" where there is none.
@@ -75,19 +79,20 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
   sessions.
 - The extension offers the hook update also with hard stops off, while `hookSystemAlerts` is off: an outdated hook
   may still show system notifications.
-- `statusBarPriority` and `showLiveIndicator` no longer do anything. Settings for fine-tuning are only in VS Code's own
-  Settings, no longer in the form.
+- `statusBarPriority` and `showLiveIndicator` no longer do anything. Settings for fine-tuning are only in VS
+  Code's own Settings, no longer in the form.
 
 ### Status bar and details view
 
-- The hard-stop lamp shows a limit lifted by Allow, a stopped session, and a hook that is missing, outdated or
-  failing. A failed refresh keeps the last amount.
+- The hard-stop lamp shows a lifted limit, a stopped session, and a hook that is missing, outdated or failing.
+  It also says when limits may not hold because the usage cannot be read. A failed refresh keeps the last amount.
 - The details view starts with the live session, the budget and what drives the cost. New: charts of the spend
   over time, a comparison with the previous period, and a filter for the tables. Settings moved to the end.
 - New command **Analyse a Session**: cost per prompt, context growth, sub-agents, cache rebuilds and tools.
 - New command **Export Usage / Monthly Report**: CSV, JSON or Markdown, without prompt text unless you ask for
   it.
-- New commands to remove the hook and to show the log.
+- New commands to remove the hook and to show the log. After removal a script that does nothing stays in
+  `~/.copilot/hooks/token-alert/` for sessions that are still open; delete the folder once they are closed.
 - The forecast uses the average per completed working day and follows the billing cycle.
 
 ### Command line

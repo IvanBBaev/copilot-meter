@@ -206,6 +206,7 @@ function noStoreHtml(cfg) {
       That store does not exist yet: <code>${escapeHtml(cfg.dbPath)}</code>.</p>
     <p>It appears after your first Copilot CLI session. If Copilot CLI uses another folder (COPILOT_HOME), set
       <em>Data › Path to session-store.db</em> under Settings below.</p>
+    <p>The cost of Local agent sessions in VS Code appears in the status bar; this view needs Copilot CLI data.</p>
     <p><button data-action="refresh">Check again</button></p>
   </section>`;
 }
@@ -776,7 +777,7 @@ function dataHtml(m) {
   ${toolbar}
   ${compareLine}
   ${periodHtml}
-  ${cfg.showVscodeChat ? `<h2 class="big">VS Code Copilot Chat <span class="muted">(counted in your budget; the breakdowns above are Copilot CLI only)</span></h2>
+  ${cfg.showVscodeChat ? `<h2 class="big">Local agent sessions in VS Code <span class="muted">(counted in your budget; the breakdowns above are Copilot CLI only)</span></h2>
   ${vscodeHtml}` : ''}
   <p class="muted">Sources: Copilot CLI session store (${e(cfg.dbPath)})${cfg.importHistory ? ', Copilot CLI session-state/*/events.jsonl and VS Code chatSessions' : ''}. ${historyNote}
     Dollar amounts assume ${e(usd(1, cfg))} per AI credit and 10⁹ nano-AIU per credit. ${cfg.importHistory ? '<button data-action="rebuild">Re-import history</button>' : ''}</p>`;

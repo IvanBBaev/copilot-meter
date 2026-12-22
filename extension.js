@@ -352,7 +352,7 @@ function activate(context) {
     const problem = hookProblem();
     if (problem && problem.level === 'error') return problem;
     const warn = (/** @type {string} */ text) => ({ level: /** @type {const} */ ('warning'), text, fix: /** @type {const} */ ('') });
-    if (unreadable) return warn(`The usage cannot be read, so Copilot may not be stopped at a limit. ${unreadable}`);
+    if (unreadable) return warn(`The usage cannot be read, so Copilot ${cfg.hardStopFailClosed ? 'may be blocked until it can be read again' : 'may not be stopped at a limit'}. ${unreadable}`);
     if (problem || !cfg.importHistory) return problem;
     if (!chatNow && lastChatError) return warn(`The cost of Local chats could not be read, so it does not count: ${lastChatError}`);
     if (unreadReads >= UNREAD_READS) return warn('Some Local chat files cannot be read, so new requests in them do not count.');
