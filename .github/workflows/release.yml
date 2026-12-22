@@ -38,18 +38,19 @@ jobs:
 
       - name: Package the extension
         run: |
-          npm install --no-save @vscode/vsce ovsx
+          # Global install: a local one would trip over package.json "os": ["darwin"] on Linux.
+          npm install -g @vscode/vsce ovsx
           mkdir -p dist
-          npx vsce package --target darwin-arm64 --out dist/
-          npx vsce package --target darwin-x64 --out dist/
+          vsce package --target darwin-arm64 --out dist/
+          vsce package --target darwin-x64 --out dist/
 
       - name: Publish to the VS Code Marketplace
         if: env.VSCE_PAT != ''
-        run: npx vsce publish --packagePath dist/*.vsix --pat "$VSCE_PAT"
+        run: vsce publish --packagePath dist/*.vsix --pat "$VSCE_PAT"
 
       - name: Publish to Open VSX
         if: env.OVSX_PAT != ''
-        run: npx ovsx publish --packagePath dist/*.vsix --pat "$OVSX_PAT"
+        run: ovsx publish --packagePath dist/*.vsix --pat "$OVSX_PAT"
 
       - name: Publish to npm
         if: env.NPM_TOKEN != ''
