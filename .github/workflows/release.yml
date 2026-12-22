@@ -1,64 +1,315 @@
 name: Release
 
-# Runs on a version tag (v1.2.3). Each publish step runs only when its token secret is set:
-#   VSCE_PAT  - Azure DevOps personal access token for the "ivanbbaev" Marketplace publisher
-#   OVSX_PAT  - Open VSX access token (optional)
-#   NPM_TOKEN - npm automation token
+# Builds, verifies and publishes one version to the VS Code Marketplace, Open VSX, npm and GitHub Releases.
+# Setup, credentials and the release procedure: RELEASING.md.
+#
+#   push of a tag vX.Y.Z      build, verify, then publish (each publish job waits for approval
+#                             in the "release" environment)
+#   workflow_dispatch          dry_run = true (default): build and verify only, publish nothing.
+#                             dry_run = false: allowed only when run on a tag; re-runs the publish
+#                             jobs, each of which skips a target that already has the version.
+#
+# Authentication is secretless where the registry supports it (OIDC trusted publishing):
+#   Marketplace  vsce --oidc; optional fallback secret VSCE_PAT (Azure DevOps PAT, retiring 2027-01-27)
+#   Open VSX     ovsx trusted publishing; secret OVSX_PAT needed only until the extension exists there
+#   npm          trusted publishing only; no npm token
+# All secrets live in the "release" environment, never at repository level.
+
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify only; publish nothing
+        type: boolean
+        default: true
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    # Packaging needs no macOS: vsce builds darwin targets on Linux, and Linux minutes are the cheapest.
-    runs-on: ubuntu-latest
-    env:
-      VSCE_PAT: ${{ secrets.VSCE_PAT }}
-      OVSX_PAT: ${{ secrets.OVSX_PAT }}
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+  test:
+    # The tests need macOS: /usr/bin/sqlite3 and the bash hook with a stubbed osascript.
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          persist-credentials: false
 
-      - name: Check that the tag matches package.json
-        run: |
-          version=$(node -p "require('./package.json').version")
-          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
 
       - name: Check
         run: npm run check
 
-      - name: Package the extension
+      - name: Test
+        run: npm test
+
+  build:
+    # Packaging needs no macOS: vsce builds darwin targets on Linux. This job holds no secret and no
+    # write or OIDC permission, so the tooling installed here can only produce files.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Verify the tag, the version and the branch
+        id: meta
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          # Global install: a local one would trip over package.json "os": ["darwin"] on Linux.
-          npm install -g @vscode/vsce ovsx
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          fail() { if [ "$DRY_RUN" = "true" ]; then echo "::warning::$1"; else echo "::error::$1"; exit 1; fi; }
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version $version is not X.Y.Z (the Marketplace has no semver pre-releases)"
+            exit 1
+          fi
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag=$GITHUB_REF_NAME
+            [ "$tag" = "v$version" ] || { echo "::error::Tag $tag does not match package.json version $version"; exit 1; }
+          else
+            tag="v$version"
+            fail "Run on $GITHUB_REF_TYPE $GITHUB_REF_NAME, not on a tag: only a dry run is allowed"
+          fi
+
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || fail "Commit $GITHUB_SHA is not on origin/main"
+
+          publish=true
+          [ "$DRY_RUN" = "true" ] && publish=false
+
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release $name $version ($tag), commit $GITHUB_SHA, publish=$publish"
+
+      - name: Check
+        run: npm run check
+
+      - name: Install the packaging tool
+        # Exact version, no install scripts, outside the project (the root package.json has "os": ["darwin"]).
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --ignore-scripts --no-audit --no-fund @vscode/vsce@4.1.1
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Package
+        run: |
+          set -euo pipefail
           mkdir -p dist
           vsce package --target darwin-arm64 --out dist/
           vsce package --target darwin-x64 --out dist/
+          npm pack --ignore-scripts --pack-destination dist
+          cd dist
+          sha256sum -- *.vsix *.tgz > SHA256SUMS
+          cat SHA256SUMS
 
-      - name: Publish to the VS Code Marketplace
-        if: env.VSCE_PAT != ''
-        run: vsce publish --packagePath dist/*.vsix --pat "$VSCE_PAT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
 
-      - name: Publish to Open VSX
-        if: env.OVSX_PAT != ''
-        run: ovsx publish --packagePath dist/*.vsix --pat "$OVSX_PAT"
+  attest:
+    # Separate from build so that the job running third-party tooling cannot mint an OIDC token.
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
 
-      - name: Publish to npm
-        if: env.NPM_TOKEN != ''
-        run: npm publish --provenance --access public
+      - name: Verify the checksums
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+  marketplace:
+    needs: [build, test, attest]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      id-token: write # vsce --oidc (Marketplace trusted publishing)
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install vsce
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --ignore-scripts --no-audit --no-fund @vscode/vsce@4.1.1
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Publish (skips a target that already has this version)
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check SHA256SUMS
+          if [ -n "${VSCE_PAT:-}" ]; then
+            echo "Authenticating with the VSCE_PAT environment secret"
+            vsce publish --skip-duplicate --packagePath *.vsix
+          else
+            unset VSCE_PAT
+            echo "Authenticating with Marketplace trusted publishing (OIDC)"
+            vsce publish --oidc --skip-duplicate --packagePath *.vsix
+          fi
 
-      - name: GitHub release with the VSIX files
+  open-vsx:
+    needs: [build, test, attest]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      id-token: write # ovsx trusted publishing
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install ovsx
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --ignore-scripts --no-audit --no-fund ovsx@1.5.0
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Publish (skips a target that already has this version)
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check SHA256SUMS
+          if [ -n "${OVSX_PAT:-}" ]; then
+            echo "Authenticating with the OVSX_PAT environment secret"
+            ovsx publish --skip-duplicate --packagePath *.vsix
+          else
+            unset OVSX_PAT
+            echo "Authenticating with Open VSX trusted publishing (OIDC)"
+            ovsx publish --trusted-publishing --skip-duplicate --packagePath *.vsix
+          fi
+
+  npm:
+    needs: [build, test, attest]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      id-token: write # npm trusted publishing; provenance is generated automatically
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # No registry-url: that would write an .npmrc with a placeholder token; OIDC needs none.
+          node-version: 24
+
+      - name: Install npm
+        # Trusted publishing needs npm >= 11.5.1 and Node >= 22.14.0; pin the CLI instead of
+        # relying on whichever npm the runner's Node 24 bundles.
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --ignore-scripts --no-audit --no-fund npm@11.21.3
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Publish unless the version is already on npm
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check SHA256SUMS
+          [ "$(npm --version)" = "11.21.3" ] || { echo "::error::Unexpected npm $(npm --version)"; exit 1; }
+          published=$(npm view "$NAME@$VERSION" version 2>/dev/null || true)
+          if [ "$published" = "$VERSION" ]; then
+            echo "$NAME@$VERSION is already on npm, nothing to do"
+            exit 0
+          fi
+          npm publish "./$NAME-$VERSION.tgz" --access public
+
+  github-release:
+    needs: [build, test, attest]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write # create the release and upload its assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.vsix --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check SHA256SUMS
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG exists: replacing its assets"
+            gh release upload "$TAG" --clobber -- *.vsix *.tgz SHA256SUMS
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" \
+              --notes "See [CHANGELOG.md](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md). Verify the files with \`sha256sum --check SHA256SUMS\` and \`gh attestation verify <file> --repo $GH_REPO\`." \
+              -- *.vsix *.tgz SHA256SUMS
+          fi
