@@ -8,110 +8,295 @@ breakdown of where the money goes: reasoning effort, sub-agents, cache writes, c
 sessions and prompts.
 
 > **Not affiliated with GitHub or Microsoft.** "GitHub Copilot" is a trademark of GitHub, Inc.
-> Everything is read from files on your machine; nothing is sent anywhere.
+> Everything is read from files on your machine; nothing is sent anywhere (see [Privacy](#privacy)).
+> The amounts are an estimate from local records: your GitHub billing page is the source of truth.
 
-**Platform:** macOS. It relies on `osascript` notifications, the system `sqlite3` and macOS paths.
+<!-- TODO screenshots (real captures only, PNG under images/):
+     1. status bar with the four lamps and the hover table
+     2. details view: budget row and insights
+     3. the hard-stop dialog -->
+
+## What it does
+
+- **Dollars in the status bar**: this month, the last 7 days, today, the last hour or the live
+  session, optionally two amounts side by side. Turns yellow and red as you approach your budget.
+- **Warning lamps** for the budget, expensive settings in the live session, hard stops and the live
+  session.
+- **Budget popups** from the Copilot CLI hook when you cross 50, 75, 90 and 100% of the monthly
+  budget (then 150, 200, 300, 500% and higher), or 100, 200, 300% and higher of today's share; a
+  notice when a session runs on max reasoning effort; the cost of each session when it ends.
+- **Optional hard stops**: a limit per session, per day or per billing month (and optionally a block
+  on max reasoning effort). At the limit Copilot CLI pauses before its next tool call and asks you.
+- **Details view**: cost and usage per period with plain-language insights and breakdowns by
+  reasoning effort, initiator, model, context size, repository, session, prompt and time.
+
+It covers **GitHub Copilot CLI**. Copilot Chat in VS Code is shown in tokens only, because VS Code
+does not record its cost. Cloud agents, code review and other clients are not recorded locally and
+are not included.
+
+## Requirements
+
+- **macOS.** The extension stays inactive with a notice on other systems; the hook refuses to install.
+  The minimum macOS version has not been tested.
+- **GitHub Copilot CLI**, which writes the usage store `~/.copilot/session-store.db`.
+- **`/usr/bin/sqlite3`** and **`/usr/bin/osascript`**, both part of macOS. Nothing else: no `jq`, no
+  runtime dependencies.
+- VS Code 1.90 or later for the extension; Node.js 18 or later for the `copilot-meter` command line.
 
 ## Install
 
-| What | How |
-|---|---|
-| VS Code extension | Marketplace: search **Copilot Spend Guard** (`ivanbbaev.copilot-meter`), or install a `.vsix` from [Releases](https://github.com/IvanBBaev/copilot-meter/releases) |
-| Copilot CLI hook (budget popups, hard stops) | `npx copilot-meter install-hook` |
-| Cost report in the terminal | `npx copilot-meter report` (`--json` for machine-readable output) |
+Two parts that work on their own and share settings when used together.
 
-The extension and the hook work independently; together they share settings through
-`~/.copilot/hooks/token-alert/config.env`.
+**1. VS Code extension** (status bar, lamps, details view, settings form).
+Download the `.vsix` for your Mac (`darwin-arm64` for Apple silicon, `darwin-x64` for Intel) from
+[Releases](https://github.com/IvanBBaev/copilot-meter/releases), then in VS Code run
+**Extensions: Install from VSIX...**, or:
 
-## Data sources
+```bash
+code --install-extension copilot-meter-darwin-arm64-<version>.vsix
+```
 
-| Source | What it gives | Cost |
-|---|---|---|
-| `~/.copilot/session-store.db` (`assistant_usage_events`, `sessions`, `turns`, `session_files`, `session_refs`) | Every Copilot CLI model call: tokens, cache, reasoning, latency, initiator, effort, model | exact |
-| `~/.copilot/session-state/*/events.jsonl` | Older Copilot CLI sessions that never reached the store | exact |
-| VS Code `workspaceStorage/*/chatSessions`, `globalStorage/emptyWindowChatSessions` | Copilot Chat requests in VS Code: prompt/output tokens, model, multiplier | not recorded |
+Once the extension is listed on the Marketplace you can also search for **Copilot Spend Guard**
+(`ivanbbaev.copilot-meter`).
 
-The Copilot files are only read. Older sessions and VS Code Chat are imported into the extension's
-own `history.db` (in its global storage), rebuilt in full 5 seconds after start-up and every
-15 minutes, or on demand with **Copilot Meter: Re-import History**.
+**2. Copilot CLI hook** (budget popups, session cost, hard stops).
+
+```bash
+npx copilot-meter install-hook
+```
+
+This copies the hook into `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/`). Start a new Copilot CLI
+session and run `/env` to confirm it is loaded. Until the package is published on npm, run it from a
+clone instead:
+
+```bash
+git clone https://github.com/IvanBBaev/copilot-meter.git
+cd copilot-meter && node bin/cli.js install-hook
+```
+
+The extension writes the hook's settings to `~/.copilot/hooks/token-alert/config.env` when it starts
+and whenever a setting changes, but only if the hook is installed. If you install the hook after the
+extension, reload the VS Code window (or change any setting) once. Without the extension the hook
+runs on its defaults: popups on, hard stops off.
+
+**Upgrading from 0.5.0 or earlier:** run `install-hook` again. The hook now also registers the
+`subagentStart`, `subagentStop` and `userPromptSubmitted` events, which hard stops rely on.
+
+## What "budget" means
+
+- Copilot CLI records the cost of every model call in **AI credits**. The monthly budget is the
+  number of AI credits included per user per month: **1,900** by default (Copilot Business). Set it
+  to what your plan includes.
+- Credits are converted to dollars at **$0.01 per credit** by default. This is an assumption, not a
+  price read from GitHub; change `copilotMeter.usdPerCredit` if your rate differs. With the defaults
+  the monthly budget is $19.
+- **Billing month**: "this month", the forecast and the monthly hard stop follow the billing cycle,
+  which starts on day 1 by default (`copilotMeter.billingCycleStartDay`, 1-28).
+- **Today's share** (the daily budget) is the monthly budget divided by the working days per month
+  (21 by default). Days are local calendar days.
+- **Forecast**: this billing month's spend so far, divided by the days elapsed and multiplied by the
+  days in the cycle.
 
 ## Status bar
 
-- Text: cost so far this month (or the last 7 days / today / the last hour / the live session, see
-  `copilotMeter.statusBarPeriod`). `$(pulse)` appears while a Copilot CLI session is making calls.
-- Background: yellow at 75% of the monthly budget or 100% of the daily budget, red at 100% of the
-  monthly budget or 300% of the daily budget.
-- Hover: last hour (burn rate), today, last 7 days, month, remaining or over-budget amount,
-  forecast, and the live or last session with its model, effort and current context size.
+The item sits just left of the Language Mode / Copilot icons (`copilotMeter.statusBarPriority`).
+Click it to open the details view.
 
-## Details view (click the status bar item)
+- **Amount**: the total chosen by `copilotMeter.statusBarPeriod` (default this month). With
+  `copilotMeter.statusBarSecondPeriod` a second total is shown before it, e.g. `$4.12 · $86.40`.
+  Cents are dropped from $100 up. `$—` means the Copilot CLI store was not found, `$ ⚠` that it could
+  not be read (the tooltip says why).
+- **Background colour** follows one budget, chosen by `copilotMeter.colorBy`: the monthly budget
+  (default), today's share, or none. It turns yellow (the theme's warning background) at
+  `warningAtPercent` (75%) and red (error background) at `errorAtPercent` (100%).
+- **Hover**: last hour (burn rate), today with its percent of today's share, last 7 days, this month
+  with its percent of the budget, remaining or over-budget amount, forecast, and the live or last
+  session with its model, reasoning effort, current context size and time. It warns when the session
+  runs on max effort or its context is above 400K tokens.
+- A session counts as **live** while its latest model call is less than 2 minutes old. The status
+  bar re-reads the data every 30 seconds (`refreshSeconds`) and when the window gains focus.
 
-Budget row (always current): last hour, today, month, over budget / remaining, forecast.
+### Lamps
 
-Per period (Today, Last 7 days, This month, Last 30 days, All time):
+Four lamps sit left of the amount, in this order (turn them off with `copilotMeter.statusBarLamps`;
+the pulse icon `$(pulse)` then marks a live session instead, if `showLiveIndicator` is on). Each lamp
+has its own tooltip and opens the details view. Colours come from your theme's chart colours.
 
-- Cost, model calls, sessions, prompts, calls per prompt, cost per prompt / call / session /
-  active hour, cache hit rate, context size (avg, p50, p95, max), tokens in / out / reasoning /
-  cache write, latency (avg, p50, p95), time to first token, output speed, legacy premium-request
-  equivalent, compactions, content-filter hits, files created and edited, commits / PRs / issues.
+| Lamp | Grey | Green | Yellow | Red | Blue | No colour |
+|---|---|---|---|---|---|---|
+| **Budget** ($) | | below the yellow threshold | at or above `warningAtPercent` | at or above `errorAtPercent` | | |
+| **Expensive settings** (triangle) | nothing expensive, or no live session | | live session on max reasoning effort, or context at or above `warnContextTokens` | | | |
+| **Hard stops** (stop sign) | hard stops off | | paused | a limit is reached | | armed, no limit reached |
+| **Live session** (clock) | no live session | | | | a session is live | |
+
+The budget lamp follows the same rule as the background colour; with `colorBy` set to none it stays
+green. The hard-stop lamp compares usage with the configured limits only: after you allow more in
+the dialog it stays red while usage is above the limit, although the hook lets the calls through.
+The session limit and the max-effort block are shown only for a live session.
+
+## Hard stops (off by default)
+
+Turn them on with `copilotMeter.hardStopEnabled` and set at least one limit, in AI credits (0 turns
+a limit off): per session, per day, per billing month. Optionally block sessions whose latest model
+call used reasoning effort max. Sub-agent calls count towards their parent session.
+
+The hook checks the limits before every Copilot CLI tool call (results are reused for up to 15
+seconds). When a limit is reached:
+
+- With **Ask whether to continue** on (default), the tool call is held and a dialog shows what was
+  spent (session, today, month) with two buttons:
+  - **Stop** (default). The tool call is refused and the agent is told to stop and report to you.
+    The session stays stopped until **you send it a new prompt**; then the next tool call asks
+    again if the limit still applies. Raising the limit, pausing hard stops, or the day or billing
+    month resetting also lifts it.
+  - **Allow $20.00 more in this session** / **today** / **this month**, or **Allow max effort in
+    this session**. Allowing lifts **only the limit that was reached**: the session limit for that
+    session, the daily limit for every session today, the monthly limit for every session this
+    billing month. The dialog comes back once that limit has spent the allowed amount more. The step
+    is `copilotMeter.hardStopRepeatUsd` ($20 by default); 0 lifts the limit for the rest of the
+    session, day or billing month.
+  - **No answer within 60 seconds counts as Stop.** So does Copilot CLI ending the hook. One dialog
+    is shown per limit at a time; other sessions and sub-agents that hit the same limit wait for it.
+- With **Ask whether to continue** off, the call is refused without asking, with one alert per
+  session.
+
+Hard stops can be paused for 1, 4 or 24 hours (and resumed) from the Settings form in the details
+view. If the hook cannot read the usage store (missing, locked, changed format), it logs the failure,
+notifies you at most once an hour, and lets the call through; with `copilotMeter.hardStopFailClosed`
+on it refuses every tool call instead until the store can be read again.
+
+A refused tool call ends the agent's current run; your Copilot CLI session stays open.
+
+> **Hard stops are a guard-rail against runaway cost, not a security control.** The agent being
+> limited runs as your user account and can edit or delete the hook, its `config.env`, its state
+> files and the usage store. A limit here does not stop an agent that is trying to get around it.
+> Spending limits set on the GitHub side remain the authoritative control.
+
+## Details view
+
+Click the status bar item, or run **Copilot Meter: Show All Metrics**.
+
+- Budget row (always current): last hour, today, month, over budget or remaining, forecast.
+- Periods: Today, Last 7 days, This month, Last 30 days, All time (`defaultDetailsPeriod`).
+- Totals: cost, model calls, sessions, prompts, cost per prompt, call, session and active hour,
+  cache hit rate, context size, tokens, latency, output speed, files created and edited, commits,
+  PRs and issues referenced.
 - Insights: plain-language notes on what drives the cost (max effort, sub-agents, cache writes,
   large contexts, long autonomous runs).
-- Breakdowns: token type, initiator (user / agent / sub-agent / compaction), reasoning effort,
-  model, context-size buckets, finish reasons, repositories, most expensive sessions, most
-  expensive prompts, hour of day, day of week, daily, weekly, monthly.
-- VS Code Copilot Chat: requests, prompt and output tokens, tool rounds, premium requests, by
-  model, by workspace and by day (no dollar figures: VS Code does not record cost).
+- Breakdowns: token type, initiator (you, agent, sub-agent, compaction), reasoning effort, model,
+  context size, finish reason, repository, most expensive sessions and prompts (`topN` rows), hour
+  of day, day of week, day, week and month.
+- VS Code Copilot Chat: requests, tokens, tool rounds and premium requests by model, workspace and
+  day; no dollar figures (`showVscodeChat`).
+- **Settings** at the top of the view: a form for every setting below, plus the hard-stop pause.
+
+The history covers what Copilot CLI has kept on disk. Older sessions that exist only as
+`events.jsonl`, and VS Code Chat requests, are imported into the extension's own database 5 seconds
+after start-up, every 15 minutes (`historyRebuildMinutes`), and on **Copilot Meter: Re-import
+History**. A failed import is shown in the details view.
 
 ## Settings
 
-Click the status bar item and open **Settings** at the top of the view, or use the regular VS Code
-settings (`copilotMeter.*`). Every setting is defined once in `settings.js`;
-`npm run sync-settings` regenerates the `package.json` block from it.
+Every setting is under `copilotMeter.*`, edited in the Settings form of the details view or in the
+regular VS Code settings. All settings are **user (application) settings**: values in a workspace's
+`.vscode/settings.json` are ignored, so a repository cannot change your budgets, hard stops or data
+path.
 
-Groups: Budget (monthly budget, price per credit, working days, billing cycle start day), Status
-bar (main and second amount, what the colour follows and at which percent, pulse icon, refresh,
-position), Alerts in VS Code, Copilot CLI hook, Hard stops, Details view, Data.
+| Group | Setting | Default | What it does |
+|---|---|---|---|
+| Budget | `monthlyBudget` | 1900 | AI credits included per month |
+| | `usdPerCredit` | 0.01 | Dollars per AI credit |
+| | `workdays` | 21 | Working days per month, for today's share |
+| | `billingCycleStartDay` | 1 | Day of the month the billing month starts (1-28) |
+| Status bar | `statusBarPeriod` | month | Main amount: month, week, day, hour, session |
+| | `statusBarSecondPeriod` | none | Optional second amount before the main one |
+| | `colorBy` | month | Budget that drives yellow and red: month, day, off |
+| | `warningAtPercent` / `errorAtPercent` | 75 / 100 | Yellow and red thresholds (yellow never above red) |
+| | `statusBarLamps` | true | Show the four lamps |
+| | `showLiveIndicator` | true | Pulse icon for a live session (only when lamps are off) |
+| | `refreshSeconds` | 30 | Refresh interval (5-3600) |
+| | `statusBarPriority` | 100.11 | Position; higher moves it left |
+| Alerts in VS Code | `notifyThresholds` | false | VS Code warnings at budget thresholds (the hook has its own popups) |
+| | `warnOnMaxEffort` | true | Warn once per live session on max reasoning effort |
+| | `warnContextTokens` | 400000 | Warn once per live session above this context size (0 = off) |
+| Copilot CLI hook | `hookPopups` | true | Budget threshold popups |
+| | `hookMaxEffortNotice` | true | Notice once per session on max effort |
+| | `hookSessionSummary` | true | Session cost notification when a session ends |
+| | `hookThrottleSeconds` | 60 | Minimum time between budget checks after tool calls |
+| Hard stops | `hardStopEnabled` | false | Turn hard stops on |
+| | `hardStopSessionCredits` | 0 | Session limit in AI credits (0 = off) |
+| | `hardStopDailyCredits` | 0 | Daily limit in AI credits, all sessions (0 = off) |
+| | `hardStopMonthlyCredits` | 0 | Billing-month limit in AI credits, all sessions (0 = off) |
+| | `hardStopAskToContinue` | true | Show the Stop / Allow dialog instead of refusing outright |
+| | `hardStopRepeatUsd` | 20 | Dollars the Allow button adds to the reached limit (0 = rest of the period) |
+| | `hardStopFailClosed` | false | Refuse tool calls when usage cannot be read |
+| | `hardStopMaxEffort` | false | Block sessions running on max reasoning effort |
+| Details view | `defaultDetailsPeriod` | month | Period the view opens with |
+| | `topN` | 15 | Rows in the "most expensive" tables |
+| | `hidePrompts` | false | Show placeholders instead of prompt text and session summaries (display only) |
+| | `showVscodeChat` | true | Show the VS Code Copilot Chat section |
+| Data | `importHistory` | true | Import older CLI sessions and VS Code Chat into the history database |
+| | `historyRebuildMinutes` | 15 | Re-import interval (1-1440) |
+| | `dbPath` | (empty) | Absolute path to `session-store.db`; empty uses `$COPILOT_HOME` or `~/.copilot` |
 
-## Copilot CLI hook
+The hook settings and hard stops reach the hook through `config.env`; the hook can also read
+`TOKEN_ALERT_*` environment variables, but values in `config.env` take precedence.
 
-`hook/` holds the token-alert hook; `npm run install-hook` copies it to `~/.copilot/hooks`.
-It shows a popup when a budget threshold is crossed, a notification when a session runs on max
-effort and the cost of a session when it ends. The extension writes the shared settings to
-`~/.copilot/hooks/token-alert/config.env`.
-
-### Hard stops (off by default)
-
-With **Enable hard stops** on, the hook checks limits before every tool call: AI credits per
-session, per day and per billing month, and optionally sessions on max effort. When a limit is
-reached it holds the tool call and shows a dialog: **Stop**, **Continue this session** or
-**Continue all sessions**. No answer within 60 seconds stops. After Continue, the dialog comes
-back each time another $1,000 (setting) has been spent. With **Ask whether to continue** off, the
-call is blocked without asking. Hard stops can be paused for 1, 4 or 24 hours from the Settings form.
-
-## Assumptions
-
-- `total_nano_aiu` is in billionths of an AI credit; one AI credit costs $0.01 and 1,900 credits are
-  included per month (Copilot Business). All three are settings.
-
-## Build from source
+## Command line
 
 ```bash
-npm run check                      # syntax checks
-bash scripts/package.sh --install  # build a local .vsix and install it into VS Code
-npm run install-hook               # install the Copilot CLI hook from this checkout
+npx copilot-meter install-hook     # install the Copilot CLI hook
+npx copilot-meter uninstall-hook   # remove it, with its state and config.env
+npx copilot-meter report           # last hour, today, last 7 days, month, forecast, last session
+npx copilot-meter report --json    # the same as JSON
+npx copilot-meter --version
 ```
 
-## Release
+`report` reads `$COPILOT_HOME/session-store.db` (default `~/.copilot`) and the budget from the hook's
+`config.env`, falling back to the defaults. It does not use the extension's `dbPath` setting or its
+imported history. The `--json` output includes the last session's summary (the start of its first
+prompt) and its working directory: remove them before sharing it.
 
-Bump `version` in `package.json`, add a `CHANGELOG.md` entry, commit, then push a matching tag:
+## Privacy
 
-```bash
-git tag v0.4.0 && git push origin v0.4.0
-```
+Nothing leaves your machine: there is no network code, no telemetry and no account. Copilot's
+session data and VS Code's chat data are only read, never changed.
 
-`.github/workflows/release.yml` checks the code, builds macOS packages (arm64 and x64) with
-`vsce`, publishes to the VS Code Marketplace, Open VSX and npm when the `VSCE_PAT`, `OVSX_PAT`
-and `NPM_TOKEN` repository secrets are set, and attaches the `.vsix` files to a GitHub release.
+**Read**
+
+| What | By | Contains |
+|---|---|---|
+| `~/.copilot/session-store.db` | extension, hook, CLI | Per-call tokens and AI credits, models, sessions, prompts, working directories, branches, files and references |
+| `~/.copilot/session-state/*/events.jsonl` | extension | Older Copilot CLI sessions, including prompt text |
+| `~/Library/Application Support/Code/User/workspaceStorage/*/chatSessions` and `globalStorage/emptyWindowChatSessions` | extension | VS Code Copilot Chat sessions (stable VS Code only) |
+
+**Written**
+
+| Where | Contains |
+|---|---|
+| `history.db` in the extension's global storage (`~/Library/Application Support/Code/User/globalStorage/ivanbbaev.copilot-meter/`) | For imported CLI sessions: the first 400 characters of every prompt, the first 100 characters of the first prompt as a summary, working directory, branch, and the per-call usage records. For VS Code Chat: workspace path, chat title, model, agent and token counts. Rebuilt in full on every import. |
+| `~/.copilot/hooks/token-alert/config.env` | The numeric hook settings, written by the extension |
+| `~/.copilot/hooks/token-alert/state/` | Hook state: files named after session ids (thresholds reached, Stop and Allow answers), and `alerts.log` with times, credit amounts and session ids. No prompt text. |
+| VS Code global state | The hard-stop pause time and the budget thresholds already notified |
+
+`hidePrompts` only changes what the details view displays; the text is still imported. Turning
+`importHistory` off stops using `history.db` but does not delete it. Treat `history.db` like your
+shell history: it is covered by backups and sync tools that include `~/Library`.
+
+## Uninstall
+
+1. Remove the hook: `npx copilot-meter uninstall-hook` (or `node bin/cli.js uninstall-hook` from a
+   clone). This deletes `~/.copilot/hooks/token-alert.json` and `~/.copilot/hooks/token-alert/`,
+   including its state and `config.env`. Uninstalling the extension does not remove the hook.
+2. Uninstall the extension from the Extensions view.
+3. Delete the imported history if it is still there:
+   `~/Library/Application Support/Code/User/globalStorage/ivanbbaev.copilot-meter/`.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source, tests and releases, and
+[SECURITY.md](SECURITY.md) for reporting a vulnerability privately. Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Support
 
@@ -123,7 +308,10 @@ Copilot Spend Guard is free and built in my own time. If it saves you money, a t
 
 ## License
 
-[GPL-3.0](LICENSE)
+Copyright (C) 2026 Ivan Baev.
 
-No dependencies and no build step: plain JavaScript checked with `// @ts-check`, reading SQLite
-through the system `sqlite3`.
+Copilot Spend Guard is free software: you can redistribute it and/or modify it under the terms of
+the GNU General Public License, version 3 only (GPL-3.0-only), as published by the Free Software
+Foundation. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+[LICENSE](LICENSE) for the full text.
