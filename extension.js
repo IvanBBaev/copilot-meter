@@ -18,6 +18,7 @@ const onboarding = require('./onboarding');
 const quickpick = require('./quickpick');
 const lifecycle = require('./hook-lifecycle');
 const { acquireLock, releaseLock } = require('./owner-lock');
+const { usd } = require('./format');
 const status = require('./status');
 const { readOverrides } = require('./hook-state');
 const view = require('./view');
