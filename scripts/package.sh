@@ -15,7 +15,7 @@ OUT="$ROOT/dist/$NAME-$VERSION.vsix"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/extension" "$ROOT/dist"
-cp "$ROOT/package.json" "$ROOT/extension.js" "$ROOT/usage.js" "$ROOT/history.js" "$ROOT/settings.js" "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/extension/"
+cp "$ROOT/package.json" "$ROOT/extension.js" "$ROOT/usage.js" "$ROOT/history.js" "$ROOT/settings.js" "$ROOT/hook-lifecycle.js" "$ROOT/owner-lock.js" "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/extension/"
 mkdir -p "$STAGE/extension/images" "$STAGE/extension/hook"
 cp "$ROOT/images/icon.png" "$ROOT/images/icons.woff" "$STAGE/extension/images/"
 cp "$ROOT/hook/token-alert.json" "$ROOT/hook/token-alert.sh" "$STAGE/extension/hook/"
