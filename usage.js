@@ -301,7 +301,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ${E} GROUP BY finishReason ORDER BY calls DESC`),
     q(`WITH ${P} SELECT
-        CASE WHEN e.input_tokens < 50000 THEN 1 WHEN e.input_tokens < 100000 THEN 2
+        CASE WHEN e.input_tokens IS NULL THEN 0 WHEN e.input_tokens < 50000 THEN 1 WHEN e.input_tokens < 100000 THEN 2
              WHEN e.input_tokens < 200000 THEN 3 WHEN e.input_tokens < 400000 THEN 4 ELSE 5 END AS bucket,
         COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.total_nano_aiu) ${CR} AS avgCredits
       FROM ${E} GROUP BY bucket ORDER BY bucket`),
@@ -473,7 +473,7 @@ function insights(d) {
   }
   const big = d.byContext.find((r) => r.bucket === 5);
   if (big && pct(big.credits) >= 30) {
-    out.push(`Calls with more than 400K tokens of context are ${pct(big.credits)}% of the cost.`);
+    out.push(`Calls with at least 400K tokens of context are ${pct(big.credits)}% of the cost.`);
   }
   return out;
 }

@@ -331,7 +331,7 @@ function activate(context) {
       md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${int.format(last.credits)} | ${int.format(last.calls)} calls |\n`);
       md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
-      if (Number(last.contextTokens) >= 400000) md.appendMarkdown('\n\n$(warning) Context above 400K tokens: every call in this session is expensive.');
+      if (Number(last.contextTokens) >= 400000) md.appendMarkdown('\n\n$(warning) Context of at least 400K tokens: every call in this session is expensive.');
     }
     md.appendMarkdown('\n\n_Click for all metrics_');
     return md;
@@ -476,7 +476,7 @@ function activate(context) {
   writeHookConfig(cfg, pausedUntil());
 }
 
-const CONTEXT_BUCKETS = { 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '> 400K' };
+const CONTEXT_BUCKETS = { 0: 'Unknown', 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '≥ 400K' };
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache_write: 'Cache write', output: 'Output' };
 
