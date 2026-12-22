@@ -51,3 +51,42 @@ test('bad timestamps do not interrupt chat imports or assign tokens to a guessed
   assert.equal(all.daily.length, 2);
   assert.equal((await getDetails(f.dbPath, 'today', f.outPath)).vscode.totals.requests, 0);
 });
+
+test('overlapping snapshots and journals count each identified request once per session', async (t) => {
+  const f = fixture(t);
+  /** @param {string|null} requestId @param {number} promptTokens */
+  const request = (requestId, promptTokens) => ({
+    requestId, timestamp: 1000, result: { metadata: { promptTokens } },
+  });
+  const snapshot = { sessionId: 'one', requests: [request('shared', 10), request('old', 1)] };
+  const journal = [
+    { kind: 0, v: { sessionId: 'one', requests: [request('shared', 12)] } },
+    { kind: 2, k: ['requests'], i: 1, v: [request('new', 2), request(null, 3), request(null, 4)] },
+  ];
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), journal.map((op) => JSON.stringify(op)).join('\n'));
+  fs.writeFileSync(path.join(f.chats, 'two.json'), JSON.stringify({
+    sessionId: 'two', requests: [request('shared', 5)],
+  }));
+  const stats = await f.rebuild();
+  assert.equal(stats.vscodeSessions, 2);
+  assert.equal(stats.vscodeRequests, 6);
+  const rows = await runQuery(f.outPath, 'SELECT session_id, SUM(prompt_tokens) AS tokens FROM vscode_requests GROUP BY session_id ORDER BY session_id');
+  assert.deepEqual(rows, [{ session_id: 'one', tokens: 22 }, { session_id: 'two', tokens: 5 }]);
+});
+
+test('unidentified sessions with matching filenames stay independent across workspaces', async (t) => {
+  const f = fixture(t);
+  for (const workspace of ['left', 'right']) {
+    const dir = path.join(path.dirname(f.outPath), 'workspaceStorage', workspace, 'chatSessions');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'same.json'), JSON.stringify({
+      requests: [{ requestId: 'one', result: { metadata: { promptTokens: 7 } } }],
+    }));
+  }
+  const stats = await f.rebuild();
+  assert.equal(stats.vscodeSessions, 2);
+  assert.equal(stats.vscodeRequests, 2);
+  f.createStore();
+  assert.equal((await getDetails(f.dbPath, 'all', f.outPath)).vscode.totals.sessions, 2);
+});

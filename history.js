@@ -230,7 +230,10 @@ async function importVscodeChat(vscodeUserDir, out) {
   }
 
   let requests = 0;
-  let sessions = 0;
+  // Prefer replayed journal records, retaining snapshot-only requests.
+  files.sort((a, b) => Number(b.file.endsWith('.jsonl')) - Number(a.file.endsWith('.jsonl')));
+  /** @type {Map<string, Set<string>>} */
+  const sessions = new Map();
   for (const { file, workspace } of files) {
     let state;
     try {
@@ -239,14 +242,21 @@ async function importVscodeChat(vscodeUserDir, out) {
       continue;
     }
     const reqs = Array.isArray(state?.requests) ? state.requests : [];
-    let counted = 0;
+    // No stable id: keep files separate even when two workspaces use the same filename.
+    const sessionId = state?.sessionId || `anonymous:${sessions.size}:${path.basename(file)}`;
+    const seen = sessions.get(sessionId) ?? new Set();
     for (const r of reqs) {
       const m = r?.result?.metadata || {};
       if (m.promptTokens === undefined && m.outputTokens === undefined) continue;
+      // Without a stable request id even identical token counts can be separate calls.
+      if (typeof r.requestId === 'string' && r.requestId.length > 0) {
+        if (seen.has(r.requestId)) continue;
+        seen.add(r.requestId);
+      }
       const details = r?.result?.details || null;
       const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
       out.push(insert('vscode_requests', {
-        session_id: state.sessionId || path.basename(file),
+        session_id: sessionId,
         request_id: r.requestId || null,
         created_at: chatTimestamp(r.timestamp),
         model: m.resolvedModel || r.modelId || null,
@@ -260,14 +270,11 @@ async function importVscodeChat(vscodeUserDir, out) {
         workspace,
         title: state.customTitle || null,
       }));
-      counted += 1;
-    }
-    if (counted) {
-      sessions += 1;
-      requests += counted;
+      requests += 1;
+      sessions.set(sessionId, seen);
     }
   }
-  return { sessions, requests };
+  return { sessions: sessions.size, requests };
 }
 
 /**
