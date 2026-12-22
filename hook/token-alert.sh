@@ -20,7 +20,7 @@
 
 set -u
 
-HOOK_VERSION=2
+HOOK_VERSION=3
 
 # Fixed system paths: a repository-controlled PATH entry must not answer for sqlite3 or osascript.
 # COPILOT_METER_TEST_BIN lets the test suite put stubs (osascript) first.
@@ -264,6 +264,11 @@ num_re='^[0-9]+(\.[0-9]+)?$'
 if ! [[ "${month_cr:-}" =~ $num_re && "${day_cr:-}" =~ $num_re && "${sess_cr:-}" =~ $num_re && "${today:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
   usage_failed "usage query failed: ${query_err:-no result}"
 fi
+# Health for the extension: time of the last successful usage check (compared with last-error).
+case "$EVENT" in
+  report|popup) ;;
+  *) printf '%s\n' "$now" > "$STATE_DIR/last-ok.$$" && mv -f "$STATE_DIR/last-ok.$$" "$STATE_DIR/last-ok" ;;
+esac
 [[ "$effort" =~ ^[a-z-]{1,16}$ ]] || effort="-"
 if [ "$resolved" != "-" ] && [[ "$resolved" =~ $ID_RE ]] && [ "$resolved" != "$raw_id" ]; then
   session_id="$resolved"; agent_id="$raw_id"

@@ -5,9 +5,11 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { getSummary, getDetails, computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS } = require('./usage');
+const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, reconcileSettings } = require('./settings');
+const lifecycle = require('./hook-lifecycle');
+const { acquireLock, releaseLock } = require('./owner-lock');
 
 // A session counts as live while its latest model call is this recent.
 const LIVE_WINDOW_MS = 2 * 60 * 1000;
@@ -41,60 +43,6 @@ function readConfig() {
   // A relative path would resolve against whatever folder VS Code was started in.
   if (!path.isAbsolute(db)) db = fallback;
   return { ...values, dbPathRaw: values.dbPath, dbPath: path.normalize(db) };
-}
-
-/**
- * A number as the hook's config reader accepts it: plain digits with an optional fraction, never
- * exponent notation.
- * @param {unknown} v
- */
-function plainNumber(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n) || n <= 0) return '0';
-  const clamped = Math.min(n, 1e15);
-  return Number.isInteger(clamped) ? String(clamped) : clamped.toFixed(9).replace(/\.?0+$/, '');
-}
-
-/**
- * Writes the settings the Copilot CLI hook shares with the extension to config.env next to the
- * hook script. Only numeric values are written; the hook ignores every other line. The file is
- * replaced atomically, so a hook never reads a half-written config.
- * @param {Config} cfg
- * @param {number} pausedUntil Epoch seconds until which hard stops are paused (0 = not paused).
- */
-function writeHookConfig(cfg, pausedUntil) {
-  const dir = path.join(path.dirname(cfg.dbPath), 'hooks', 'token-alert');
-  if (!fs.existsSync(dir)) return;
-  const flag = (/** @type {boolean} */ v) => (v ? 1 : 0);
-  const lines = {
-    TOKEN_ALERT_MONTHLY_BUDGET: cfg.monthlyBudget,
-    TOKEN_ALERT_USD_PER_CREDIT: cfg.usdPerCredit,
-    TOKEN_ALERT_WORKDAYS: cfg.workdays,
-    TOKEN_ALERT_CYCLE_START_DAY: cfg.billingCycleStartDay,
-    TOKEN_ALERT_THROTTLE_SEC: Math.round(cfg.hookThrottleSeconds),
-    TOKEN_ALERT_POPUPS: flag(cfg.hookPopups),
-    TOKEN_ALERT_MAX_EFFORT_NOTICE: flag(cfg.hookMaxEffortNotice),
-    TOKEN_ALERT_SESSION_SUMMARY: flag(cfg.hookSessionSummary),
-    TOKEN_ALERT_HARD_STOP: flag(cfg.hardStopEnabled),
-    TOKEN_ALERT_HARD_STOP_SESSION: cfg.hardStopSessionCredits,
-    TOKEN_ALERT_HARD_STOP_DAY: cfg.hardStopDailyCredits,
-    TOKEN_ALERT_HARD_STOP_MONTH: cfg.hardStopMonthlyCredits,
-    TOKEN_ALERT_HARD_STOP_MAX_EFFORT: flag(cfg.hardStopMaxEffort),
-    TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL: Math.floor(pausedUntil),
-    TOKEN_ALERT_HARD_STOP_ASK: flag(cfg.hardStopAskToContinue),
-    TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: cfg.usdPerCredit > 0 ? Math.round(cfg.hardStopRepeatUsd / cfg.usdPerCredit) : 0,
-    TOKEN_ALERT_HARD_STOP_FAIL_CLOSED: flag(cfg.hardStopFailClosed),
-  };
-  const text = Object.entries(lines).map(([k, v]) => `${k}=${plainNumber(v)}`).join('\n');
-  const target = path.join(dir, 'config.env');
-  const tmp = `${target}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tmp, `${text}\n`, { mode: 0o600 });
-    fs.renameSync(tmp, target);
-  } catch (err) {
-    fs.rmSync(tmp, { force: true });
-    console.error('Copilot Spend Guard: could not write the hook config', err instanceof Error ? err.message : err);
-  }
 }
 
 const usdFull = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -187,13 +135,194 @@ function activate(context) {
   /** Sessions already warned about, so each warning shows once per session. */
   const warnedMaxEffort = new Set();
   const warnedContext = new Set();
+  const storageDir = context.globalStorageUri.fsPath;
+  // The pause is shared by every window through a file; globalState holds the value of 0.5.x.
   const PAUSE_KEY = 'hardStopPausedUntil';
-  const pausedUntil = () => Number(context.globalState.get(PAUSE_KEY, 0));
+  const pauseFile = path.join(storageDir, 'hard-stop-pause');
+  const historyLock = path.join(storageDir, 'history.lock');
+  const HOOK_OFFER_SNOOZE_KEY = 'hookOfferSnoozedUntil';
+  /** Read fresh every time: another window may have paused or resumed. */
+  const pausedUntil = () => {
+    const shared = lifecycle.readPause(pauseFile);
+    return shared !== null ? shared : Number(context.globalState.get(PAUSE_KEY, 0)) || 0;
+  };
   const history = () => (cfg.importHistory ? historyPath : '');
   const queryOpts = () => ({ cycleStartDay: cfg.billingCycleStartDay, topN: cfg.topN });
+  /** The Copilot CLI home whose hook receives config.env: the folder of the session store. */
+  const copilotHome = () => path.dirname(cfg.dbPath);
+  /** @type {import('./hook-lifecycle').HookStatus | null} */
+  let hook = null;
+  /** Other Copilot CLI homes with the hook installed; they receive no settings. */
+  /** @type {string[]} */
+  let otherHomes = [];
+  /** The hook state the install offer was last shown for in this window. */
+  let offeredFor = '';
 
-  async function rebuildHistory() {
+  /** @param {number} until Epoch seconds, 0 to resume. */
+  async function setPause(until) {
+    try {
+      lifecycle.writePause(pauseFile, until);
+    } catch (err) {
+      console.error('Copilot Spend Guard: could not save the pause', err instanceof Error ? err.message : err);
+    }
+    await context.globalState.update(PAUSE_KEY, until);
+  }
+
+  /**
+   * Writes config.env next to the installed hook when its content changes. The pause is re-read
+   * just before, so a window never writes back a pause state it has not seen.
+   * @param {boolean} [onlyIfMissing] Periodic calls only create a missing file (hook installed
+   *   while VS Code runs); a window that has not yet seen a settings change must not undo it.
+   */
+  function syncHookConfig(onlyIfMissing = false) {
+    const home = copilotHome();
+    if (onlyIfMissing && fs.existsSync(lifecycle.hookPaths(home).config)) return;
+    try {
+      lifecycle.writeHookConfigFile(home, lifecycle.hookConfigText(cfg, pausedUntil()));
+    } catch (err) {
+      console.error('Copilot Spend Guard: could not write the hook config', err instanceof Error ? err.message : err);
+    }
+  }
+
+  function checkHook() {
+    try {
+      hook = lifecycle.hookStatus({ root: __dirname, copilotHome: copilotHome() });
+      otherHomes = lifecycle.otherInstalls(copilotHome(), [process.env.COPILOT_HOME || '', path.join(os.homedir(), '.copilot')]);
+    } catch (err) {
+      hook = null;
+      otherHomes = [];
+      console.error('Copilot Spend Guard: could not check the hook', err instanceof Error ? err.message : err);
+    }
+  }
+
+  /**
+   * What stands between the hard-stop settings and a hook that enforces them, or '' when nothing.
+   * @returns {{ level: 'error' | 'warning', text: string, fix: 'install' | 'update' | '' } | null}
+   */
+  function hookProblem() {
+    if (!hook) return { level: 'error', text: 'The Copilot CLI hook could not be checked.', fix: '' };
+    if (hook.state === 'missing') {
+      const elsewhere = otherHomes.length
+        ? ` It is installed in ${otherHomes.join(', ')}, but settings are written to ${copilotHome()} (copilotMeter.dbPath or COPILOT_HOME), so that copy runs on its defaults.`
+        : '';
+      return { level: 'error', text: `${hook.reason}${elsewhere}`, fix: 'install' };
+    }
+    if (hook.state === 'outdated') return { level: 'warning', text: hook.reason, fix: 'update' };
+    if (hook.state === 'failing') return { level: 'error', text: hook.reason, fix: '' };
+    if (otherHomes.length) {
+      return { level: 'warning', text: `The hook is also installed in ${otherHomes.join(', ')}, which gets no settings from VS Code (they are written to ${copilotHome()}). Copilot CLI sessions that use that folder run on the hook's defaults.`, fix: '' };
+    }
+    return null;
+  }
+
+  /** @returns {HookView} */
+  function hookView() {
+    const problem = hookProblem();
+    return {
+      installed: !!hook && hook.state !== 'missing',
+      fix: problem ? problem.fix : '',
+      level: problem ? problem.level : 'ok',
+      text: problem ? problem.text : hook ? hook.reason : '',
+    };
+  }
+
+  /** Offers to install or update the hook when hard stops are on and it is missing or outdated. */
+  function offerHookInstall() {
+    const problem = hookProblem();
+    if (!cfg.hardStopEnabled || !hook || !problem || !problem.fix) return;
+    const key = `${hook.state}:${hook.installedVersion}:${hook.bundledVersion}:${hook.home}`;
+    if (offeredFor === key) return;
+    offeredFor = key;
+    if (Date.now() < Number(context.globalState.get(HOOK_OFFER_SNOOZE_KEY, 0))) return;
+    const action = problem.fix === 'install' ? 'Install hook' : 'Update hook';
+    const lead = problem.fix === 'install' ? 'Hard stops are on, but nothing enforces them.' : 'Hard stops are on, but the Copilot CLI hook is outdated.';
+    vscode.window.showWarningMessage(`Copilot Spend Guard: ${lead} ${problem.text}`, action, 'Later').then(async (/** @type {string|undefined} */ a) => {
+      if (a === action) await installHookCommand();
+      else if (a === 'Later') await context.globalState.update(HOOK_OFFER_SNOOZE_KEY, Date.now() + 24 * 3600 * 1000);
+    });
+  }
+
+  async function installHookCommand() {
+    const home = copilotHome();
+    const r = lifecycle.installHook({ root: __dirname, copilotHome: home });
+    if (!r.ok) {
+      vscode.window.showErrorMessage(`Copilot Spend Guard: ${r.message}`);
+      return;
+    }
+    syncHookConfig();
+    checkHook();
+    await refresh();
+    if (panel) await renderSafe(panel);
+    // A custom copilotMeter.dbPath puts the hook where only sessions with that COPILOT_HOME find it.
+    const elsewhere = path.resolve(home) !== path.resolve(lifecycle.defaultCopilotHome())
+      ? ` Copilot CLI uses it only in sessions started with COPILOT_HOME=${home}.`
+      : '';
+    vscode.window.showInformationMessage(`Copilot Spend Guard: hook installed in ${r.hooksDir}. It takes effect in the next Copilot CLI session; run /env there to confirm.${elsewhere}`);
+  }
+
+  async function removeHookCommand() {
+    const home = copilotHome();
+    const paths = lifecycle.hookPaths(home);
+    if (!fs.existsSync(paths.json) && !fs.existsSync(paths.dir)) {
+      vscode.window.showInformationMessage(`Copilot Spend Guard: the Copilot CLI hook is not installed in ${paths.hooksDir}.`);
+      return;
+    }
+    const consequence = cfg.hardStopEnabled ? ' Hard stops, budget popups and session summaries in Copilot CLI stop working.' : ' Budget popups and session summaries in Copilot CLI stop.';
+    const ok = await vscode.window.showWarningMessage(
+      `Remove the Copilot CLI hook from ${paths.hooksDir}? Its state and config.env are removed too.${consequence}`,
+      { modal: true }, 'Remove hook');
+    if (ok !== 'Remove hook') return;
+    try {
+      lifecycle.uninstallHook({ copilotHome: home });
+    } catch (err) {
+      vscode.window.showErrorMessage(`Copilot Spend Guard: could not remove the hook: ${err instanceof Error ? err.message : err}`);
+      return;
+    }
+    checkHook();
+    await refresh();
+    if (panel) await renderSafe(panel);
+    vscode.window.showInformationMessage(`Copilot Spend Guard: removed the hook from ${paths.hooksDir}.`);
+  }
+
+  /**
+   * True when this window owns the history rebuild. The owner renews the lock (heartbeat) on every
+   * call; another window takes it over when the owner's process is gone or has not renewed it for
+   * two rebuild intervals.
+   */
+  function ownsHistory() {
+    if (!cfg.importHistory) {
+      releaseLock(historyLock);
+      return false;
+    }
+    try {
+      return acquireLock(historyLock, { staleMs: 2 * cfg.historyRebuildMinutes * 60 * 1000 });
+    } catch {
+      return false;
+    }
+  }
+
+  /** Reads the statistics another window's rebuild stored in history.db. */
+  async function loadHistoryStats() {
+    if (!cfg.importHistory || !fs.existsSync(historyPath)) return;
+    try {
+      const rows = await runQuery(historyPath, "SELECT value FROM meta WHERE key = 'stats'");
+      if (rows[0] && typeof rows[0].value === 'string') historyStats = JSON.parse(rows[0].value);
+    } catch {
+      // Being swapped in, or from an older version: keep what we have.
+    }
+  }
+
+  /**
+   * Rebuilds the history database. The periodic call runs only in the window that owns the lock;
+   * the others re-read the statistics. `force` is the user's explicit request.
+   * @param {boolean} [force]
+   */
+  async function rebuildHistory(force = false) {
     if (rebuilding || !cfg.importHistory) return;
+    if (!force && !ownsHistory()) {
+      await loadHistoryStats();
+      return;
+    }
     rebuilding = true;
     try {
       historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath });
@@ -290,12 +419,22 @@ function activate(context) {
       if (cfg.hardStopMonthlyCredits > 0 && summary.monthCredits >= cfg.hardStopMonthlyCredits) reached.push('monthly');
       if (last && cfg.hardStopMaxEffort && last.effort === 'max') reached.push('max effort');
     }
+    // "Armed" only when a current, healthy hook is installed where config.env is written.
+    const problem = cfg.hardStopEnabled ? hookProblem() : null;
+    const fixHint = problem && problem.fix ? ` Click to ${problem.fix} the hook.` : '';
+    lamps.stop.command = problem && problem.fix ? 'copilotMeter.installHook' : 'copilotMeter.showDetails';
+    const stateText = paused ? `Hard stops paused until ${new Date(pausedUntil() * 1000).toLocaleTimeString()}`
+      : reached.length ? `Hard stop reached (${reached.join(', ')}): Copilot CLI asks before the next tool call`
+        : `Hard stops are armed (Copilot CLI hook version ${hook ? hook.installedVersion : '?'})`;
     setLamp(lamps.stop, 'spend-guard-stop',
-      !cfg.hardStopEnabled ? LAMP_COLORS.off : paused ? LAMP_COLORS.warning : reached.length ? LAMP_COLORS.error : undefined,
+      !cfg.hardStopEnabled ? LAMP_COLORS.off
+        : problem && problem.level === 'error' ? LAMP_COLORS.error
+          : reached.length && !paused ? LAMP_COLORS.error
+            : problem || paused ? LAMP_COLORS.warning : undefined,
       !cfg.hardStopEnabled ? 'Hard stops are off'
-        : paused ? `Hard stops paused until ${new Date(pausedUntil() * 1000).toLocaleTimeString()}`
-          : reached.length ? `Hard stop reached (${reached.join(', ')}): Copilot CLI asks before the next tool call`
-            : 'Hard stops are armed');
+        : problem && problem.level === 'error' ? `Hard stops are not enforced: ${problem.text}${fixHint}`
+          : problem ? `${stateText}. Warning: ${problem.text}${fixHint}`
+            : stateText);
 
     setLamp(lamps.live, 'spend-guard-clock', last ? LAMP_COLORS.live : LAMP_COLORS.off,
       last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls` : 'No Copilot CLI session running');
@@ -305,6 +444,9 @@ function activate(context) {
     if (refreshing) return;
     refreshing = true;
     try {
+      checkHook();
+      syncHookConfig(true);
+      offerHookInstall();
       if (!fs.existsSync(cfg.dbPath)) {
         item.text = '$—';
         item.tooltip = `Copilot CLI session store not found: ${cfg.dbPath}`;
@@ -418,8 +560,9 @@ function activate(context) {
 
   /** @param {vscode.WebviewPanel} p */
   async function renderPanel(p) {
+    if (cfg.importHistory && !historyStats) await loadHistoryStats();
     const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
-    p.webview.html = detailsHtml(summary, computeStatus(summary, toBudget(cfg)), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil(), cfg.importHistory ? historyError : '');
+    p.webview.html = detailsHtml(summary, computeStatus(summary, toBudget(cfg)), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil(), cfg.importHistory ? historyError : '', hookView());
   }
 
   async function showDetails() {
@@ -431,7 +574,15 @@ function activate(context) {
       panel.webview.onDidReceiveMessage(async (msg) => {
         if (msg && msg.type === 'period' && Object.prototype.hasOwnProperty.call(PERIOD_LABELS, msg.value)) panelPeriod = msg.value;
         if (msg && msg.type === 'rebuild') {
-          await rebuildHistory();
+          await rebuildHistory(true);
+          return;
+        }
+        if (msg && msg.type === 'installHook') {
+          await installHookCommand();
+          return;
+        }
+        if (msg && msg.type === 'removeHook') {
+          await removeHookCommand();
           return;
         }
         if (msg && msg.type === 'setting') {
@@ -452,8 +603,8 @@ function activate(context) {
         }
         if (msg && msg.type === 'pauseHardStops') {
           const minutes = Math.min(1440, Math.max(0, Number(msg.minutes) || 0));
-          await context.globalState.update(PAUSE_KEY, minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0);
-          writeHookConfig(cfg, pausedUntil());
+          await setPause(minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0);
+          syncHookConfig();
         }
         if (panel) await renderSafe(panel);
         refresh();
@@ -473,14 +624,20 @@ function activate(context) {
 
   function schedule() {
     if (timer) clearInterval(timer);
-    timer = setInterval(refresh, cfg.refreshSeconds * 1000);
+    timer = setInterval(() => {
+      // Heartbeat of the history lock (or a takeover when its owner is gone).
+      if (cfg.importHistory) ownsHistory();
+      refresh();
+    }, cfg.refreshSeconds * 1000);
     if (historyTimer) clearInterval(historyTimer);
-    historyTimer = setInterval(rebuildHistory, cfg.historyRebuildMinutes * 60 * 1000);
+    historyTimer = setInterval(() => rebuildHistory(), cfg.historyRebuildMinutes * 60 * 1000);
   }
 
   context.subscriptions.push(
     vscode.commands.registerCommand('copilotMeter.refresh', refresh),
-    vscode.commands.registerCommand('copilotMeter.rebuildHistory', rebuildHistory),
+    vscode.commands.registerCommand('copilotMeter.rebuildHistory', () => rebuildHistory(true)),
+    vscode.commands.registerCommand('copilotMeter.installHook', installHookCommand),
+    vscode.commands.registerCommand('copilotMeter.removeHook', removeHookCommand),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
@@ -493,25 +650,42 @@ function activate(context) {
         for (const it of Object.values(lamps)) it.dispose();
         lamps = createLamps();
       }
-      writeHookConfig(cfg, pausedUntil());
+      syncHookConfig();
+      offeredFor = '';
       schedule();
       refresh();
       if (panel) renderSafe(panel);
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
-    { dispose: () => { if (timer) clearInterval(timer); if (historyTimer) clearInterval(historyTimer); item.dispose(); for (const it of Object.values(lamps)) it.dispose(); } }
+    { dispose: () => {
+      if (timer) clearInterval(timer);
+      if (historyTimer) clearInterval(historyTimer);
+      item.dispose();
+      for (const it of Object.values(lamps)) it.dispose();
+      try { releaseLock(historyLock); } catch { /* another window takes over when the lock goes stale */ }
+    } }
   );
 
   schedule();
   refresh();
   // Parsing older sessions takes a second or two; keep it off the startup path.
-  setTimeout(rebuildHistory, 5000);
-  writeHookConfig(cfg, pausedUntil());
+  // Only the window that wins the history lock rebuilds; the others read history.db.
+  setTimeout(() => rebuildHistory(), 5000);
+  syncHookConfig();
 }
 
 const CONTEXT_BUCKETS = { 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '> 400K' };
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache_write: 'Cache write', output: 'Output' };
+
+/**
+ * The hook's state as the details view shows it.
+ * @typedef {Object} HookView
+ * @property {boolean} installed
+ * @property {'install' | 'update' | ''} fix
+ * @property {'ok' | 'warning' | 'error'} level
+ * @property {string} text
+ */
 
 /**
  * @param {import('./usage').Summary} summary
@@ -521,8 +695,9 @@ const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache
  * @param {import('./history').HistoryStats | null} history
  * @param {number} pausedUntil Epoch seconds until which hard stops are paused.
  * @param {string} [historyError] Why the last history rebuild failed, if it did.
+ * @param {HookView} [hookInfo]
  */
-function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyError = '') {
+function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyError = '', hookInfo = { installed: false, fix: '', level: 'ok', text: '' }) {
   const nonce = Math.random().toString(36).slice(2);
   const t = d.totals;
   const total = Number(t.credits || 0);
@@ -680,10 +855,17 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyError
   const settingsHtml = `<details id="settings"><summary>Settings</summary>
     <div class="setgroups">${groups.map((g) => `<fieldset><legend>${escapeHtml(g)}</legend>
       ${SETTINGS.filter((def) => def.group === g).map(control).join('')}
+      ${g.includes('Copilot CLI hook') && hookInfo.level !== 'ok' ? `<div class="hint hookwarn ${hookInfo.level}">These settings need a working Copilot CLI hook. ${escapeHtml(hookInfo.text)}</div>` : ''}
       ${g.startsWith('Hard stops') ? pauseHtml : ''}</fieldset>`).join('')}</div>
     <div class="toolbar"><button id="openSettings">Open in VS Code Settings</button><button id="resetSettings">Reset all to defaults</button>
       <span class="muted">Changes apply immediately and are saved in your user settings. Hook settings reach Copilot CLI on its next tool call.</span></div>
   </details>`;
+
+  const hookButtons = [
+    !hookInfo.installed || hookInfo.fix ? `<button data-hook="install">${hookInfo.fix === 'update' ? 'Update hook' : 'Install hook'}</button>` : '',
+    hookInfo.installed ? '<button data-hook="remove">Remove hook</button>' : '',
+  ].join(' ');
+  const hookHtml = `<div class="hookline ${hookInfo.level}">Copilot CLI hook: ${escapeHtml(hookInfo.text)} ${hookButtons}</div>`;
 
   const periodButtons = Object.entries(PERIOD_LABELS)
     .map(([k, label]) => `<button class="${k === d.period ? 'on' : ''}" data-period="${k}">${label}</button>`).join('');
@@ -720,6 +902,8 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyError
     color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 3px; }
   .set input:invalid { border-color: var(--vscode-errorForeground); }
   .dot { color: var(--vscode-charts-blue, var(--vscode-focusBorder)); font-size: .8em; }
+  .hookline { margin: 8px 0 0; } .hookline.error, .hookwarn.error { color: var(--vscode-errorForeground); }
+  .hookline.warning, .hookwarn.warning { color: var(--vscode-editorWarning-foreground); }
   .pause { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--vscode-panel-border); }
   .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 0 28px; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -732,6 +916,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyError
 </style></head><body>
   <h1>Copilot Spend Guard</h1>
   <div class="muted">${escapeHtml(usd(1, cfg))} per AI credit · ${int.format(cfg.monthlyBudget)} credits included per month · daily budget ${int.format(status.dayBudget)} credits</div>
+  ${hookHtml}
   ${settingsHtml}
   <div class="tiles">${budgetTiles}</div>
 
@@ -783,6 +968,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyError
       el.dispatchEvent(new Event('change'));
     }));
     settings.querySelectorAll('[data-pause]').forEach((b) => b.addEventListener('click', () => vscode.postMessage({ type: 'pauseHardStops', minutes: Number(b.dataset.pause) })));
+    document.querySelectorAll('[data-hook]').forEach((b) => b.addEventListener('click', () => vscode.postMessage({ type: b.dataset.hook === 'remove' ? 'removeHook' : 'installHook' })));
     document.getElementById('openSettings').addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
     document.getElementById('resetSettings').addEventListener('click', () => vscode.postMessage({ type: 'resetSettings' }));
     document.getElementById('rebuild').addEventListener('click', () => {
