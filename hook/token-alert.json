@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" preToolUse", "timeoutSec": 120 }
+    ],
+    "postToolUse": [
+      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" postToolUse", "timeoutSec": 10 }
+    ],
+    "agentStop": [
+      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" agentStop", "timeoutSec": 10 }
+    ],
+    "sessionEnd": [
+      { "type": "command", "bash": "\"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" sessionEnd", "timeoutSec": 10 }
+    ]
+  }
+}

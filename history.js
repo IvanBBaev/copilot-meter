@@ -1,0 +1,319 @@
+// @ts-check
+'use strict';
+
+/**
+ * Builds the extension's own history database from sources the Copilot CLI session store
+ * does not cover:
+ *  - Copilot CLI sessions that exist only as ~/.copilot/session-state/<id>/events.jsonl
+ *    (older sessions that were never written to session-store.db). These carry exact cost.
+ *  - VS Code Copilot Chat sessions (workspaceStorage/<hash>/chatSessions). These carry
+ *    prompt/output tokens per request but no cost.
+ * The Copilot store is only read; everything is written to a separate file, rebuilt in full.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const readline = require('readline');
+const { spawn } = require('child_process');
+const { runQuery } = require('./usage');
+
+const SCHEMA = `
+CREATE TABLE extra_usage (
+  session_id TEXT, turn_index INTEGER, model TEXT,
+  input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+  reasoning_tokens INTEGER, total_nano_aiu INTEGER, request_multiplier REAL,
+  duration_ms INTEGER, time_to_first_token_ms REAL, initiator TEXT, api_endpoint TEXT,
+  reasoning_effort TEXT, finish_reason TEXT, content_filter_triggered INTEGER,
+  token_details_json TEXT, agent_id TEXT, created_at TEXT
+);
+CREATE INDEX extra_usage_created ON extra_usage(created_at);
+CREATE TABLE extra_sessions (id TEXT PRIMARY KEY, cwd TEXT, repository TEXT, branch TEXT, summary TEXT, created_at TEXT);
+CREATE TABLE extra_turns (session_id TEXT, turn_index INTEGER, user_message TEXT, timestamp TEXT);
+CREATE TABLE vscode_requests (
+  session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL,
+  prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER,
+  agent TEXT, workspace TEXT, title TEXT
+);
+CREATE INDEX vscode_requests_created ON vscode_requests(created_at);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+`;
+
+/** @param {unknown} v */
+function sql(v) {
+  if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) return 'NULL';
+  if (typeof v === 'number') return String(v);
+  if (typeof v === 'boolean') return v ? '1' : '0';
+  return `'${String(v).replace(/'/g, "''")}'`;
+}
+
+/**
+ * @param {string} table
+ * @param {Record<string, unknown>} row
+ */
+function insert(table, row) {
+  return `INSERT INTO ${table} (${Object.keys(row).join(', ')}) VALUES (${Object.values(row).map(sql).join(', ')});`;
+}
+
+/**
+ * Reads a JSONL file line by line, skipping lines that do not parse.
+ * @param {string} file
+ * @param {(obj: any) => void} onObject
+ */
+async function readJsonl(file, onObject) {
+  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (!line) continue;
+    try {
+      onObject(JSON.parse(line));
+    } catch {
+      // A session being written can end in a partial line.
+    }
+  }
+}
+
+/**
+ * Usage of Copilot CLI sessions that are not in session-store.db.
+ * @param {string} copilotDir
+ * @param {Set<string>} knownSessions
+ * @param {string[]} out SQL statements are appended here.
+ */
+async function importCliSessions(copilotDir, knownSessions, out) {
+  const stateDir = path.join(copilotDir, 'session-state');
+  if (!fs.existsSync(stateDir)) return { sessions: 0, calls: 0 };
+  let sessions = 0;
+  let calls = 0;
+  for (const id of fs.readdirSync(stateDir)) {
+    const file = path.join(stateDir, id, 'events.jsonl');
+    if (knownSessions.has(id) || !fs.existsSync(file)) continue;
+
+    let turn = -1;
+    let effort = null;
+    let firstPrompt = null;
+    /** @type {Record<string, any>|null} */
+    let start = null;
+    let sessionCalls = 0;
+    await readJsonl(file, (ev) => {
+      const d = ev.data || {};
+      switch (ev.type) {
+        case 'session.start':
+          start = { cwd: d.context?.cwd, gitRoot: d.context?.gitRoot, branch: d.context?.branch, startTime: d.startTime };
+          effort = d.reasoningEffort || effort;
+          break;
+        case 'session.model_change':
+          effort = d.reasoningEffort || effort;
+          break;
+        case 'user.message': {
+          turn += 1;
+          const text = typeof d.content === 'string' ? d.content : '';
+          if (!firstPrompt && text) firstPrompt = text;
+          out.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: ev.timestamp }));
+          break;
+        }
+        case 'session.usage_record': {
+          const u = d.usage || {};
+          const cu = u.copilotUsage || {};
+          out.push(insert('extra_usage', {
+            session_id: id,
+            turn_index: Math.max(turn, 0),
+            model: u.model,
+            input_tokens: u.inputTokens,
+            output_tokens: u.outputTokens,
+            cache_read_tokens: u.cacheReadTokens,
+            cache_write_tokens: u.cacheWriteTokens,
+            reasoning_tokens: u.reasoningTokens,
+            total_nano_aiu: cu.totalNanoAiu,
+            request_multiplier: u.cost,
+            duration_ms: u.duration,
+            time_to_first_token_ms: u.timeToFirstTokenMs,
+            initiator: u.initiator,
+            api_endpoint: u.apiEndpoint,
+            reasoning_effort: u.reasoningEffort || effort,
+            finish_reason: u.finishReason,
+            content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
+            token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
+            agent_id: d.agentId || null,
+            created_at: ev.timestamp,
+          }));
+          sessionCalls += 1;
+          break;
+        }
+        default:
+      }
+    });
+    if (sessionCalls === 0) continue;
+    const s = start || {};
+    out.push(insert('extra_sessions', {
+      id,
+      cwd: s.cwd || null,
+      // session-store.db only fills repository for GitHub remotes and otherwise groups by cwd; match that.
+      repository: null,
+      branch: s.branch || null,
+      summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
+      created_at: s.startTime || null,
+    }));
+    sessions += 1;
+    calls += sessionCalls;
+  }
+  return { sessions, calls };
+}
+
+/**
+ * Replays a VS Code chat session file: a .json snapshot, or a .jsonl log of
+ * {kind 0: snapshot, kind 1: set at path k, kind 2: splice into the array at path k from index i}.
+ * @param {string} file
+ */
+async function loadChatSession(file) {
+  if (file.endsWith('.json')) return JSON.parse(fs.readFileSync(file, 'utf8'));
+  /** @type {any} */
+  let state = null;
+  await readJsonl(file, (op) => {
+    if (op.kind === 0) {
+      state = op.v;
+      return;
+    }
+    if (!state || !Array.isArray(op.k)) return;
+    let target = state;
+    for (let i = 0; i < op.k.length - 1; i++) {
+      if (target[op.k[i]] === undefined) target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
+      target = target[op.k[i]];
+    }
+    const last = op.k[op.k.length - 1];
+    if (op.kind === 1) {
+      target[last] = op.v;
+    } else if (op.kind === 2) {
+      if (!Array.isArray(target[last])) target[last] = [];
+      const arr = target[last];
+      if (typeof op.i === 'number') arr.length = Math.min(arr.length, op.i);
+      if (Array.isArray(op.v)) arr.push(...op.v);
+    } else if (op.kind === 3) {
+      delete target[last];
+    }
+  });
+  return state;
+}
+
+/**
+ * Token usage of VS Code Copilot Chat requests.
+ * @param {string} vscodeUserDir e.g. ~/Library/Application Support/Code/User
+ * @param {string[]} out SQL statements are appended here.
+ */
+async function importVscodeChat(vscodeUserDir, out) {
+  /** @type {Array<{file: string, workspace: string}>} */
+  const files = [];
+  const wsRoot = path.join(vscodeUserDir, 'workspaceStorage');
+  if (fs.existsSync(wsRoot)) {
+    for (const hash of fs.readdirSync(wsRoot)) {
+      const dir = path.join(wsRoot, hash, 'chatSessions');
+      if (!fs.existsSync(dir)) continue;
+      let workspace = '';
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(wsRoot, hash, 'workspace.json'), 'utf8'));
+        workspace = decodeURIComponent(String(meta.folder || meta.workspace || '').replace(/^file:\/\//, ''));
+      } catch {
+        // No workspace.json: leave the folder blank.
+      }
+      for (const f of fs.readdirSync(dir)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(dir, f), workspace });
+    }
+  }
+  const empty = path.join(vscodeUserDir, 'globalStorage', 'emptyWindowChatSessions');
+  if (fs.existsSync(empty)) {
+    for (const f of fs.readdirSync(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
+  }
+
+  let requests = 0;
+  let sessions = 0;
+  for (const { file, workspace } of files) {
+    let state;
+    try {
+      state = await loadChatSession(file);
+    } catch {
+      continue;
+    }
+    const reqs = Array.isArray(state?.requests) ? state.requests : [];
+    let counted = 0;
+    for (const r of reqs) {
+      const m = r?.result?.metadata || {};
+      if (m.promptTokens === undefined && m.outputTokens === undefined) continue;
+      const details = r?.result?.details || null;
+      const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
+      out.push(insert('vscode_requests', {
+        session_id: state.sessionId || path.basename(file),
+        request_id: r.requestId || null,
+        created_at: r.timestamp ? new Date(r.timestamp).toISOString() : null,
+        model: m.resolvedModel || r.modelId || null,
+        details,
+        multiplier: mult ? Number(mult[1]) : null,
+        prompt_tokens: m.promptTokens ?? null,
+        output_tokens: m.outputTokens ?? null,
+        tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
+        elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
+        agent: m.agentId || null,
+        workspace,
+        title: state.customTitle || null,
+      }));
+      counted += 1;
+    }
+    if (counted) {
+      sessions += 1;
+      requests += counted;
+    }
+  }
+  return { sessions, requests };
+}
+
+/**
+ * @param {string} dbFile
+ * @param {string} script
+ */
+function execScript(dbFile, script) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('sqlite3', [dbFile], { stdio: ['pipe', 'ignore', 'pipe'] });
+    let err = '';
+    p.stderr.on('data', (c) => { err += c; });
+    p.on('error', reject);
+    p.on('close', (code) => (code === 0 && !err ? resolve(undefined) : reject(new Error(err || `sqlite3 exited ${code}`))));
+    p.stdin.end(script);
+  });
+}
+
+/**
+ * @typedef {Object} HistoryStats
+ * @property {number} cliSessions Older CLI sessions imported from events.jsonl.
+ * @property {number} cliCalls
+ * @property {number} vscodeSessions
+ * @property {number} vscodeRequests
+ * @property {string} builtAt
+ */
+
+/**
+ * Rebuilds the history database in full and swaps it in atomically.
+ * @param {{ dbPath: string, copilotDir: string, outPath: string, vscodeUserDir?: string }} opts
+ * @returns {Promise<HistoryStats>}
+ */
+async function buildHistory(opts) {
+  const vscodeUserDir = opts.vscodeUserDir || path.join(os.homedir(), 'Library', 'Application Support', 'Code', 'User');
+  const known = new Set(
+    fs.existsSync(opts.dbPath)
+      ? (await runQuery(opts.dbPath, 'SELECT DISTINCT session_id AS id FROM assistant_usage_events')).map((r) => r.id)
+      : []
+  );
+
+  /** @type {string[]} */
+  const stmts = [];
+  const cli = await importCliSessions(opts.copilotDir, known, stmts);
+  const vsc = await importVscodeChat(vscodeUserDir, stmts);
+  const builtAt = new Date().toISOString();
+  /** @type {HistoryStats} */
+  const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, builtAt };
+  stmts.push(insert('meta', { key: 'stats', value: JSON.stringify(stats) }));
+
+  fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
+  const tmp = `${opts.outPath}.${process.pid}.tmp`;
+  fs.rmSync(tmp, { force: true });
+  await execScript(tmp, `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n${stmts.join('\n')}\nCOMMIT;\n`);
+  fs.renameSync(tmp, opts.outPath);
+  return stats;
+}
+
+module.exports = { buildHistory, loadChatSession };

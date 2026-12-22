@@ -1,0 +1,654 @@
+// @ts-check
+'use strict';
+
+const vscode = require('vscode');
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+const { getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS } = require('./usage');
+const { buildHistory } = require('./history');
+const { SETTINGS, validateSetting } = require('./settings');
+
+// A session counts as live while its latest model call is this recent.
+const LIVE_WINDOW_MS = 2 * 60 * 1000;
+
+/** @typedef {import('./usage').Period} Period */
+
+/**
+ * Every setting from settings.js by key, plus the resolved database path.
+ * @typedef {Record<string, any> & { dbPath: string }} Config
+ */
+
+/** @returns {Config} */
+function readConfig() {
+  const c = vscode.workspace.getConfiguration('copilotMeter');
+  /** @type {Record<string, any>} */
+  const values = {};
+  for (const def of SETTINGS) {
+    const checked = validateSetting(def.key, c.get(def.key, def.default));
+    values[def.key] = checked.ok ? checked.value : def.default;
+  }
+  const rawDb = values.dbPath || path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
+  return { ...values, dbPathRaw: values.dbPath, dbPath: rawDb.startsWith('~') ? path.join(os.homedir(), rawDb.slice(1)) : rawDb };
+}
+
+/**
+ * Writes the settings the Copilot CLI hook shares with the extension to config.env next to the
+ * hook script. Only numeric values are written; the hook ignores every other line.
+ * @param {Config} cfg
+ * @param {number} pausedUntil Epoch seconds until which hard stops are paused (0 = not paused).
+ */
+function writeHookConfig(cfg, pausedUntil) {
+  const dir = path.join(path.dirname(cfg.dbPath), 'hooks', 'token-alert');
+  if (!fs.existsSync(dir)) return;
+  const flag = (/** @type {boolean} */ v) => (v ? 1 : 0);
+  const lines = {
+    TOKEN_ALERT_MONTHLY_BUDGET: cfg.monthlyBudget,
+    TOKEN_ALERT_USD_PER_CREDIT: cfg.usdPerCredit,
+    TOKEN_ALERT_WORKDAYS: cfg.workdays,
+    TOKEN_ALERT_CYCLE_START_DAY: cfg.billingCycleStartDay,
+    TOKEN_ALERT_THROTTLE_SEC: cfg.hookThrottleSeconds,
+    TOKEN_ALERT_POPUPS: flag(cfg.hookPopups),
+    TOKEN_ALERT_MAX_EFFORT_NOTICE: flag(cfg.hookMaxEffortNotice),
+    TOKEN_ALERT_SESSION_SUMMARY: flag(cfg.hookSessionSummary),
+    TOKEN_ALERT_HARD_STOP: flag(cfg.hardStopEnabled),
+    TOKEN_ALERT_HARD_STOP_SESSION: cfg.hardStopSessionCredits,
+    TOKEN_ALERT_HARD_STOP_DAY: cfg.hardStopDailyCredits,
+    TOKEN_ALERT_HARD_STOP_MONTH: cfg.hardStopMonthlyCredits,
+    TOKEN_ALERT_HARD_STOP_MAX_EFFORT: flag(cfg.hardStopMaxEffort),
+    TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL: Math.floor(pausedUntil),
+    TOKEN_ALERT_HARD_STOP_ASK: flag(cfg.hardStopAskToContinue),
+    TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: cfg.usdPerCredit > 0 ? Math.round(cfg.hardStopRepeatUsd / cfg.usdPerCredit) : 0,
+  };
+  const text = Object.entries(lines).map(([k, v]) => `${k}=${Number(v) || 0}`).join('\n');
+  try {
+    fs.writeFileSync(path.join(dir, 'config.env'), `${text}\n`);
+  } catch (err) {
+    console.error('Copilot Meter: could not write the hook config', err);
+  }
+}
+
+const usdFull = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usdWhole = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+const int = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const dec1 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+
+/**
+ * @param {number} credits
+ * @param {Config} cfg
+ * @param {boolean} [compact] Drop cents once the amount reaches $100.
+ */
+function usd(credits, cfg, compact = false) {
+  const value = Number(credits || 0) * cfg.usdPerCredit;
+  return compact && value >= 100 ? usdWhole.format(value) : usdFull.format(value);
+}
+
+/** @param {number} n */
+function tokens(n) {
+  n = Number(n || 0);
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(0)}K`;
+  return int.format(n);
+}
+
+/** @param {number} ms */
+function duration(ms) {
+  ms = Number(ms || 0);
+  if (ms < 1000) return `${int.format(ms)} ms`;
+  if (ms < 60000) return `${dec1.format(ms / 1000)} s`;
+  if (ms < 3600000) return `${dec1.format(ms / 60000)} min`;
+  return `${dec1.format(ms / 3600000)} h`;
+}
+
+/** @param {unknown} s */
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] || ch));
+}
+
+/** @param {string} s */
+function escapeMd(s) {
+  return String(s).replace(/[\\`*_{}\[\]()#+\-.!|<>]/g, '\\$&');
+}
+
+/** @param {string} iso */
+function localTime(iso) {
+  return iso ? new Date(iso).toLocaleString() : '—';
+}
+
+// Percent-of-budget levels for the optional in-editor warnings (the CLI hook shows its own popups).
+const MONTH_LEVELS = [50, 75, 90, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
+const DAY_LEVELS = [100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000];
+
+/**
+ * @param {number} pct
+ * @param {number[]} levels
+ */
+function highestLevel(pct, levels) {
+  let hit = 0;
+  for (const l of levels) if (pct >= l) hit = l;
+  return hit;
+}
+
+/** @param {vscode.ExtensionContext} context */
+function activate(context) {
+  let cfg = readConfig();
+  let item = createItem();
+  /** @type {NodeJS.Timeout | undefined} */
+  let timer;
+  /** @type {vscode.WebviewPanel | undefined} */
+  let panel;
+  /** @type {Period} */
+  let panelPeriod = cfg.defaultDetailsPeriod;
+  let refreshing = false;
+  const historyPath = path.join(context.globalStorageUri.fsPath, 'history.db');
+  /** @type {import('./history').HistoryStats | null} */
+  let historyStats = null;
+  let rebuilding = false;
+  /** @type {NodeJS.Timeout | undefined} */
+  let historyTimer;
+  /** Sessions already warned about, so each warning shows once per session. */
+  const warnedMaxEffort = new Set();
+  const warnedContext = new Set();
+  const PAUSE_KEY = 'hardStopPausedUntil';
+  const pausedUntil = () => Number(context.globalState.get(PAUSE_KEY, 0));
+  const history = () => (cfg.importHistory ? historyPath : '');
+  const queryOpts = () => ({ cycleStartDay: cfg.billingCycleStartDay, topN: cfg.topN });
+
+  async function rebuildHistory() {
+    if (rebuilding || !cfg.importHistory) return;
+    rebuilding = true;
+    try {
+      historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath });
+      await refresh();
+      if (panel) await renderSafe(panel);
+    } catch (err) {
+      console.error('Copilot Meter: history rebuild failed', err);
+    } finally {
+      rebuilding = false;
+    }
+  }
+
+  function createItem() {
+    const it = vscode.window.createStatusBarItem('copilotMeter.cost', vscode.StatusBarAlignment.Right, cfg.statusBarPriority);
+    it.name = 'Copilot Meter';
+    it.command = 'copilotMeter.showDetails';
+    it.text = '$(sync~spin)';
+    it.show();
+    return it;
+  }
+
+  async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      if (!fs.existsSync(cfg.dbPath)) {
+        item.text = '$—';
+        item.tooltip = `Copilot CLI session store not found: ${cfg.dbPath}`;
+        item.backgroundColor = undefined;
+        return;
+      }
+      const summary = await getSummary(cfg.dbPath, history(), queryOpts());
+      const status = computeStatus(summary, cfg);
+      const last = summary.lastSession;
+      const live = !!last && Date.now() - new Date(last.lastAt).getTime() < LIVE_WINDOW_MS;
+
+      /** @type {Record<string, number>} */
+      const byPeriod = {
+        month: summary.monthCredits,
+        week: summary.weekCredits,
+        day: summary.dayCredits,
+        hour: summary.hourCredits,
+        session: live && last ? last.credits : 0,
+      };
+      const second = cfg.statusBarSecondPeriod !== 'none' && cfg.statusBarSecondPeriod !== cfg.statusBarPeriod
+        ? `${usd(byPeriod[cfg.statusBarSecondPeriod] ?? 0, cfg, true)} · `
+        : '';
+      item.text = `${live && cfg.showLiveIndicator ? '$(pulse) ' : ''}${second}${usd(byPeriod[cfg.statusBarPeriod] ?? summary.monthCredits, cfg, true)}`;
+      item.backgroundColor =
+        status.level === 'error'
+          ? new vscode.ThemeColor('statusBarItem.errorBackground')
+          : status.level === 'warning'
+            ? new vscode.ThemeColor('statusBarItem.warningBackground')
+            : undefined;
+      item.tooltip = tooltip(summary, status, live);
+
+      if (cfg.notifyThresholds) notifyThresholds(summary, status);
+      if (live && last) warnAboutSession(last);
+    } catch (err) {
+      item.text = '$ ⚠';
+      item.tooltip = `Copilot Meter: ${err instanceof Error ? err.message : String(err)}`;
+      item.backgroundColor = undefined;
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  /**
+   * @param {import('./usage').Summary} summary
+   * @param {import('./usage').Status} status
+   * @param {boolean} live
+   */
+  function tooltip(summary, status, live) {
+    const last = summary.lastSession;
+    const md = new vscode.MarkdownString(undefined, true);
+    md.appendMarkdown(`**Copilot Meter** · ${escapeMd(usd(1, cfg))}/credit · ${int.format(cfg.monthlyBudget)} credits/month\n\n`);
+    md.appendMarkdown('| | Cost | Credits | |\n|---|---:|---:|---|\n');
+    md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${int.format(summary.hourCredits)} | burn rate per hour |\n`);
+    md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${int.format(summary.dayCredits)} | ${int.format(status.dayPct)}% of ${int.format(status.dayBudget)}/day |\n`);
+    md.appendMarkdown(`| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${int.format(summary.weekCredits)} | |\n`);
+    md.appendMarkdown(`| This month | ${usd(summary.monthCredits, cfg)} | ${int.format(summary.monthCredits)} | ${int.format(status.monthPct)}% of ${int.format(cfg.monthlyBudget)} |\n`);
+    if (status.overBudgetCredits > 0) {
+      md.appendMarkdown(`| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int.format(status.overBudgetCredits)} | above your included share |\n`);
+    } else {
+      md.appendMarkdown(`| Remaining | ${usd(cfg.monthlyBudget - summary.monthCredits, cfg)} | ${int.format(cfg.monthlyBudget - summary.monthCredits)} | this month |\n`);
+    }
+    md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${int.format(status.forecastCredits)} | at month end |\n`);
+    if (last) {
+      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${int.format(last.credits)} | ${int.format(last.calls)} calls |\n`);
+      md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
+      if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
+      if (Number(last.contextTokens) >= 400000) md.appendMarkdown('\n\n$(warning) Context above 400K tokens: every call in this session is expensive.');
+    }
+    md.appendMarkdown('\n\n_Click for all metrics_');
+    return md;
+  }
+
+  /** @param {import('./usage').LastSession} last */
+  function warnAboutSession(last) {
+    if (cfg.warnOnMaxEffort && last.effort === 'max' && !warnedMaxEffort.has(last.id)) {
+      warnedMaxEffort.add(last.id);
+      vscode.window.showWarningMessage('Copilot: the running session uses reasoning effort "max", the most expensive setting. Consider High or Auto.');
+    }
+    if (cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens && !warnedContext.has(last.id)) {
+      warnedContext.add(last.id);
+      vscode.window.showWarningMessage(`Copilot: the running session sends ${tokens(last.contextTokens)} tokens of context per call. A new session or /compact makes every later call cheaper.`);
+    }
+  }
+
+  /**
+   * @param {import('./usage').Summary} summary
+   * @param {import('./usage').Status} status
+   */
+  function notifyThresholds(summary, status) {
+    const now = new Date();
+    const cycleStart = billingCycle(cfg.billingCycleStartDay, now).start;
+    const monthKey = `month-${cycleStart.getFullYear()}-${cycleStart.getMonth() + 1}-${cycleStart.getDate()}`;
+    const dayKey = `day-${now.toDateString()}`;
+    const m = highestLevel(status.monthPct, MONTH_LEVELS);
+    const d = highestLevel(status.dayPct, DAY_LEVELS);
+    const mPrev = context.globalState.get(monthKey, 0);
+    const dPrev = context.globalState.get(dayKey, 0);
+    const openDetails = (/** @type {string|undefined} */ a) => a && vscode.commands.executeCommand('copilotMeter.showDetails');
+    if (m > mPrev) {
+      context.globalState.update(monthKey, m);
+      context.globalState.update(dayKey, d);
+      vscode.window.showWarningMessage(`Copilot: ${m}% of the monthly AI credits used — ${usd(summary.monthCredits, cfg)} this month, ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
+    } else if (d > dPrev) {
+      context.globalState.update(dayKey, d);
+      vscode.window.showWarningMessage(`Copilot: ${d}% of today's budget used — ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
+    }
+  }
+
+  /** @param {vscode.WebviewPanel} p */
+  async function renderPanel(p) {
+    const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
+    p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil());
+  }
+
+  async function showDetails() {
+    if (panel) {
+      panel.reveal();
+    } else {
+      panel = vscode.window.createWebviewPanel('copilotMeter.details', 'Copilot Meter', vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: false });
+      panel.onDidDispose(() => { panel = undefined; });
+      panel.webview.onDidReceiveMessage(async (msg) => {
+        if (msg && msg.type === 'period' && Object.prototype.hasOwnProperty.call(PERIOD_LABELS, msg.value)) panelPeriod = msg.value;
+        if (msg && msg.type === 'rebuild') {
+          await rebuildHistory();
+          return;
+        }
+        if (msg && msg.type === 'setting') {
+          const checked = validateSetting(String(msg.key), msg.value);
+          // The configuration listener re-reads the settings and re-renders the view.
+          if (checked.ok) await vscode.workspace.getConfiguration('copilotMeter').update(String(msg.key), checked.value, vscode.ConfigurationTarget.Global);
+          else if (panel) await renderSafe(panel);
+          return;
+        }
+        if (msg && msg.type === 'resetSettings') {
+          const c = vscode.workspace.getConfiguration('copilotMeter');
+          for (const def of SETTINGS) await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
+          return;
+        }
+        if (msg && msg.type === 'openSettings') {
+          vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.copilot-meter');
+          return;
+        }
+        if (msg && msg.type === 'pauseHardStops') {
+          const minutes = Math.min(1440, Math.max(0, Number(msg.minutes) || 0));
+          await context.globalState.update(PAUSE_KEY, minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0);
+          writeHookConfig(cfg, pausedUntil());
+        }
+        if (panel) await renderSafe(panel);
+        refresh();
+      });
+    }
+    await renderSafe(panel);
+  }
+
+  /** @param {vscode.WebviewPanel} p */
+  async function renderSafe(p) {
+    try {
+      await renderPanel(p);
+    } catch (err) {
+      p.webview.html = `<body><p>${escapeHtml(err instanceof Error ? err.message : err)}</p></body>`;
+    }
+  }
+
+  function schedule() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(refresh, cfg.refreshSeconds * 1000);
+    if (historyTimer) clearInterval(historyTimer);
+    historyTimer = setInterval(rebuildHistory, cfg.historyRebuildMinutes * 60 * 1000);
+  }
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('copilotMeter.refresh', refresh),
+    vscode.commands.registerCommand('copilotMeter.rebuildHistory', rebuildHistory),
+    vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!e.affectsConfiguration('copilotMeter')) return;
+      const prevPriority = cfg.statusBarPriority;
+      cfg = readConfig();
+      // Priority is fixed at creation, so the item must be recreated to move it.
+      if (cfg.statusBarPriority !== prevPriority) {
+        item.dispose();
+        item = createItem();
+      }
+      writeHookConfig(cfg, pausedUntil());
+      schedule();
+      refresh();
+      if (panel) renderSafe(panel);
+    }),
+    vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
+    { dispose: () => { if (timer) clearInterval(timer); if (historyTimer) clearInterval(historyTimer); item.dispose(); } }
+  );
+
+  schedule();
+  refresh();
+  // Parsing older sessions takes a second or two; keep it off the startup path.
+  setTimeout(rebuildHistory, 5000);
+  writeHookConfig(cfg, pausedUntil());
+}
+
+const CONTEXT_BUCKETS = { 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '> 400K' };
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache_write: 'Cache write', output: 'Output' };
+
+/**
+ * @param {import('./usage').Summary} summary
+ * @param {import('./usage').Status} status
+ * @param {import('./usage').Details} d
+ * @param {Config} cfg
+ * @param {import('./history').HistoryStats | null} history
+ * @param {number} pausedUntil Epoch seconds until which hard stops are paused.
+ */
+function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
+  const nonce = Math.random().toString(36).slice(2);
+  const t = d.totals;
+  const total = Number(t.credits || 0);
+  /** @param {number} c */
+  const $ = (c) => escapeHtml(usd(c, cfg));
+  /** @param {number} c */
+  const share = (c) => (total > 0 ? `${((Number(c) / total) * 100).toFixed(1)}%` : '—');
+
+  /**
+   * Inline single-hue bar; the hover title carries the exact values.
+   * @param {number} value
+   * @param {number} max
+   * @param {string} title
+   */
+  const bar = (value, max, title) =>
+    `<td class="bar" title="${escapeHtml(title)}"><span style="width:${max > 0 ? Math.max(0.5, (Number(value) / max) * 100).toFixed(1) : 0}%"></span></td>`;
+
+  /**
+   * @param {string[]} head Column titles; a leading "#" right-aligns the column.
+   * @param {string[]} rows Pre-rendered <tr> rows.
+   */
+  const table = (head, rows) =>
+    rows.length
+      ? `<table><tr>${head.map((h) => (h.startsWith('#') ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`)).join('')}</tr>${rows.join('')}</table>`
+      : '<p class="muted">No data for this period.</p>';
+
+  const maxOf = (/** @type {Array<Record<string, any>>} */ rows) => Math.max(0, ...rows.map((r) => Number(r.credits || 0)));
+
+  const prompts = Number(t.prompts || 0);
+  const calls = Number(t.calls || 0);
+  const cacheHit = Number(t.inputTokens) > 0 ? (Number(t.cacheReadTokens) / Number(t.inputTokens)) * 100 : 0;
+  const activeHours = Number(t.totalDurationMs || 0) / 3600000;
+  const refsBy = Object.fromEntries(d.refs.map((r) => [r.refType, r.count]));
+  const filesBy = Object.fromEntries(d.files.map((r) => [r.tool, r.files]));
+  const levelCls = status.level === 'error' ? 'bad' : status.level === 'warning' ? 'warn' : '';
+
+  const tile = (/** @type {string} */ label, /** @type {string} */ value, /** @type {string} */ sub, cls = '') =>
+    `<div class="tile ${cls}"><div class="l">${label}</div><div class="v">${value}</div><div class="s">${sub}</div></div>`;
+
+  // Always-on budget row, independent of the selected period.
+  const budgetTiles = [
+    tile('Last hour', $(summary.hourCredits), 'burn rate per hour'),
+    tile('Today', $(summary.dayCredits), `${int.format(status.dayPct)}% of the ${int.format(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
+    tile('This month', $(summary.monthCredits), `${int.format(summary.monthCredits)} / ${int.format(cfg.monthlyBudget)} credits · ${int.format(status.monthPct)}%`, levelCls),
+    status.overBudgetCredits > 0
+      ? tile('Over budget', $(status.overBudgetCredits), 'above your included share of the pooled credits', 'bad')
+      : tile('Remaining', $(cfg.monthlyBudget - summary.monthCredits), `${int.format(cfg.monthlyBudget - summary.monthCredits)} credits left this month`),
+    tile('Forecast', $(status.forecastCredits), 'month end at the current pace', status.forecastCredits > cfg.monthlyBudget ? 'warn' : ''),
+  ].join('');
+
+  const periodTiles = [
+    tile('Cost', $(total), `${int.format(total)} credits`),
+    tile('Model calls', int.format(calls), `${int.format(t.sessions || 0)} sessions`),
+    tile('Prompts', int.format(prompts), prompts ? `${dec1.format(calls / prompts)} calls per prompt` : ''),
+    tile('Cost per prompt', prompts ? $(total / prompts) : '—', calls ? `${$(total / calls)} per call` : ''),
+    tile('Cost per session', t.sessions ? $(total / Number(t.sessions)) : '—', ''),
+    tile('Cost per active hour', activeHours > 0 ? $(total / activeHours) : '—', `${dec1.format(activeHours)} h of model time`),
+    tile('Cache hit rate', `${dec1.format(cacheHit)}%`, `${tokens(t.cacheReadTokens)} of ${tokens(t.inputTokens)} input tokens`),
+    tile('Avg context', tokens(t.avgContext), `p50 ${tokens(d.percentiles.contextP50)} · p95 ${tokens(d.percentiles.contextP95)} · max ${tokens(t.maxContext)}`, Number(t.avgContext) >= 150000 ? 'warn' : ''),
+    tile('Tokens in / out', `${tokens(t.inputTokens)} / ${tokens(t.outputTokens)}`, `${tokens(t.reasoningTokens)} reasoning · ${tokens(t.cacheWriteTokens)} cache write`),
+    tile('Latency', duration(t.avgDurationMs), `p50 ${duration(d.percentiles.durationP50)} · p95 ${duration(d.percentiles.durationP95)}`),
+    tile('Time to first token', duration(t.avgTtftMs), `p95 ${duration(d.percentiles.ttftP95)}`),
+    tile('Output speed', `${int.format(t.outputTokensPerSec || 0)} tok/s`, 'output tokens per generating second'),
+    tile('Premium requests', int.format(t.premiumRequests || 0), 'legacy-billing equivalent (prompts × multiplier)'),
+    tile('Compactions', int.format(t.compactions || 0), `${int.format(t.contentFilterHits || 0)} content-filter hits`),
+    tile('Files', int.format(Object.values(filesBy).reduce((a, b) => a + Number(b), 0)), Object.entries(filesBy).map(([k, v]) => `${int.format(v)} ${escapeHtml(k)}`).join(' · ')),
+    tile('Commits / PRs / issues', `${int.format(refsBy.commit || 0)} / ${int.format(refsBy.pr || 0)} / ${int.format(refsBy.issue || 0)}`, 'referenced by sessions'),
+  ].join('');
+
+  const notes = insights(d);
+
+  const sections = [
+    ['Where the cost goes: token type', table(['Token type', '#Tokens', '#Cost', '#Share', ''],
+      d.byTokenType.map((r) => `<tr><td>${escapeHtml(TOKEN_TYPES[/** @type {keyof typeof TOKEN_TYPES} */ (r.tokenType)] || r.tokenType)}</td><td class="n">${tokens(r.tokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byTokenType), usd(r.credits, cfg))}</tr>`))],
+    ['Who made the calls', table(['Initiator', '#Calls', '#Avg context', '#Cost', '#Share', ''],
+      d.byInitiator.map((r) => `<tr><td>${escapeHtml(r.initiator)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byInitiator), usd(r.credits, cfg))}</tr>`))],
+    ['Reasoning effort', table(['Effort', '#Calls', '#Avg context', '#Reasoning tokens', '#Cost', '#Share', ''],
+      d.byEffort.map((r) => `<tr><td>${escapeHtml(r.effort)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${tokens(r.reasoningTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byEffort), usd(r.credits, cfg))}</tr>`))],
+    ['Models', table(['Model', '#Calls', '#Multiplier', '#Input', '#Cache read', '#Output', '#Avg latency', '#Cost', '#Share', ''],
+      d.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1.format(r.multiplier)}`}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.cacheReadTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${duration(r.avgDurationMs)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byModel), usd(r.credits, cfg))}</tr>`))],
+    ['Context size per call', table(['Context', '#Calls', '#Avg cost per call', '#Cost', '#Share', ''],
+      d.byContext.map((r) => `<tr><td>${CONTEXT_BUCKETS[/** @type {keyof typeof CONTEXT_BUCKETS} */ (r.bucket)]}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.avgCredits)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byContext), usd(r.credits, cfg))}</tr>`))],
+    ['Finish reasons', table(['Reason', '#Calls', '#Cost', '#Share'],
+      d.byFinish.map((r) => `<tr><td>${escapeHtml(r.finishReason)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td></tr>`))],
+    ['Repositories', table(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share', ''],
+      d.byRepo.map((r) => `<tr><td>${escapeHtml(r.repo)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byRepo), usd(r.credits, cfg))}</tr>`))],
+    ['Most expensive sessions', table(['Session', 'Folder', '#Prompts', '#Calls', '#Files', '#Max context', 'Effort', '#Cost', 'Last call'],
+      d.topSessions.map((r) => `<tr><td class="wrap" title="${escapeHtml(r.id)}">${cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : escapeHtml((r.summary || r.id).slice(0, 110))}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.prompts)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${int.format(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${escapeHtml(r.effort || '—')}</td><td class="n">${$(r.credits)}</td><td>${escapeHtml(localTime(r.lastAt))}</td></tr>`))],
+    ['Most expensive prompts', table(['Prompt', 'Folder', '#Calls', 'Ran for', '#Cost'],
+      d.topPrompts.map((r) => `<tr><td class="wrap" title="${escapeHtml(`${r.sid} · turn ${r.turn}`)}">${cfg.hidePrompts ? `<span class="muted">(hidden · turn ${r.turn})</span>` : escapeHtml(r.prompt || `(turn ${r.turn})`)}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.calls)}</td><td>${duration(new Date(r.lastAt).getTime() - new Date(r.firstAt).getTime())}</td><td class="n">${$(r.credits)}</td></tr>`))],
+    ['Hour of day', table(['Hour', '#Calls', '#Cost', ''],
+      d.hourly.map((r) => `<tr><td>${String(r.hour).padStart(2, '0')}:00</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.hourly), `${String(r.hour).padStart(2, '0')}:00 · ${usd(r.credits, cfg)}`)}</tr>`))],
+    ['Day of week', table(['Day', '#Days', '#Calls', '#Cost', '#Avg per day', ''],
+      d.weekday.map((r) => `<tr><td>${WEEKDAYS[r.weekday]}</td><td class="n">${int.format(r.days)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${$(Number(r.credits) / Math.max(1, Number(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
+    ['Daily', table(['Day', '#Sessions', '#Calls', '#Input', '#Output', '#Cost', '#vs daily budget', ''],
+      d.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${int.format((Number(r.credits) / status.dayBudget) * 100)}%</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`))],
+    ['Weekly', table(['Week', 'From', '#Calls', '#Cost', ''],
+      d.weekly.map((r) => `<tr><td>${escapeHtml(r.week)}</td><td>${escapeHtml(r.fromDay)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.weekly), usd(r.credits, cfg))}</tr>`))],
+    ['Monthly', table(['Month', '#Active days', '#Sessions', '#Calls', '#Input', '#Cost', '#vs budget', ''],
+      d.monthly.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td class="n">${int.format(r.activeDays)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${int.format((Number(r.credits) / cfg.monthlyBudget) * 100)}%</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
+  ];
+
+  // VS Code Chat records tokens per request but no cost, so it gets its own section without dollars.
+  const v = d.vscode;
+  const vt = v.totals || {};
+  const maxTok = (/** @type {Array<Record<string, any>>} */ rows) => Math.max(0, ...rows.map((r) => Number(r.promptTokens || 0)));
+  const vscodeHtml = Number(vt.requests || 0) === 0
+    ? '<p class="muted">No VS Code Chat requests with token data in this period.</p>'
+    : `<div class="tiles">
+        ${tile('Requests', int.format(vt.requests), `${int.format(vt.sessions)} chat sessions`)}
+        ${tile('Prompt tokens', tokens(vt.promptTokens), `avg ${tokens(vt.avgPrompt)} per request`)}
+        ${tile('Output tokens', tokens(vt.outputTokens), '')}
+        ${tile('Tool rounds', int.format(vt.toolRounds), `${dec1.format(Number(vt.toolRounds) / Math.max(1, Number(vt.requests)))} per request`)}
+        ${tile('Premium requests', dec1.format(vt.premiumRequests || 0), 'sum of the model multipliers shown per request')}
+        ${tile('Avg response time', duration(vt.avgElapsedMs), `${escapeHtml(localTime(vt.firstAt))} – ${escapeHtml(localTime(vt.lastAt))}`)}
+      </div>
+      <div class="grid2">
+        <section><h2>VS Code Chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', ''],
+          v.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1.format(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxTok(v.byModel), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`))}</section>
+        <section><h2>VS Code Chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', ''],
+          v.byWorkspace.map((r) => `<tr><td>${escapeHtml(path.basename(r.workspace) || r.workspace)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${bar(r.promptTokens, maxTok(v.byWorkspace), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`))}</section>
+        <section><h2>VS Code Chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', ''],
+          v.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxTok(v.daily), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`))}</section>
+      </div>`;
+
+  const historyNote = history
+    ? `History: ${int.format(history.cliCalls)} older Copilot CLI calls from ${int.format(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int.format(history.vscodeRequests)} VS Code Chat requests from ${int.format(history.vscodeSessions)} sessions; rebuilt ${escapeHtml(localTime(history.builtAt))}.`
+    : 'History of older sessions is being imported…';
+
+  /** @param {import('./settings').SettingDef} def */
+  const control = (def) => {
+    const value = cfg[def.key === 'dbPath' ? 'dbPathRaw' : def.key];
+    const id = `set-${def.key}`;
+    const changed = JSON.stringify(value) !== JSON.stringify(def.default);
+    let input;
+    if (def.type === 'boolean') {
+      input = `<input type="checkbox" id="${id}" data-key="${def.key}" data-type="boolean" ${value ? 'checked' : ''}>`;
+    } else if (def.type === 'enum') {
+      input = `<select id="${id}" data-key="${def.key}" data-type="enum">${(def.options || []).map((o) => `<option value="${escapeHtml(o.value)}" ${o.value === value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}</select>`;
+    } else if (def.type === 'number') {
+      input = `<input type="number" id="${id}" data-key="${def.key}" data-type="number" value="${escapeHtml(value)}" ${def.min !== undefined ? `min="${def.min}"` : ''} ${def.max !== undefined ? `max="${def.max}"` : ''} step="${def.step ?? 'any'}">`;
+    } else {
+      input = `<input type="text" id="${id}" data-key="${def.key}" data-type="string" value="${escapeHtml(value)}" placeholder="default">`;
+    }
+    return `<div class="set ${def.type === 'boolean' ? 'check' : ''}" title="${escapeHtml(def.description)}">
+      <label for="${id}">${escapeHtml(def.label)}${changed ? ' <span class="dot" title="Changed from the default">●</span>' : ''}</label>${input}
+      <div class="hint">${escapeHtml(def.description)}</div></div>`;
+  };
+  const groups = [...new Set(SETTINGS.map((def) => def.group))];
+  const nowSec = Date.now() / 1000;
+  const pauseHtml = pausedUntil > nowSec
+    ? `<div class="pause">Hard stops are paused until ${escapeHtml(new Date(pausedUntil * 1000).toLocaleTimeString())}. <button data-pause="0">Resume now</button></div>`
+    : `<div class="pause">Pause hard stops for <button data-pause="60">1 hour</button> <button data-pause="240">4 hours</button> <button data-pause="1440">24 hours</button></div>`;
+  const settingsHtml = `<details id="settings"><summary>Settings</summary>
+    <div class="setgroups">${groups.map((g) => `<fieldset><legend>${escapeHtml(g)}</legend>
+      ${SETTINGS.filter((def) => def.group === g).map(control).join('')}
+      ${g.startsWith('Hard stops') ? pauseHtml : ''}</fieldset>`).join('')}</div>
+    <div class="toolbar"><button id="openSettings">Open in VS Code Settings</button><button id="resetSettings">Reset all to defaults</button>
+      <span class="muted">Changes apply immediately and are saved in your user settings. Hook settings reach Copilot CLI on its next tool call.</span></div>
+  </details>`;
+
+  const periodButtons = Object.entries(PERIOD_LABELS)
+    .map(([k, label]) => `<button class="${k === d.period ? 'on' : ''}" data-period="${k}">${label}</button>`).join('');
+
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
+<style>
+  body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 0 20px 28px; max-width: 1400px; }
+  h1 { font-size: 1.35em; margin: 16px 0 2px; } h2 { font-size: 1.05em; margin: 26px 0 8px; }
+  h2.big { font-size: 1.2em; margin-top: 36px; padding-top: 14px; border-top: 1px solid var(--vscode-panel-border); }
+  .muted { color: var(--vscode-descriptionForeground); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 14px 0 4px; }
+  button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: 0; padding: 4px 12px; border-radius: 3px; cursor: pointer; font: inherit; }
+  button.on { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
+  .tile { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 10px 12px; }
+  .tile .l { color: var(--vscode-descriptionForeground); font-size: .9em; }
+  .tile .v { font-size: 1.45em; font-weight: 600; font-variant-numeric: tabular-nums; margin: 2px 0; }
+  .tile .s { color: var(--vscode-descriptionForeground); font-size: .85em; }
+  .tile.bad { border-color: var(--vscode-errorForeground); } .tile.bad .v { color: var(--vscode-errorForeground); }
+  .tile.warn { border-color: var(--vscode-editorWarning-foreground); }
+  .insights { margin: 12px 0 0; padding: 10px 14px 10px 30px; border-left: 3px solid var(--vscode-editorWarning-foreground); background: var(--vscode-textBlockQuote-background); }
+  .insights li { margin: 3px 0; }
+  details#settings { margin: 12px 0 4px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 8px 14px; }
+  details#settings > summary { cursor: pointer; font-weight: 600; }
+  .setgroups { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; margin-top: 10px; }
+  fieldset { border: 1px solid var(--vscode-panel-border); border-radius: 6px; margin: 0; padding: 8px 12px 10px; min-width: 0; }
+  legend { padding: 0 6px; font-weight: 600; }
+  .set { display: grid; grid-template-columns: 1fr 130px; gap: 2px 10px; align-items: center; margin: 7px 0; }
+  .set.check { grid-template-columns: 1fr auto; }
+  .set .hint { grid-column: 1 / -1; color: var(--vscode-descriptionForeground); font-size: .85em; }
+  .set input[type=number], .set input[type=text], .set select { width: 100%; box-sizing: border-box; font: inherit; padding: 3px 6px;
+    color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 3px; }
+  .set input:invalid { border-color: var(--vscode-errorForeground); }
+  .dot { color: var(--vscode-charts-blue, var(--vscode-focusBorder)); font-size: .8em; }
+  .pause { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--vscode-panel-border); }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 0 28px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--vscode-panel-border); white-space: nowrap; }
+  td.wrap { white-space: normal; min-width: 260px; }
+  th { color: var(--vscode-descriptionForeground); font-weight: 500; } .n { text-align: right; }
+  td.bar { width: 22%; min-width: 80px; }
+  td.bar span { display: block; height: 8px; border-radius: 0 4px 4px 0; background: var(--vscode-charts-blue, var(--vscode-focusBorder)); }
+  tr:hover td { background: var(--vscode-list-hoverBackground); }
+</style></head><body>
+  <h1>Copilot Meter</h1>
+  <div class="muted">${escapeHtml(usd(1, cfg))} per AI credit · ${int.format(cfg.monthlyBudget)} credits included per month · daily budget ${int.format(status.dayBudget)} credits</div>
+  ${settingsHtml}
+  <div class="tiles">${budgetTiles}</div>
+
+  <div class="toolbar">${periodButtons}<button id="refresh">Refresh</button>
+    <span class="muted">${escapeHtml(PERIOD_LABELS[d.period])}${t.firstAt ? ` · data from ${escapeHtml(localTime(t.firstAt))} to ${escapeHtml(localTime(t.lastAt))}` : ''}</span></div>
+  <div class="tiles">${periodTiles}</div>
+  ${notes.length ? `<ul class="insights">${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join('')}</ul>` : ''}
+
+  <div class="grid2">
+    ${sections.slice(0, 7).map(([h, body]) => `<section><h2>${h}</h2>${body}</section>`).join('')}
+  </div>
+  ${sections.slice(7, 9).map(([h, body]) => `<section><h2>${h}</h2>${body}</section>`).join('')}
+  <div class="grid2">
+    ${sections.slice(9).map(([h, body]) => `<section><h2>${h}</h2>${body}</section>`).join('')}
+  </div>
+
+  ${cfg.showVscodeChat ? `<h2 class="big">VS Code Copilot Chat <span class="muted">(tokens only: VS Code does not record cost)</span></h2>
+  ${vscodeHtml}` : ''}
+
+  <p class="muted">Sources: Copilot CLI session store (${escapeHtml(cfg.dbPath)}), Copilot CLI session-state/*/events.jsonl and VS Code chatSessions. ${historyNote}
+    Dollar amounts assume ${escapeHtml(usd(1, cfg))} per AI credit and 10⁹ nano-AIU per credit. <button id="rebuild">Re-import history</button></p>
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+    document.querySelectorAll('button[data-period]').forEach((b) => b.addEventListener('click', () => {
+      document.body.style.opacity = '0.6';
+      vscode.postMessage({ type: 'period', value: b.dataset.period });
+    }));
+    document.getElementById('refresh').addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
+    const settings = document.getElementById('settings');
+    settings.open = !!(vscode.getState() || {}).settingsOpen;
+    settings.addEventListener('toggle', () => vscode.setState({ settingsOpen: settings.open }));
+    settings.querySelectorAll('[data-key]').forEach((el) => el.addEventListener('change', () => {
+      if (!el.checkValidity()) return;
+      const value = el.dataset.type === 'boolean' ? el.checked : el.dataset.type === 'number' ? Number(el.value) : el.value;
+      vscode.postMessage({ type: 'setting', key: el.dataset.key, value });
+    }));
+    settings.querySelectorAll('[data-pause]').forEach((b) => b.addEventListener('click', () => vscode.postMessage({ type: 'pauseHardStops', minutes: Number(b.dataset.pause) })));
+    document.getElementById('openSettings').addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
+    document.getElementById('resetSettings').addEventListener('click', () => vscode.postMessage({ type: 'resetSettings' }));
+    document.getElementById('rebuild').addEventListener('click', () => {
+      document.body.style.opacity = '0.6';
+      vscode.postMessage({ type: 'rebuild' });
+    });
+  </script>
+</body></html>`;
+}
+
+function deactivate() {}
+
+module.exports = { activate, deactivate };

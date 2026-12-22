@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# Copilot CLI usage alert: reads per-call AI-credit usage from the local session store
+# and warns (macOS notification / popup) when spend crosses budget thresholds.
+# Warnings never add context for the model (that would cost tokens). Blocking tool calls
+# is opt-in ("hard stops") and only happens on preToolUse.
+#
+# Usage:
+#   token-alert.sh <preToolUse|postToolUse|agentStop|sessionEnd>   (from the hook, event JSON on stdin)
+#   token-alert.sh report                                          (print a cost summary to the terminal)
+#   token-alert.sh popup                                           (show the cost summary as a popup now)
+#
+# Settings come from config.env next to this script (written by the Copilot Meter extension),
+# then from TOKEN_ALERT_* environment variables, then from the defaults below.
+
+set -u
+
+COPILOT_DIR="${COPILOT_HOME:-$HOME/.copilot}"
+DB="$COPILOT_DIR/session-store.db"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="$SELF_DIR/state"
+LOG="$STATE_DIR/alerts.log"
+
+# config.env holds only TOKEN_ALERT_<NAME>=<number> lines; anything else is ignored.
+if [ -r "$SELF_DIR/config.env" ]; then
+  while IFS='=' read -r name value; do
+    [[ "$name" =~ ^TOKEN_ALERT_[A-Z_]+$ && "$value" =~ ^[0-9]+(\.[0-9]+)?$ ]] && export "$name=$value"
+  done < "$SELF_DIR/config.env"
+fi
+
+MONTHLY_BUDGET="${TOKEN_ALERT_MONTHLY_BUDGET:-1900}"   # included AI credits per user per month
+USD_PER_CREDIT="${TOKEN_ALERT_USD_PER_CREDIT:-0.01}"
+WORKDAYS="${TOKEN_ALERT_WORKDAYS:-21}"                 # used to derive a daily budget
+CYCLE_DAY="${TOKEN_ALERT_CYCLE_START_DAY:-1}"          # day of month the billing month starts
+THROTTLE_SEC="${TOKEN_ALERT_THROTTLE_SEC:-60}"         # postToolUse fires very often
+POPUPS="${TOKEN_ALERT_POPUPS:-1}"
+MAX_EFFORT_NOTICE="${TOKEN_ALERT_MAX_EFFORT_NOTICE:-1}"
+SESSION_SUMMARY="${TOKEN_ALERT_SESSION_SUMMARY:-1}"
+
+# Hard stops (all off by default). Limits are in AI credits; 0 disables a limit.
+HARD_STOP="${TOKEN_ALERT_HARD_STOP:-0}"
+HARD_SESSION="${TOKEN_ALERT_HARD_STOP_SESSION:-0}"
+HARD_DAY="${TOKEN_ALERT_HARD_STOP_DAY:-0}"
+HARD_MONTH="${TOKEN_ALERT_HARD_STOP_MONTH:-0}"
+HARD_MAX_EFFORT="${TOKEN_ALERT_HARD_STOP_MAX_EFFORT:-0}"
+HARD_PAUSED_UNTIL="${TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL:-0}"   # epoch seconds
+HARD_ASK="${TOKEN_ALERT_HARD_STOP_ASK:-1}"                     # 1: offer to continue, 0: always block
+HARD_REPEAT="${TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS:-100000}"  # after Continue, ask again every N credits (0 = never)
+HARD_CACHE_SEC=15                                               # preToolUse runs before every tool call
+HARD_ASK_TIMEOUT="${TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT:-60}"            # unanswered dialog counts as Stop
+HARD_STOP_HOLD_SEC=60                                           # after Stop, deny without asking again
+
+# Percent-of-budget levels that trigger a popup, each once per period.
+MONTH_LEVELS=(50 75 90 100 150 200 300 500 1000 2000 5000 10000 20000 50000 100000)
+DAY_LEVELS=(100 200 300 500 1000 2000 5000 10000 20000 50000)
+
+EVENT="${1:-report}"
+mkdir -p "$STATE_DIR"
+
+payload=""
+if [ ! -t 0 ]; then payload="$(cat)"; fi
+session_id="$(printf '%s' "$payload" | jq -r '.sessionId // .session_id // empty' 2>/dev/null)"
+# Interpolated into SQL below, so accept only UUID-like ids.
+[[ "$session_id" =~ ^[A-Za-z0-9-]{1,64}$ ]] || session_id=""
+[[ "$CYCLE_DAY" =~ ^[0-9]+$ ]] && (( CYCLE_DAY >= 1 && CYCLE_DAY <= 28 )) || CYCLE_DAY=1
+
+[ -r "$DB" ] || exit 0
+
+now=$(date +%s)
+
+if [ "$EVENT" = "preToolUse" ]; then
+  # A preToolUse hook that fails denies the call, so every path here must exit 0.
+  [ "$HARD_STOP" = "1" ] || exit 0
+  (( HARD_PAUSED_UNTIL > now )) && exit 0
+  cache="$STATE_DIR/hard-${session_id:-none}"
+  if [ -r "$cache" ]; then
+    IFS='|' read -r cached_at cached_reason < "$cache"
+    if [[ "$cached_at" =~ ^[0-9]+$ ]] && (( now - cached_at < HARD_CACHE_SEC )); then
+      [ -n "$cached_reason" ] && jq -cn --arg r "$cached_reason" '{permissionDecision: "deny", permissionDecisionReason: $r}'
+      exit 0
+    fi
+  fi
+fi
+
+if [ "$EVENT" = "postToolUse" ]; then
+  stamp="$STATE_DIR/last-check"
+  last=$(cat "$stamp" 2>/dev/null || echo 0)
+  (( now - last < THROTTLE_SEC )) && exit 0
+  echo "$now" > "$stamp"
+fi
+
+# Credits for this billing month / local day / session, plus the session's latest reasoning effort.
+# created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"), so bounds are built the same way.
+# Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
+shift_days=$(( CYCLE_DAY - 1 ))
+read -r month_cr day_cr sess_cr sess_calls day_calls effort < <(
+  sqlite3 -separator ' ' -readonly "file:$DB?mode=ro" "
+    WITH b AS (
+      SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
+             strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
+    )
+    SELECT
+      printf('%.2f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9),
+      printf('%.2f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
+      printf('%.2f', COALESCE((SELECT SUM(total_nano_aiu) FROM assistant_usage_events WHERE session_id = '$session_id'), 0) / 1e9),
+      (SELECT COUNT(*) FROM assistant_usage_events WHERE session_id = '$session_id'),
+      COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0),
+      COALESCE((SELECT NULLIF(reasoning_effort, '') FROM assistant_usage_events
+                WHERE session_id = '$session_id' ORDER BY id DESC LIMIT 1), '-')
+    FROM assistant_usage_events e, b
+    WHERE e.created_at >= b.m;" 2>/dev/null
+)
+[ -n "${month_cr:-}" ] || exit 0
+
+calc() { awk "BEGIN { printf \"%.0f\", $1 }"; }
+# en_US locale only so %' prints thousands separators (the hook runs with a C locale).
+usd()  { LC_ALL=en_US.UTF-8 awk -v c="$1" -v r="$USD_PER_CREDIT" 'BEGIN { printf "$%\047.2f", c * r }'; }
+num()  { LC_ALL=en_US.UTF-8 awk -v n="$1" 'BEGIN { printf "%\047.0f", n }'; }
+reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
+
+if [ "$EVENT" = "preToolUse" ]; then
+  cache="$STATE_DIR/hard-${session_id:-none}"
+  allow_file="$STATE_DIR/allow-${session_id:-none}"
+  all_file="$STATE_DIR/allow-all"
+  cycle_key=$(date -v-"${shift_days}"d +%Y-%m)
+
+  reason=""
+  if reached "$sess_cr" "$HARD_SESSION"; then
+    reason="This session has used $(num "$sess_cr") AI credits ($(usd "$sess_cr")). Limit: $(num "$HARD_SESSION")."
+  elif reached "$day_cr" "$HARD_DAY"; then
+    reason="Today's usage is $(num "$day_cr") AI credits ($(usd "$day_cr")). Limit: $(num "$HARD_DAY")."
+  elif reached "$month_cr" "$HARD_MONTH"; then
+    reason="This month's usage is $(num "$month_cr") AI credits ($(usd "$month_cr")). Limit: $(num "$HARD_MONTH")."
+  elif [ "$HARD_MAX_EFFORT" = "1" ] && [ "$effort" = "max" ]; then
+    reason="This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model."
+  fi
+
+  # "Continue" in the dialog lifts the stop until a further HARD_REPEAT credits are spent:
+  # per session (measured on the session's credits) or for all sessions (on the month's credits).
+  if [ -n "$reason" ]; then
+    next=$(cat "$allow_file" 2>/dev/null || echo "")
+    [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$sess_cr" "$next" && reason=""
+  fi
+  if [ -n "$reason" ] && [ -r "$all_file" ]; then
+    IFS='|' read -r all_cycle all_next < "$all_file"
+    [ "$all_cycle" = "$cycle_key" ] && [[ "$all_next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$month_cr" "$all_next" && reason=""
+  fi
+
+  if [ -z "$reason" ]; then
+    printf '%s|\n' "$now" > "$cache"
+    exit 0
+  fi
+
+  spent="Session $(usd "$sess_cr") · today $(usd "$day_cr") · month $(usd "$month_cr")."
+  logline() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG"; }
+  as_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+  deny() { # seconds the denial is reused without asking again
+    local full="Copilot Meter hard stop: $reason Stop working and tell the user; they can continue from the Copilot Meter dialog or raise the limit in its settings."
+    printf '%s|%s\n' "$(( $(date +%s) - HARD_CACHE_SEC + $1 ))" "$full" > "$cache"
+    jq -cn --arg r "$full" '{permissionDecision: "deny", permissionDecisionReason: $r}'
+    exit 0
+  }
+
+  if [ "$HARD_ASK" != "1" ]; then
+    marker="$STATE_DIR/hard-notified-${session_id:-none}"
+    if [ ! -e "$marker" ]; then
+      touch "$marker"
+      logline "hard stop: $reason"
+      nohup osascript -e "display alert \"Copilot Meter: hard stop\" message \"$(as_escape "$reason $spent")\" as critical giving up after 300" >/dev/null 2>&1 &
+    fi
+    deny "$HARD_CACHE_SEC"
+  fi
+
+  # Sub-agents call tools in parallel: only one of them shows the dialog, the rest wait for its answer.
+  lock="$STATE_DIR/ask.lock"
+  [ -d "$lock" ] && [ -n "$(find "$lock" -maxdepth 0 -mmin +3 2>/dev/null)" ] && rmdir "$lock" 2>/dev/null
+  if ! mkdir "$lock" 2>/dev/null; then
+    for _ in $(seq 1 $(( HARD_ASK_TIMEOUT + 10 ))); do
+      [ -d "$lock" ] || break
+      sleep 1
+    done
+    # The dialog's answer is in the override files and the cache written by the process that asked.
+    next=$(cat "$allow_file" 2>/dev/null || echo "")
+    [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$sess_cr" "$next" && exit 0
+    if [ -r "$all_file" ]; then
+      IFS='|' read -r all_cycle all_next < "$all_file"
+      [ "$all_cycle" = "$cycle_key" ] && [[ "$all_next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$month_cr" "$all_next" && exit 0
+    fi
+    deny "$HARD_STOP_HOLD_SEC"
+  fi
+  trap 'rmdir "$lock" 2>/dev/null' EXIT
+
+  if awk -v r="$HARD_REPEAT" 'BEGIN { exit !(r > 0) }'; then
+    again="If you continue, this dialog comes back after another $(usd "$HARD_REPEAT") of usage."
+  else
+    again="If you continue, this dialog will not come back for that choice."
+  fi
+  logline "hard stop asked: $reason $spent"
+  answer=$(osascript -e "display dialog \"$(as_escape "$reason")\" & return & return & \"$(as_escape "$spent")\" & return & return & \"$(as_escape "$again") No answer in $HARD_ASK_TIMEOUT seconds stops Copilot.\" with title \"Copilot Meter: hard stop\" buttons {\"Stop\", \"Continue all sessions\", \"Continue this session\"} default button \"Stop\" with icon caution giving up after $HARD_ASK_TIMEOUT" 2>/dev/null)
+  # With no repeat step the override never expires: use a threshold no usage will reach.
+  step() { awk -v a="$1" -v r="$HARD_REPEAT" 'BEGIN { if (r > 0) printf "%.2f", a + r; else print "999999999999" }'; }
+  case "$answer" in
+    *"Continue this session"*)
+      step "$sess_cr" > "$allow_file"
+      logline "hard stop: continued session ${session_id:-none} at $sess_cr credits"
+      printf '%s|\n' "$(date +%s)" > "$cache"
+      exit 0
+      ;;
+    *"Continue all sessions"*)
+      printf '%s|%s\n' "$cycle_key" "$(step "$month_cr")" > "$all_file"
+      logline "hard stop: continued all sessions at $month_cr credits this month"
+      printf '%s|\n' "$(date +%s)" > "$cache"
+      exit 0
+      ;;
+  esac
+  logline "hard stop: stopped session ${session_id:-none}"
+  deny "$HARD_STOP_HOLD_SEC"
+fi
+
+day_budget=$(awk -v m="$MONTHLY_BUDGET" -v w="$WORKDAYS" 'BEGIN { printf "%.0f", m / w }')
+month_pct=$(calc "$month_cr * 100 / $MONTHLY_BUDGET")
+day_pct=$(calc "$day_cr * 100 / $day_budget")
+
+# Linear projection of this billing month's spend to its end.
+cycle_key=$(date -v-"${shift_days}"d +%Y-%m)
+dom=$(( $(date +%-d) - shift_days ))
+dim=$(date -v-"${shift_days}"d -v+1m -v1d -v-1d +%-d 2>/dev/null || echo 30)
+(( dom < 1 )) && dom=$(( dom + dim ))
+proj_cr=$(calc "$month_cr / $dom * $dim")
+
+summary() {
+  printf 'Today:   %s credits (%s) — %s%% of daily budget %s, %s calls\n' \
+    "$(num "$day_cr")" "$(usd "$day_cr")" "$day_pct" "$day_budget" "$(num "$day_calls")"
+  printf 'Month:   %s / %s credits (%s) — %s%%\n' \
+    "$(num "$month_cr")" "$(num "$MONTHLY_BUDGET")" "$(usd "$month_cr")" "$month_pct"
+  printf 'Forecast: ~%s credits (%s) by month end\n' "$(num "$proj_cr")" "$(usd "$proj_cr")"
+  if [ -n "$session_id" ]; then
+    printf 'Session: %s credits (%s), %s calls, effort %s\n' \
+      "$(num "$sess_cr")" "$(usd "$sess_cr")" "$sess_calls" "$effort"
+  fi
+  if [ "$HARD_STOP" = "1" ]; then
+    if (( HARD_PAUSED_UNTIL > now )); then
+      printf 'Hard stops: paused until %s\n' "$(date -r "$HARD_PAUSED_UNTIL" '+%H:%M')"
+    else
+      printf 'Hard stops: session %s · day %s · month %s credits (0 = off)\n' "$HARD_SESSION" "$HARD_DAY" "$HARD_MONTH"
+    fi
+  fi
+}
+
+esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+notify() { # title, message
+  osascript -e "display notification \"$(esc "$2")\" with title \"$(esc "$1")\"" >/dev/null 2>&1 &
+}
+
+popup() { # title, message — detached so the hook returns immediately
+  nohup osascript -e "display alert \"$(esc "$1")\" message \"$(esc "$2")\" as warning giving up after 300" \
+    >/dev/null 2>&1 &
+}
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG"; }
+
+# Returns the highest level in the list that pct has reached, or 0.
+highest_level() {
+  local pct=$1; shift
+  local hit=0 l
+  for l in "$@"; do (( pct >= l )) && hit=$l; done
+  echo "$hit"
+}
+
+case "$EVENT" in
+  report)
+    summary
+    exit 0
+    ;;
+  popup)
+    popup "Copilot usage" "$(summary)"
+    exit 0
+    ;;
+esac
+
+month_key="$STATE_DIR/month-$cycle_key"
+day_key="$STATE_DIR/day-$(date +%Y-%m-%d)"
+
+m_level=$(highest_level "$month_pct" "${MONTH_LEVELS[@]}")
+m_prev=$(cat "$month_key" 2>/dev/null || echo 0)
+d_level=$(highest_level "$day_pct" "${DAY_LEVELS[@]}")
+d_prev=$(cat "$day_key" 2>/dev/null || echo 0)
+
+if (( m_level > m_prev )); then
+  echo "$m_level" > "$month_key"
+  echo "$d_level" > "$day_key"   # one popup covers both
+  log "month ${m_level}% reached: ${month_cr} credits"
+  [ "$POPUPS" = "1" ] && popup "Copilot: ${m_level}% of monthly AI credits used" "$(summary)"
+elif (( d_level > d_prev )); then
+  echo "$d_level" > "$day_key"
+  log "day ${d_level}% reached: ${day_cr} credits"
+  [ "$POPUPS" = "1" ] && popup "Copilot: ${d_level}% of today's budget used" "$(summary)"
+fi
+
+# Max reasoning effort was the main cost driver; remind once per session.
+if [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max" ] && [ ! -e "$STATE_DIR/max-$session_id" ]; then
+  touch "$STATE_DIR/max-$session_id"
+  notify "Copilot: reasoning effort is MAX" "This session runs on max effort, the most expensive setting. Consider High or Auto."
+fi
+
+if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ]; then
+  [ "$SESSION_SUMMARY" = "1" ] && notify "Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))" \
+    "Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
+  rm -f "$STATE_DIR/max-$session_id" "$STATE_DIR/hard-$session_id" "$STATE_DIR/hard-notified-$session_id" "$STATE_DIR/allow-$session_id"
+fi
+
+# Keep state small: drop day markers and stale per-session files older than 40 days.
+find "$STATE_DIR" \( -name 'day-*' -o -name 'hard-*' -o -name 'max-*' -o -name 'allow-*' -o -name 'month-*' \) -mtime +40 -delete 2>/dev/null
+
+exit 0
