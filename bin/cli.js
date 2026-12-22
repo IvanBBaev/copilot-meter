@@ -5,7 +5,9 @@
 /**
  * copilot-meter command line: installs the Copilot CLI token-alert hook and prints a cost report.
  *
- *   copilot-meter install-hook     copy the hook into $COPILOT_HOME/hooks (default ~/.copilot/hooks)
+ *   copilot-meter install-hook [--bash]
+ *                                  copy the hook into $COPILOT_HOME/hooks (default ~/.copilot/hooks);
+ *                                  the Node.js hook, run with this node, unless --bash
  *   copilot-meter uninstall-hook   remove it (its state/ and config.env are removed too)
  *   copilot-meter report [--json]  cost today, this month, forecast and the last session
  */
@@ -28,6 +30,9 @@ function help() {
 
 Usage:
   copilot-meter install-hook     Install the token-alert hook for Copilot CLI into ${HOOKS_DIR}
+                                 (the Node.js hook, run with ${process.execPath})
+  copilot-meter install-hook --bash
+                                 Install the bash hook instead (needs no Node.js)
   copilot-meter uninstall-hook   Remove the hook
   copilot-meter report [--json]  Print the cost of Copilot CLI usage (today, month, forecast)
   copilot-meter --version
@@ -37,8 +42,17 @@ opt-in hard stops. Settings live in ${path.join(HOOK_DIR, 'config.env')} and are
 by the Copilot Spend Guard VS Code extension; see the README for the TOKEN_ALERT_* keys.`);
 }
 
-function installHook() {
-  const r = lifecycle.installHook({ root: ROOT, copilotHome: COPILOT_DIR });
+/** @param {string[]} args */
+function installHook(args) {
+  const unknown = args.filter((a) => a !== '--bash' && a !== '--node');
+  if (unknown.length) {
+    console.error(`Unknown option for install-hook: ${unknown.join(' ')}`);
+    process.exitCode = 1;
+    return;
+  }
+  // This is the npm package: it runs on Node.js, so the Node.js hook is the default.
+  const impl = args.includes('--bash') ? 'bash' : 'node';
+  const r = lifecycle.installHook({ root: ROOT, copilotHome: COPILOT_DIR, impl, nodePath: process.execPath });
   if (!r.ok) {
     console.error(r.message);
     process.exitCode = 1;
@@ -109,7 +123,7 @@ async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   switch (cmd) {
     case 'install-hook':
-      installHook();
+      installHook(rest);
       break;
     case 'uninstall-hook':
       uninstallHook();

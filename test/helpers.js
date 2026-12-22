@@ -31,18 +31,22 @@ CREATE INDEX idx_assistant_usage_events_session ON assistant_usage_events(sessio
 `;
 
 /**
- * A COPILOT_HOME with a session store, the hook installed under hooks/token-alert and a stub
+ * A COPILOT_HOME with a session store, the hook (bash or Node.js) installed under hooks/token-alert and a stub
  * osascript that records its arguments and answers with $STUB_ANSWER after $STUB_SLEEP seconds.
  */
-function hookHome() {
+function hookHome(/** @type {{ impl?: 'bash' | 'node' }} */ { impl = 'bash' } = {}) {
   const home = tempDir();
   const db = path.join(home, 'session-store.db');
   sqlite(db, USAGE_SCHEMA);
   const hookDir = path.join(home, 'hooks', 'token-alert');
   fs.mkdirSync(hookDir, { recursive: true });
-  const script = path.join(hookDir, 'token-alert.sh');
-  fs.copyFileSync(path.join(ROOT, 'hook', 'token-alert.sh'), script);
+  const file = impl === 'node' ? 'token-alert.js' : 'token-alert.sh';
+  const script = path.join(hookDir, file);
+  fs.copyFileSync(path.join(ROOT, 'hook', file), script);
   fs.chmodSync(script, 0o755);
+  // The Node.js hook runs on the Node.js that runs the tests, as the registration records it.
+  /** @type {[string, string[]]} */
+  const command = impl === 'node' ? [process.execPath, [script]] : [script, []];
   const bin = path.join(home, 'bin');
   fs.mkdirSync(bin);
   const calls = path.join(home, 'osascript-calls');
@@ -52,9 +56,15 @@ case "$*" in *"display dialog"*) sleep "\${STUB_SLEEP:-0}"; printf '%s\\n' "\${S
 `, { mode: 0o755 });
 
   const h = {
+    impl,
     home,
     db,
     hookDir,
+    script,
+    /** Program and arguments that run the hook with `event`. @param {string} event @returns {[string, string[]]} */
+    command(event) {
+      return [command[0], [...command[1], event]];
+    },
     state: path.join(hookDir, 'state'),
     /** @param {string} session @param {number} credits @param {{ agent?: string, effort?: string, at?: string }} [o] */
     addUsage(session, credits, o = {}) {
@@ -73,12 +83,12 @@ case "$*" in *"display dialog"*) sleep "\${STUB_SLEEP:-0}"; printf '%s\\n' "\${S
     /** @param {string} event @param {object|string} [payload] @param {Record<string, string>} [env] */
     run(event, payload = {}, env = {}) {
       const input = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      const r = spawnSync(script, [event], { input, env: h.env(env), encoding: 'utf8', timeout: 60000 });
+      const r = spawnSync(...h.command(event), { input, env: h.env(env), encoding: 'utf8', timeout: 60000 });
       return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr };
     },
     /** Starts the hook without waiting; resolves with its result. */
     start(/** @type {string} */ event, /** @type {object} */ payload, /** @type {Record<string, string>} */ env = {}) {
-      const p = spawn(script, [event], { env: h.env(env) });
+      const p = spawn(...h.command(event), { env: h.env(env) });
       let stdout = '';
       p.stdout.on('data', (c) => { stdout += c; });
       p.stdin.end(JSON.stringify(payload));

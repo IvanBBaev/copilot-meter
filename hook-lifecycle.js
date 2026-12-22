@@ -5,15 +5,28 @@
  * Install, update, removal and health of the Copilot CLI token-alert hook, and the config.env it
  * reads. Shared by the VS Code extension and bin/cli.js; no VS Code API here, so it can be tested
  * with node:test.
+ *
+ * The hook has two implementations with the same behaviour and the same state files:
+ * token-alert.sh (bash) and token-alert.js (Node.js). Both are always installed side by side; the
+ * registration (hooks/token-alert.json) decides which one runs. The Node.js registration records
+ * the absolute path of the node binary (Copilot CLI's PATH may not contain one) and falls back to
+ * the bash script when that binary is gone.
  */
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 
 /** Binaries the hook calls by absolute path. */
 const REQUIRED_BINS = ['/usr/bin/sqlite3', '/usr/bin/osascript'];
+
+/** Oldest Node.js the Node.js hook runs on. */
+const MIN_NODE_MAJOR = 18;
+
+/** Placeholder for the shell-quoted node binary in hook/token-alert-node.json. */
+const NODE_PLACEHOLDER = '@NODE@';
 
 /** An error newer than the last successful check counts as "failing" for this long. */
 const FAILING_WINDOW_SEC = 24 * 3600;
@@ -37,6 +50,7 @@ function hookPaths(copilotHome) {
     json: path.join(hooksDir, 'token-alert.json'),
     dir,
     script: path.join(dir, 'token-alert.sh'),
+    nodeScript: path.join(dir, 'token-alert.js'),
     config: path.join(dir, 'config.env'),
     state,
     lastOk: path.join(state, 'last-ok'),
@@ -50,16 +64,83 @@ function hookPaths(copilotHome) {
  * @param {string} root Package root (the folder that holds hook/).
  */
 function bundledPaths(root) {
-  return { script: path.join(root, 'hook', 'token-alert.sh'), json: path.join(root, 'hook', 'token-alert.json') };
+  return {
+    script: path.join(root, 'hook', 'token-alert.sh'),
+    json: path.join(root, 'hook', 'token-alert.json'),
+    nodeScript: path.join(root, 'hook', 'token-alert.js'),
+    nodeJson: path.join(root, 'hook', 'token-alert-node.json'),
+  };
 }
 
 /**
- * HOOK_VERSION=<n> from a hook script, or 0 when there is none (0.5.0 and earlier).
+ * The hook version a script declares: `HOOK_VERSION=<n>` in bash, `const HOOK_VERSION = <n>;` in
+ * Node.js. 0 when there is none (0.5.0 and earlier).
  * @param {string | Buffer} text
  */
 function scriptVersion(text) {
-  const m = /^HOOK_VERSION=(\d{1,6})\s*$/m.exec(String(text));
+  const m = /^(?:const )?HOOK_VERSION ?= ?(\d{1,6});?\s*$/m.exec(String(text));
   return m ? Number(m[1]) : 0;
+}
+
+/**
+ * A path as one word for the bash command line in the registration.
+ * @param {string} p
+ */
+function shellQuote(p) {
+  return `'${p.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * The inverse of shellQuote, or null for anything it does not produce.
+ * @param {string} word
+ */
+function shellUnquote(word) {
+  if (!/^'(?:[^']|'\\'')*'$/.test(word)) return null;
+  return word.slice(1, -1).replace(/'\\''/g, "'");
+}
+
+/**
+ * The Node.js registration for a node binary, from the bundled template.
+ * @param {string} template Text of hook/token-alert-node.json.
+ * @param {string} nodeWord The binary, shell-quoted.
+ */
+function nodeRegistrationText(template, nodeWord) {
+  const inJson = JSON.stringify(nodeWord).slice(1, -1);
+  return template.split(NODE_PLACEHOLDER).join(inJson);
+}
+
+/**
+ * Which implementation a registration runs, and for Node.js the shell-quoted binary it records.
+ * @param {any} registered Parsed hooks/token-alert.json.
+ * @returns {{ impl: 'bash' | 'node', nodeWord: string }}
+ */
+function registeredImpl(registered) {
+  const text = JSON.stringify(registered);
+  if (!text.includes('token-alert.js')) return { impl: 'bash', nodeWord: '' };
+  const cmd = String(registered?.hooks?.preToolUse?.[0]?.bash ?? '');
+  const m = /^if \[ -x ('(?:[^']|'\\'')*') \]; then exec /.exec(cmd);
+  return { impl: 'node', nodeWord: m ? m[1] : '' };
+}
+
+/**
+ * The major version of a node binary, or 0 when it does not run.
+ * @param {string} bin
+ */
+function nodeMajor(bin) {
+  if (bin === process.execPath && !process.versions.electron) return Number(process.versions.node.split('.')[0]);
+  const r = spawnSync(bin, ['-p', 'process.versions.node'], { encoding: 'utf8', timeout: 10000 });
+  const m = /^(\d+)\./.exec(String(r.stdout || ''));
+  return r.status === 0 && m ? Number(m[1]) : 0;
+}
+
+/** @param {string} file */
+function isExecutable(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /** @param {string | Buffer} data */
@@ -104,12 +185,15 @@ function lastLoggedError(log) {
 
 /**
  * @typedef {'missing' | 'outdated' | 'newer' | 'failing' | 'ok'} HookState
+ * @typedef {'bash' | 'node'} HookImpl
  *
  * @typedef {Object} HookStatus
  * @property {HookState} state
  * @property {boolean} working True when the hook is installed, matches this package (or is newer) and is not failing.
  * @property {string} reason One sentence for tooltips and notifications.
  * @property {string} home Copilot CLI home that was checked.
+ * @property {HookImpl} impl Which implementation the registration runs (bash when none is registered).
+ * @property {string} nodePath For the Node.js hook, the node binary it records ('' otherwise).
  * @property {number} installedVersion HOOK_VERSION of the installed script (0 = none or older than 0.5.1).
  * @property {number} bundledVersion
  * @property {number} lastOk Epoch seconds of the last successful usage check, 0 = never.
@@ -118,7 +202,8 @@ function lastLoggedError(log) {
  */
 
 /**
- * Compares the installed hook with the bundled one and reads its health files.
+ * Compares the installed hook with the bundled one and reads its health files. Works for either
+ * implementation: the registration says which one is installed.
  * @param {{ root: string, copilotHome: string, now?: number }} opts now in epoch seconds.
  * @returns {HookStatus}
  */
@@ -126,29 +211,35 @@ function hookStatus(opts) {
   const p = hookPaths(opts.copilotHome);
   const b = bundledPaths(opts.root);
   const now = opts.now ?? Math.floor(Date.now() / 1000);
-  const bundledScript = fs.readFileSync(b.script);
-  const bundledVersion = scriptVersion(bundledScript);
-  /** @param {HookState} state @param {string} reason @param {Partial<HookStatus>} [extra] */
-  const result = (state, reason, extra = {}) => ({
-    state, reason, working: state === 'ok' || state === 'newer', home: opts.copilotHome,
-    installedVersion: 0, bundledVersion, lastOk: 0, lastError: 0, errorText: '', ...extra,
-  });
 
-  /** @type {Buffer | null} */
-  let script = null;
-  try {
-    script = fs.readFileSync(p.script);
-  } catch {
-    // Not installed.
-  }
   let registered = null;
   try {
     registered = JSON.parse(fs.readFileSync(p.json, 'utf8'));
   } catch {
     // Missing or unreadable.
   }
+  const reg = registered ? registeredImpl(registered) : { impl: /** @type {HookImpl} */ ('bash'), nodeWord: '' };
+  const impl = reg.impl;
+  const scriptPath = impl === 'node' ? p.nodeScript : p.script;
+  const bundledScript = fs.readFileSync(impl === 'node' ? b.nodeScript : b.script);
+  const bundledVersion = scriptVersion(bundledScript);
+  const nodePath = reg.nodeWord ? shellUnquote(reg.nodeWord) || '' : '';
+  const label = impl === 'node' ? 'Node.js' : 'bash';
+  /** @param {HookState} state @param {string} reason @param {Partial<HookStatus>} [extra] */
+  const result = (state, reason, extra = {}) => ({
+    state, reason, working: state === 'ok' || state === 'newer', home: opts.copilotHome, impl, nodePath,
+    installedVersion: 0, bundledVersion, lastOk: 0, lastError: 0, errorText: '', ...extra,
+  });
+
+  /** @type {Buffer | null} */
+  let script = null;
+  try {
+    script = fs.readFileSync(scriptPath);
+  } catch {
+    // Not installed.
+  }
   if (!script && !registered) return result('missing', `The Copilot CLI hook is not installed in ${p.hooksDir}.`);
-  if (!script) return result('missing', `The Copilot CLI hook is registered in ${p.json}, but its script ${p.script} is missing.`);
+  if (!script) return result('missing', `The Copilot CLI hook is registered in ${p.json}, but its script ${scriptPath} is missing.`);
   if (!registered) return result('missing', `The hook script is in ${p.dir}, but ${p.json} that registers it with Copilot CLI is missing or unreadable.`);
 
   const installedVersion = scriptVersion(script);
@@ -156,15 +247,17 @@ function hookStatus(opts) {
   const lastError = readEpoch(p.lastError);
   const extra = { installedVersion, lastOk, lastError };
 
-  let mode = 0;
-  try {
-    mode = fs.statSync(p.script).mode;
-  } catch {
-    // Read a moment ago; treat as not executable.
+  // The bash script must be executable; it is also the Node.js hook's fallback.
+  if (impl === 'bash' || fs.existsSync(p.script)) {
+    let mode = 0;
+    try {
+      mode = fs.statSync(p.script).mode;
+    } catch {
+      // Read a moment ago; treat as not executable.
+    }
+    if (!(mode & 0o100)) return result('outdated', `The hook script ${p.script} is not executable.`, extra);
   }
-  if (!(mode & 0o100)) return result('outdated', `The hook script ${p.script} is not executable.`, extra);
 
-  const bundledJson = JSON.parse(fs.readFileSync(b.json, 'utf8'));
   if (installedVersion > bundledVersion) {
     // Installed from a newer copilot-meter package: do not offer to downgrade it.
     return result('newer', `The installed hook (version ${installedVersion}) is newer than the one in this extension (version ${bundledVersion}).`, extra);
@@ -174,8 +267,25 @@ function hookStatus(opts) {
       ? `The installed hook is version ${installedVersion || 'unknown'}; this extension ships version ${bundledVersion}.`
       : `The installed hook script differs from the one this extension ships (version ${bundledVersion}).`, extra);
   }
-  if (JSON.stringify(registered) !== JSON.stringify(bundledJson)) {
+  const expected = impl === 'node'
+    ? (reg.nodeWord ? JSON.parse(nodeRegistrationText(fs.readFileSync(b.nodeJson, 'utf8'), reg.nodeWord)) : null)
+    : JSON.parse(fs.readFileSync(b.json, 'utf8'));
+  if (!expected || JSON.stringify(registered) !== JSON.stringify(expected)) {
     return result('outdated', `${p.json} does not match the hook registration this extension ships.`, extra);
+  }
+  if (impl === 'node') {
+    if (!nodePath || !isExecutable(nodePath)) {
+      return result('outdated', `The Node.js binary the hook was installed with (${nodePath || reg.nodeWord}) is gone, so the hook runs its bash version. Install the hook again.`, extra);
+    }
+    let fallback = null;
+    try {
+      fallback = fs.readFileSync(p.script);
+    } catch {
+      // Checked below.
+    }
+    if (!fallback || sha256(fallback) !== sha256(fs.readFileSync(b.script))) {
+      return result('outdated', `The bash fallback ${p.script} of the Node.js hook is missing or differs from the one this extension ships.`, extra);
+    }
   }
 
   if (lastError > lastOk && now - lastError <= FAILING_WINDOW_SEC) {
@@ -183,7 +293,7 @@ function hookStatus(opts) {
     const at = new Date(lastError * 1000).toLocaleString();
     return result('failing', `The hook could not check usage at ${at}${errorText ? `: ${errorText}` : ''}. No successful check since.`, { ...extra, errorText });
   }
-  return result('ok', `The Copilot CLI hook (version ${installedVersion}) is installed in ${p.hooksDir}.`, extra);
+  return result('ok', `The Copilot CLI hook (version ${installedVersion}, ${label}) is installed in ${p.hooksDir}.`, extra);
 }
 
 /**
@@ -227,9 +337,34 @@ function copyAtomic(from, to, mode) {
 }
 
 /**
- * Installs or updates the hook. state/ and config.env are kept.
- * @param {{ root: string, copilotHome: string, platform?: string, requiredBins?: string[] }} opts
- * @returns {{ ok: boolean, message: string, hooksDir: string }}
+ * Writes a file through a temp name and a rename.
+ * @param {string} to
+ * @param {string} text
+ * @param {number} mode
+ */
+function writeAtomic(to, text, mode) {
+  const tmp = `${to}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, to);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * Installs or updates the hook. state/ and config.env are kept. Both implementations are copied;
+ * the registration picks one:
+ * - 'node' runs token-alert.js with `nodePath` (default: the node running this code), recorded as an
+ *   absolute path, falling back to token-alert.sh when that binary is gone.
+ * - 'bash' runs token-alert.sh.
+ * - 'keep' (default) keeps a Node.js registration whose node binary still exists, else installs bash.
+ *   The VS Code extension uses it: it has no node binary of its own to record (process.execPath is
+ *   the editor), but an update must not switch a Node.js install back to bash.
+ * @param {{ root: string, copilotHome: string, platform?: string, requiredBins?: string[], impl?: HookImpl | 'keep', nodePath?: string }} opts
+ * @returns {{ ok: boolean, message: string, hooksDir: string, impl?: HookImpl, nodePath?: string }}
  */
 function installHook(opts) {
   const p = hookPaths(opts.copilotHome);
@@ -240,16 +375,49 @@ function installHook(opts) {
   for (const bin of opts.requiredBins ?? REQUIRED_BINS) {
     if (!fs.existsSync(bin)) return { ok: false, hooksDir: p.hooksDir, message: `The token-alert hook needs ${bin}, which was not found.` };
   }
+
+  /** @type {HookImpl} */
+  let impl = 'bash';
+  let nodePath = '';
+  if (opts.impl === 'node') {
+    impl = 'node';
+    nodePath = opts.nodePath || process.execPath;
+  } else if ((opts.impl ?? 'keep') === 'keep') {
+    try {
+      const reg = registeredImpl(JSON.parse(fs.readFileSync(p.json, 'utf8')));
+      const recorded = reg.nodeWord ? shellUnquote(reg.nodeWord) : null;
+      if (reg.impl === 'node' && recorded && isExecutable(recorded)) {
+        impl = 'node';
+        nodePath = recorded;
+      }
+    } catch {
+      // Nothing registered: bash.
+    }
+  }
+  if (impl === 'node') {
+    if (!path.isAbsolute(nodePath) || !isExecutable(nodePath)) {
+      return { ok: false, hooksDir: p.hooksDir, message: `The Node.js hook needs an absolute path to a node binary; ${nodePath || '(none)'} is not one.` };
+    }
+    const major = nodeMajor(nodePath);
+    if (major < MIN_NODE_MAJOR) {
+      return { ok: false, hooksDir: p.hooksDir, message: `The Node.js hook needs Node.js ${MIN_NODE_MAJOR} or later; ${nodePath} is ${major ? `version ${major}` : 'not runnable'}. Use --bash for the bash hook.` };
+    }
+  }
+
   try {
     fs.mkdirSync(p.dir, { recursive: true });
-    // Script first, registration last: a session that starts in between must not find a hook
-    // whose command does not exist yet.
+    // Scripts first, registration last: a session that starts in between must not find a hook
+    // whose command does not exist yet. Both scripts stay installed, so a session that started
+    // with the other registration keeps working, on the same state.
     copyAtomic(b.script, p.script, 0o755);
-    copyAtomic(b.json, p.json, 0o644);
+    copyAtomic(b.nodeScript, p.nodeScript, 0o644);
+    if (impl === 'node') writeAtomic(p.json, nodeRegistrationText(fs.readFileSync(b.nodeJson, 'utf8'), shellQuote(nodePath)), 0o644);
+    else copyAtomic(b.json, p.json, 0o644);
   } catch (err) {
     return { ok: false, hooksDir: p.hooksDir, message: `Could not install the hook into ${p.hooksDir}: ${err instanceof Error ? err.message : err}` };
   }
-  return { ok: true, hooksDir: p.hooksDir, message: `Installed the token-alert hook into ${p.hooksDir}.` };
+  const how = impl === 'node' ? `Node.js hook, run with ${nodePath}` : 'bash hook';
+  return { ok: true, impl, nodePath, hooksDir: p.hooksDir, message: `Installed the token-alert hook into ${p.hooksDir} (${how}).` };
 }
 
 /**
@@ -362,6 +530,11 @@ function writePause(file, until) {
 
 module.exports = {
   REQUIRED_BINS,
+  MIN_NODE_MAJOR,
+  bundledPaths,
+  registeredImpl,
+  shellQuote,
+  shellUnquote,
   FAILING_WINDOW_SEC,
   defaultCopilotHome,
   hookPaths,
