@@ -73,6 +73,9 @@
     "quickpick.js",
     "hook-lifecycle.js",
     "owner-lock.js",
+    "cli-report.js",
+    "cli-doctor.js",
+    "cli-watch.js",
     "extension.js",
     "format.js",
     "status.js",
@@ -511,7 +514,7 @@
   },
   "scripts": {
     "package": "bash scripts/package.sh",
-    "check": "node --check extension.js && node --check format.js && node --check status.js && node --check hook-state.js && node --check view.js && node --check analytics.js && node --check session-view.js && node --check alerts.js && node --check export.js && node --check usage.js && node --check history.js && node --check settings.js && node --check settings-migration.js && node --check onboarding.js && node --check quickpick.js && node --check hook-lifecycle.js && node --check owner-lock.js && node --check bin/cli.js && node --check hook/token-alert.js && bash -n hook/token-alert.sh",
+    "check": "node --check extension.js && node --check format.js && node --check status.js && node --check hook-state.js && node --check view.js && node --check cli-report.js && node --check cli-doctor.js && node --check cli-watch.js && node --check analytics.js && node --check session-view.js && node --check alerts.js && node --check export.js && node --check usage.js && node --check history.js && node --check settings.js && node --check settings-migration.js && node --check onboarding.js && node --check quickpick.js && node --check hook-lifecycle.js && node --check owner-lock.js && node --check bin/cli.js && node --check hook/token-alert.js && bash -n hook/token-alert.sh",
     "sync-settings": "node scripts/sync-settings.js",
     "install-hook": "bash scripts/install-hook.sh",
     "vsce:package": "vsce package --target darwin-arm64 && vsce package --target darwin-x64",
