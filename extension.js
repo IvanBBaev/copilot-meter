@@ -7,7 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const { getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
-const { SETTINGS, validateSetting } = require('./settings');
+const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
 
 // A session counts as live while its latest model call is this recent.
 const LIVE_WINDOW_MS = 2 * 60 * 1000;
@@ -16,7 +16,7 @@ const LIVE_WINDOW_MS = 2 * 60 * 1000;
 
 /**
  * Every setting from settings.js by key, plus the resolved database path.
- * @typedef {Record<string, any> & { dbPath: string }} Config
+ * @typedef {Record<string, any> & import('./usage').Budget & { dbPath: string }} Config
  */
 
 /** @returns {Config} */
@@ -29,7 +29,10 @@ function readConfig() {
     values[def.key] = checked.ok ? checked.value : def.default;
   }
   const rawDb = values.dbPath || path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
-  return { ...values, dbPathRaw: values.dbPath, dbPath: rawDb.startsWith('~') ? path.join(os.homedir(), rawDb.slice(1)) : rawDb };
+  return {
+    ...values, monthlyBudget: values.monthlyBudget, workdays: values.workdays,
+    dbPathRaw: values.dbPath, dbPath: rawDb.startsWith('~') ? path.join(os.homedir(), rawDb.slice(1)) : rawDb,
+  };
 }
 
 /**
@@ -41,26 +44,7 @@ function readConfig() {
 function writeHookConfig(cfg, pausedUntil) {
   const dir = path.join(path.dirname(cfg.dbPath), 'hooks', 'token-alert');
   if (!fs.existsSync(dir)) return;
-  const flag = (/** @type {boolean} */ v) => (v ? 1 : 0);
-  const lines = {
-    TOKEN_ALERT_MONTHLY_BUDGET: cfg.monthlyBudget,
-    TOKEN_ALERT_USD_PER_CREDIT: cfg.usdPerCredit,
-    TOKEN_ALERT_WORKDAYS: cfg.workdays,
-    TOKEN_ALERT_CYCLE_START_DAY: cfg.billingCycleStartDay,
-    TOKEN_ALERT_THROTTLE_SEC: cfg.hookThrottleSeconds,
-    TOKEN_ALERT_POPUPS: flag(cfg.hookPopups),
-    TOKEN_ALERT_MAX_EFFORT_NOTICE: flag(cfg.hookMaxEffortNotice),
-    TOKEN_ALERT_SESSION_SUMMARY: flag(cfg.hookSessionSummary),
-    TOKEN_ALERT_HARD_STOP: flag(cfg.hardStopEnabled),
-    TOKEN_ALERT_HARD_STOP_SESSION: cfg.hardStopSessionCredits,
-    TOKEN_ALERT_HARD_STOP_DAY: cfg.hardStopDailyCredits,
-    TOKEN_ALERT_HARD_STOP_MONTH: cfg.hardStopMonthlyCredits,
-    TOKEN_ALERT_HARD_STOP_MAX_EFFORT: flag(cfg.hardStopMaxEffort),
-    TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL: Math.floor(pausedUntil),
-    TOKEN_ALERT_HARD_STOP_ASK: flag(cfg.hardStopAskToContinue),
-    TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: cfg.usdPerCredit > 0 ? Math.round(cfg.hardStopRepeatUsd / cfg.usdPerCredit) : 0,
-  };
-  const text = Object.entries(lines).map(([k, v]) => `${k}=${Number(v) || 0}`).join('\n');
+  const text = hookConfigText(cfg, pausedUntil);
   try {
     fs.writeFileSync(path.join(dir, 'config.env'), `${text}\n`);
   } catch (err) {

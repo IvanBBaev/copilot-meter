@@ -127,4 +127,38 @@ function contributedProperties() {
   return props;
 }
 
-module.exports = { SETTINGS, validateSetting, contributedProperties };
+/**
+ * Numeric settings shared with the CLI hook.
+ * @param {Record<string, any>} cfg
+ * @param {number} pausedUntil
+ */
+function hookConfigText(cfg, pausedUntil) {
+  // Zero disables repeat prompts. Round positive amounts up to the next nano-credit.
+  const repeat = cfg.usdPerCredit > 0 && cfg.hardStopRepeatUsd > 0
+    ? Math.ceil(cfg.hardStopRepeatUsd * 1e9 / cfg.usdPerCredit) / 1e9
+    : 0;
+  const flag = (/** @type {boolean} */ v) => (v ? 1 : 0);
+  const lines = {
+    TOKEN_ALERT_MONTHLY_BUDGET: cfg.monthlyBudget,
+    TOKEN_ALERT_USD_PER_CREDIT: cfg.usdPerCredit,
+    TOKEN_ALERT_WORKDAYS: cfg.workdays,
+    TOKEN_ALERT_CYCLE_START_DAY: cfg.billingCycleStartDay,
+    TOKEN_ALERT_THROTTLE_SEC: cfg.hookThrottleSeconds,
+    TOKEN_ALERT_POPUPS: flag(cfg.hookPopups),
+    TOKEN_ALERT_MAX_EFFORT_NOTICE: flag(cfg.hookMaxEffortNotice),
+    TOKEN_ALERT_SESSION_SUMMARY: flag(cfg.hookSessionSummary),
+    TOKEN_ALERT_HARD_STOP: flag(cfg.hardStopEnabled),
+    TOKEN_ALERT_HARD_STOP_SESSION: cfg.hardStopSessionCredits,
+    TOKEN_ALERT_HARD_STOP_DAY: cfg.hardStopDailyCredits,
+    TOKEN_ALERT_HARD_STOP_MONTH: cfg.hardStopMonthlyCredits,
+    TOKEN_ALERT_HARD_STOP_MAX_EFFORT: flag(cfg.hardStopMaxEffort),
+    TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL: Math.floor(pausedUntil),
+    TOKEN_ALERT_HARD_STOP_ASK: flag(cfg.hardStopAskToContinue),
+    TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: repeat,
+  };
+  // The hook accepts decimal literals only, including for values below 1e-6.
+  const decimal = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 20 });
+  return Object.entries(lines).map(([k, v]) => `${k}=${decimal.format(Number(v) || 0)}`).join('\n');
+}
+
+module.exports = { SETTINGS, hookConfigText, validateSetting, contributedProperties };

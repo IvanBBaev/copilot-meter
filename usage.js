@@ -220,7 +220,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
  * @property {Array<Record<string, any>>} files session_files by tool.
  * @property {Array<Record<string, any>>} refs Commits / PRs / issues referenced by sessions.
  * @property {Array<Record<string, any>>} monthly Per calendar month.
- * @property {Record<string, any>} vscode VS Code Chat: totals, byModel, daily (tokens only, no cost).
+ * @property {{ totals: Record<string, any>, byModel: Array<Record<string, any>>, daily: Array<Record<string, any>>, byWorkspace: Array<Record<string, any>> }} vscode VS Code Chat token statistics.
  */
 
 /**

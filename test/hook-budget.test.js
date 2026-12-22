@@ -91,3 +91,18 @@ test('the first monthly warning starts at exactly half the budget', options, (t)
   half.run('postToolUse');
   assert.match(fs.readFileSync(half.log, 'utf8'), /month 50% reached/);
 });
+
+test('hook settings retain fractional repeat credits as decimal numbers', () => {
+  const { hookConfigText } = require('../settings');
+  /** @param {number} usd @param {number} price */
+  function repeat(usd, price) {
+    const config = hookConfigText({ hardStopRepeatUsd: usd, usdPerCredit: price }, 0);
+    return /^TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS=([0-9.]+)$/m.exec(config)?.[1];
+  }
+  assert.equal(repeat(0.001, 0.01), '0.1');
+  assert.equal(repeat(1, 0.03), '33.333333334');
+  assert.equal(repeat(1e-9, 1), '0.000000001');
+  assert.equal(repeat(1000, 0.01), '100000');
+  assert.equal(repeat(0, 1), '0');
+  assert.equal(repeat(1, 0), '0');
+});
