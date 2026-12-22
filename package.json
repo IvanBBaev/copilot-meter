@@ -102,7 +102,7 @@
           "minimum": 0
         },
         "copilotMeter.workdays": {
-          "type": "number",
+          "type": "integer",
           "default": 21,
           "description": "Used to derive the daily budget from the monthly budget.",
           "scope": "application",
@@ -110,7 +110,7 @@
           "maximum": 31
         },
         "copilotMeter.billingCycleStartDay": {
-          "type": "number",
+          "type": "integer",
           "default": 1,
           "description": "Day of the month on which the billing month starts. \"This month\" and the forecast follow it.",
           "scope": "application",
@@ -202,7 +202,7 @@
           "scope": "application"
         },
         "copilotMeter.refreshSeconds": {
-          "type": "number",
+          "type": "integer",
           "default": 30,
           "description": "How often the status bar re-reads the usage data.",
           "scope": "application",
@@ -228,7 +228,7 @@
           "scope": "application"
         },
         "copilotMeter.warnContextTokens": {
-          "type": "number",
+          "type": "integer",
           "default": 400000,
           "description": "Show a VS Code warning, once per session, when the live session sends more than this many tokens of context per call.",
           "scope": "application",
@@ -253,7 +253,7 @@
           "scope": "application"
         },
         "copilotMeter.hookThrottleSeconds": {
-          "type": "number",
+          "type": "integer",
           "default": 60,
           "description": "Minimum time between two budget checks made after tool calls.",
           "scope": "application",
@@ -334,7 +334,7 @@
           ]
         },
         "copilotMeter.topN": {
-          "type": "number",
+          "type": "integer",
           "default": 15,
           "description": "How many sessions, prompts and repositories the \"most expensive\" tables list.",
           "scope": "application",
@@ -360,7 +360,7 @@
           "scope": "application"
         },
         "copilotMeter.historyRebuildMinutes": {
-          "type": "number",
+          "type": "integer",
           "default": 15,
           "description": "How often the history database is rebuilt.",
           "scope": "application",

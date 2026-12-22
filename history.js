@@ -65,6 +65,25 @@ function insert(table, row) {
   return `INSERT INTO ${table} (${Object.keys(row).join(', ')}) VALUES (${Object.values(row).map(sql).join(', ')});`;
 }
 
+/** @param {string} file */
+function isFile(file) {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * An ISO-8601 time from a timestamp (string or epoch ms), or null when it is not a valid date.
+ * @param {unknown} t
+ */
+function isoOrNull(t) {
+  if (t === null || t === undefined || t === '') return null;
+  const d = new Date(/** @type {any} */ (t));
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
 /**
  * Reads a JSONL file line by line, skipping lines that do not parse.
  * @param {string} file
@@ -90,82 +109,90 @@ async function readJsonl(file, onObject) {
  */
 async function importCliSessions(copilotDir, knownSessions, out) {
   const stateDir = path.join(copilotDir, 'session-state');
-  if (!fs.existsSync(stateDir)) return { sessions: 0, calls: 0 };
+  if (!fs.existsSync(stateDir)) return { sessions: 0, calls: 0, skipped: 0 };
   let sessions = 0;
   let calls = 0;
+  let skipped = 0;
   for (const id of fs.readdirSync(stateDir)) {
     const file = path.join(stateDir, id, 'events.jsonl');
-    if (knownSessions.has(id) || !fs.existsSync(file)) continue;
-
-    let turn = -1;
-    let effort = null;
-    let firstPrompt = null;
-    /** @type {Record<string, any>|null} */
-    let start = null;
-    let sessionCalls = 0;
-    await readJsonl(file, (ev) => {
-      const d = ev.data || {};
-      switch (ev.type) {
-        case 'session.start':
-          start = { cwd: d.context?.cwd, gitRoot: d.context?.gitRoot, branch: d.context?.branch, startTime: d.startTime };
-          effort = d.reasoningEffort || effort;
-          break;
-        case 'session.model_change':
-          effort = d.reasoningEffort || effort;
-          break;
-        case 'user.message': {
-          turn += 1;
-          const text = typeof d.content === 'string' ? d.content : '';
-          if (!firstPrompt && text) firstPrompt = text;
-          out.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: ev.timestamp }));
-          break;
+    if (knownSessions.has(id) || !isFile(file)) continue;
+    // One unreadable session must not cost the others their import (QA-7).
+    /** @type {string[]} */
+    const own = [];
+    try {
+      let turn = -1;
+      let effort = null;
+      let firstPrompt = null;
+      /** @type {Record<string, any>|null} */
+      let start = null;
+      let sessionCalls = 0;
+      await readJsonl(file, (ev) => {
+        const d = ev.data || {};
+        switch (ev.type) {
+          case 'session.start':
+            start = { cwd: d.context?.cwd, gitRoot: d.context?.gitRoot, branch: d.context?.branch, startTime: d.startTime };
+            effort = d.reasoningEffort || effort;
+            break;
+          case 'session.model_change':
+            effort = d.reasoningEffort || effort;
+            break;
+          case 'user.message': {
+            turn += 1;
+            const text = typeof d.content === 'string' ? d.content : '';
+            if (!firstPrompt && text) firstPrompt = text;
+            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: isoOrNull(ev.timestamp) }));
+            break;
+          }
+          case 'session.usage_record': {
+            const u = d.usage || {};
+            const cu = u.copilotUsage || {};
+            own.push(insert('extra_usage', {
+              session_id: id,
+              turn_index: Math.max(turn, 0),
+              model: u.model,
+              input_tokens: u.inputTokens,
+              output_tokens: u.outputTokens,
+              cache_read_tokens: u.cacheReadTokens,
+              cache_write_tokens: u.cacheWriteTokens,
+              reasoning_tokens: u.reasoningTokens,
+              total_nano_aiu: cu.totalNanoAiu,
+              request_multiplier: u.cost,
+              duration_ms: u.duration,
+              time_to_first_token_ms: u.timeToFirstTokenMs,
+              initiator: u.initiator,
+              api_endpoint: u.apiEndpoint,
+              reasoning_effort: u.reasoningEffort || effort,
+              finish_reason: u.finishReason,
+              content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
+              token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
+              agent_id: d.agentId || null,
+              created_at: isoOrNull(ev.timestamp),
+            }));
+            sessionCalls += 1;
+            break;
+          }
+          default:
         }
-        case 'session.usage_record': {
-          const u = d.usage || {};
-          const cu = u.copilotUsage || {};
-          out.push(insert('extra_usage', {
-            session_id: id,
-            turn_index: Math.max(turn, 0),
-            model: u.model,
-            input_tokens: u.inputTokens,
-            output_tokens: u.outputTokens,
-            cache_read_tokens: u.cacheReadTokens,
-            cache_write_tokens: u.cacheWriteTokens,
-            reasoning_tokens: u.reasoningTokens,
-            total_nano_aiu: cu.totalNanoAiu,
-            request_multiplier: u.cost,
-            duration_ms: u.duration,
-            time_to_first_token_ms: u.timeToFirstTokenMs,
-            initiator: u.initiator,
-            api_endpoint: u.apiEndpoint,
-            reasoning_effort: u.reasoningEffort || effort,
-            finish_reason: u.finishReason,
-            content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
-            token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
-            agent_id: d.agentId || null,
-            created_at: ev.timestamp,
-          }));
-          sessionCalls += 1;
-          break;
-        }
-        default:
-      }
-    });
-    if (sessionCalls === 0) continue;
-    const s = start || {};
-    out.push(insert('extra_sessions', {
-      id,
-      cwd: s.cwd || null,
-      // session-store.db only fills repository for GitHub remotes and otherwise groups by cwd; match that.
-      repository: null,
-      branch: s.branch || null,
-      summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
-      created_at: s.startTime || null,
-    }));
-    sessions += 1;
-    calls += sessionCalls;
+      });
+      if (sessionCalls === 0) continue;
+      const s = start || {};
+      own.push(insert('extra_sessions', {
+        id,
+        cwd: s.cwd || null,
+        // session-store.db only fills repository for GitHub remotes and otherwise groups by cwd; match that.
+        repository: null,
+        branch: s.branch || null,
+        summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
+        created_at: isoOrNull(s.startTime),
+      }));
+      out.push(...own);
+      sessions += 1;
+      calls += sessionCalls;
+    } catch {
+      skipped += 1;
+    }
   }
-  return { sessions, calls };
+  return { sessions, calls, skipped };
 }
 
 /**
@@ -245,11 +272,14 @@ async function importVscodeChat(vscodeUserDir, out) {
 
   let requests = 0;
   let sessions = 0;
+  let skipped = 0;
   for (const { file, workspace } of files) {
     let state;
     try {
+      if (!isFile(file)) continue;
       state = await loadChatSession(file);
     } catch {
+      skipped += 1;
       continue;
     }
     const reqs = Array.isArray(state?.requests) ? state.requests : [];
@@ -257,31 +287,35 @@ async function importVscodeChat(vscodeUserDir, out) {
     for (const r of reqs) {
       const m = r?.result?.metadata || {};
       if (m.promptTokens === undefined && m.outputTokens === undefined) continue;
-      const details = r?.result?.details || null;
-      const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
-      out.push(insert('vscode_requests', {
-        session_id: state.sessionId || path.basename(file),
-        request_id: r.requestId || null,
-        created_at: r.timestamp ? new Date(r.timestamp).toISOString() : null,
-        model: m.resolvedModel || r.modelId || null,
-        details,
-        multiplier: mult ? Number(mult[1]) : null,
-        prompt_tokens: m.promptTokens ?? null,
-        output_tokens: m.outputTokens ?? null,
-        tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
-        elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
-        agent: m.agentId || null,
-        workspace,
-        title: state.customTitle || null,
-      }));
-      counted += 1;
+      try {
+        const details = r?.result?.details || null;
+        const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
+        out.push(insert('vscode_requests', {
+          session_id: state.sessionId || path.basename(file),
+          request_id: r.requestId || null,
+          created_at: isoOrNull(r.timestamp),
+          model: m.resolvedModel || r.modelId || null,
+          details,
+          multiplier: mult ? Number(mult[1]) : null,
+          prompt_tokens: m.promptTokens ?? null,
+          output_tokens: m.outputTokens ?? null,
+          tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
+          elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
+          agent: m.agentId || null,
+          workspace,
+          title: state.customTitle || null,
+        }));
+        counted += 1;
+      } catch {
+        skipped += 1;
+      }
     }
     if (counted) {
       sessions += 1;
       requests += counted;
     }
   }
-  return { sessions, requests };
+  return { sessions, requests, skipped };
 }
 
 /**
@@ -330,6 +364,7 @@ function removeStaleTemps(outPath) {
  * @property {number} cliCalls
  * @property {number} vscodeSessions
  * @property {number} vscodeRequests
+ * @property {number} skipped Sessions or requests that could not be read and were left out.
  * @property {string} builtAt
  */
 
@@ -352,7 +387,7 @@ async function buildHistory(opts) {
   const vsc = await importVscodeChat(vscodeUserDir, stmts);
   const builtAt = new Date().toISOString();
   /** @type {HistoryStats} */
-  const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, builtAt };
+  const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, skipped: cli.skipped + vsc.skipped, builtAt };
   stmts.push(insert('meta', { key: 'stats', value: JSON.stringify(stats) }));
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });

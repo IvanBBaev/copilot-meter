@@ -30,3 +30,15 @@ test('validateSetting rejects unknown keys and wrong types', () => {
   assert.equal(validateSetting('statusBarPeriod', 'year').ok, false);
   assert.deepEqual(validateSetting('monthlyBudget', '2000'), { ok: true, value: 2000 });
 });
+
+test('QA-12: validateSetting is strict about types and whole numbers', () => {
+  const { reconcileSettings } = require('../settings');
+  assert.equal(validateSetting('monthlyBudget', true).ok, false);
+  assert.equal(validateSetting('monthlyBudget', [2000]).ok, false);
+  assert.equal(validateSetting('hardStopSessionCredits', ' ').ok, false);
+  assert.equal(validateSetting('billingCycleStartDay', 15.5).ok, false);
+  assert.equal(validateSetting('hookThrottleSeconds', 7.5).ok, false);
+  assert.equal(validateSetting('refreshSeconds', 1e12).ok, false);
+  assert.deepEqual(validateSetting('usdPerCredit', 0.0125), { ok: true, value: 0.0125 });
+  assert.deepEqual(reconcileSettings({ warningAtPercent: 120, errorAtPercent: 100 }), { warningAtPercent: 100, errorAtPercent: 100 });
+});

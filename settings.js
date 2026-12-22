@@ -18,6 +18,7 @@
  * @property {number} [min]
  * @property {number} [max]
  * @property {number} [step]
+ * @property {boolean} [integer] Whole numbers only.
  * @property {Array<{ value: string, label: string }>} [options] For enums.
  */
 
@@ -34,8 +35,8 @@ const SETTINGS = [
   // Budget
   { key: 'monthlyBudget', group: 'Budget', type: 'number', default: 1900, min: 1, step: 100, label: 'Monthly budget (AI credits)', description: 'AI credits included per user per month.' },
   { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0, step: 0.001, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD.' },
-  { key: 'workdays', group: 'Budget', type: 'number', default: 21, min: 1, max: 31, step: 1, label: 'Working days per month', description: 'Used to derive the daily budget from the monthly budget.' },
-  { key: 'billingCycleStartDay', group: 'Budget', type: 'number', default: 1, min: 1, max: 28, step: 1, label: 'Billing cycle starts on day', description: 'Day of the month on which the billing month starts. "This month" and the forecast follow it.' },
+  { key: 'workdays', group: 'Budget', type: 'number', default: 21, min: 1, max: 31, step: 1, integer: true, label: 'Working days per month', description: 'Used to derive the daily budget from the monthly budget.' },
+  { key: 'billingCycleStartDay', group: 'Budget', type: 'number', default: 1, min: 1, max: 28, step: 1, integer: true, label: 'Billing cycle starts on day', description: 'Day of the month on which the billing month starts. "This month" and the forecast follow it.' },
 
   // Status bar
   { key: 'statusBarPeriod', group: 'Status bar', type: 'enum', default: 'month', options: PERIOD_OPTIONS, label: 'Main amount', description: 'Which total the status bar shows.' },
@@ -45,19 +46,19 @@ const SETTINGS = [
   { key: 'errorAtPercent', group: 'Status bar', type: 'number', default: 100, min: 1, step: 5, label: 'Red at (% of budget)', description: 'Percent of the chosen budget at which the item turns red.' },
   { key: 'statusBarLamps', group: 'Status bar', type: 'boolean', default: true, label: 'Show warning lamps', description: 'Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. Replaces the pulse icon.' },
   { key: 'showLiveIndicator', group: 'Status bar', type: 'boolean', default: true, label: 'Pulse icon while a session is running', description: 'Show a pulse icon while a Copilot CLI session is making model calls.' },
-  { key: 'refreshSeconds', group: 'Status bar', type: 'number', default: 30, min: 5, max: 3600, step: 5, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
+  { key: 'refreshSeconds', group: 'Status bar', type: 'number', default: 30, min: 5, max: 3600, step: 5, integer: true, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
   { key: 'statusBarPriority', group: 'Status bar', type: 'number', default: 100.11, step: 0.01, label: 'Position (priority)', description: '100.11 places the item just left of the Language Mode / Copilot icon group; a higher value moves it left.' },
 
   // Alerts in VS Code
   { key: 'notifyThresholds', group: 'Alerts in VS Code', type: 'boolean', default: false, label: 'Warn when budget thresholds are crossed', description: 'Show a VS Code warning when a monthly or daily budget threshold is crossed. The Copilot CLI hook shows its own popups.' },
   { key: 'warnOnMaxEffort', group: 'Alerts in VS Code', type: 'boolean', default: true, label: 'Warn when a session runs on max effort', description: 'Show a VS Code warning, once per session, when the live session uses reasoning effort "max".' },
-  { key: 'warnContextTokens', group: 'Alerts in VS Code', type: 'number', default: 400000, min: 0, step: 50000, label: 'Warn when context exceeds (tokens, 0 = off)', description: 'Show a VS Code warning, once per session, when the live session sends more than this many tokens of context per call.' },
+  { key: 'warnContextTokens', group: 'Alerts in VS Code', type: 'number', default: 400000, min: 0, step: 50000, integer: true, label: 'Warn when context exceeds (tokens, 0 = off)', description: 'Show a VS Code warning, once per session, when the live session sends more than this many tokens of context per call.' },
 
   // Copilot CLI hook
   { key: 'hookPopups', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Budget popups', description: 'The token-alert hook shows a popup when a budget threshold is crossed.' },
   { key: 'hookMaxEffortNotice', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Max-effort notification', description: 'The token-alert hook notifies once per session that reasoning effort is "max".' },
   { key: 'hookSessionSummary', group: 'Copilot CLI hook', type: 'boolean', default: true, label: 'Cost notification when a session ends', description: 'The token-alert hook shows what the session cost when it ends.' },
-  { key: 'hookThrottleSeconds', group: 'Copilot CLI hook', type: 'number', default: 60, min: 5, max: 3600, step: 5, label: 'Check at most every (seconds)', description: 'Minimum time between two budget checks made after tool calls.' },
+  { key: 'hookThrottleSeconds', group: 'Copilot CLI hook', type: 'number', default: 60, min: 5, max: 3600, step: 5, integer: true, label: 'Check at most every (seconds)', description: 'Minimum time between two budget checks made after tool calls.' },
 
   // Hard stops: the hook denies tool calls, which ends the agent's run. Off unless enabled.
   { key: 'hardStopEnabled', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Enable hard stops', description: 'Let the token-alert hook block Copilot CLI tool calls once a limit below is reached. After Stop, the session stays blocked until you send it a new prompt, raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.' },
@@ -71,13 +72,13 @@ const SETTINGS = [
 
   // Details view
   { key: 'defaultDetailsPeriod', group: 'Details view', type: 'enum', default: 'month', options: [{ value: 'today', label: 'Today' }, { value: 'week', label: 'Last 7 days' }, { value: 'month', label: 'This month' }, { value: '30d', label: 'Last 30 days' }, { value: 'all', label: 'All time' }], label: 'Opens with period', description: 'Period the details view opens with.' },
-  { key: 'topN', group: 'Details view', type: 'number', default: 15, min: 5, max: 200, step: 5, label: 'Rows in "most expensive" tables', description: 'How many sessions, prompts and repositories the "most expensive" tables list.' },
+  { key: 'topN', group: 'Details view', type: 'number', default: 15, min: 5, max: 200, step: 5, integer: true, label: 'Rows in "most expensive" tables', description: 'How many sessions, prompts and repositories the "most expensive" tables list.' },
   { key: 'hidePrompts', group: 'Details view', type: 'boolean', default: false, label: 'Hide prompt and session text', description: 'Replace prompt text and session summaries with placeholders, for screen sharing.' },
   { key: 'showVscodeChat', group: 'Details view', type: 'boolean', default: true, label: 'Show the VS Code Copilot Chat section', description: 'Show token usage of Copilot Chat in VS Code (no cost is recorded for it).' },
 
   // Data
   { key: 'importHistory', group: 'Data', type: 'boolean', default: true, label: 'Import older sessions and VS Code Chat', description: 'Import Copilot CLI sessions that exist only as events.jsonl, and VS Code Chat requests, into the extension\'s own history database.' },
-  { key: 'historyRebuildMinutes', group: 'Data', type: 'number', default: 15, min: 1, max: 1440, step: 5, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
+  { key: 'historyRebuildMinutes', group: 'Data', type: 'number', default: 15, min: 1, max: 1440, step: 5, integer: true, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
   { key: 'dbPath', group: 'Data', type: 'string', default: '', label: 'Path to session-store.db', description: 'Absolute path to the Copilot CLI session-store.db (~ is allowed). Empty uses $COPILOT_HOME or ~/.copilot. Only the user setting is read.' },
 ];
 
@@ -94,8 +95,11 @@ function validateSetting(key, value) {
     case 'boolean':
       return typeof value === 'boolean' ? { ok: true, value } : { ok: false };
     case 'number': {
+      // A number, or a numeric string from the form; never a boolean, array or blank string.
+      if (typeof value !== 'number' && !(typeof value === 'string' && /^\s*-?\d+(\.\d+)?\s*$/.test(value))) return { ok: false };
       const n = Number(value);
-      if (value === '' || value === null || !Number.isFinite(n)) return { ok: false };
+      if (!Number.isFinite(n)) return { ok: false };
+      if (def.integer && !Number.isInteger(n)) return { ok: false };
       if (def.min !== undefined && n < def.min) return { ok: false };
       if (def.max !== undefined && n > def.max) return { ok: false };
       return { ok: true, value: n };
@@ -105,6 +109,15 @@ function validateSetting(key, value) {
     default:
       return typeof value === 'string' ? { ok: true, value: value.trim() } : { ok: false };
   }
+}
+
+/**
+ * Rules between settings: yellow cannot start above red.
+ * @param {Record<string, any>} values Validated values, changed in place.
+ */
+function reconcileSettings(values) {
+  if (values.warningAtPercent > values.errorAtPercent) values.warningAtPercent = values.errorAtPercent;
+  return values;
 }
 
 /**
@@ -125,9 +138,10 @@ function contributedProperties() {
     }
     if (s.min !== undefined) p.minimum = s.min;
     if (s.max !== undefined) p.maximum = s.max;
+    if (s.integer) p.type = 'integer';
     props[`copilotMeter.${s.key}`] = p;
   }
   return props;
 }
 
-module.exports = { SETTINGS, validateSetting, contributedProperties };
+module.exports = { SETTINGS, validateSetting, reconcileSettings, contributedProperties };

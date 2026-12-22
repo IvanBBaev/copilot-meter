@@ -5,9 +5,9 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS } = require('./usage');
+const { getSummary, getDetails, computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
-const { SETTINGS, validateSetting } = require('./settings');
+const { SETTINGS, validateSetting, reconcileSettings } = require('./settings');
 
 // A session counts as live while its latest model call is this recent.
 const LIVE_WINDOW_MS = 2 * 60 * 1000;
@@ -34,6 +34,7 @@ function readConfig() {
     const checked = validateSetting(def.key, raw);
     values[def.key] = checked.ok ? checked.value : def.default;
   }
+  reconcileSettings(values);
   const fallback = path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-store.db');
   let db = values.dbPath ? String(values.dbPath) : fallback;
   if (db === '~' || db.startsWith('~/')) db = path.join(os.homedir(), db.slice(1));
@@ -178,6 +179,8 @@ function activate(context) {
   const historyPath = path.join(context.globalStorageUri.fsPath, 'history.db');
   /** @type {import('./history').HistoryStats | null} */
   let historyStats = null;
+  /** Message of the last failed rebuild, shown in the details view until a rebuild succeeds. */
+  let historyError = '';
   let rebuilding = false;
   /** @type {NodeJS.Timeout | undefined} */
   let historyTimer;
@@ -194,9 +197,12 @@ function activate(context) {
     rebuilding = true;
     try {
       historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath });
+      historyError = '';
       await refresh();
       if (panel) await renderSafe(panel);
     } catch (err) {
+      historyError = String(err instanceof Error ? err.message : err).split('\n')[0].slice(0, 200);
+      if (panel) await renderSafe(panel);
       // Only the first line: sqlite3 errors can quote the statement that failed.
       console.error('Copilot Spend Guard: history rebuild failed:', String(err instanceof Error ? err.message : err).split('\n')[0].slice(0, 200));
     } finally {
@@ -307,7 +313,7 @@ function activate(context) {
         return;
       }
       const summary = await getSummary(cfg.dbPath, history(), queryOpts());
-      const status = computeStatus(summary, cfg);
+      const status = computeStatus(summary, toBudget(cfg));
       const last = summary.lastSession;
       const live = !!last && Date.now() - new Date(last.lastAt).getTime() < LIVE_WINDOW_MS;
 
@@ -413,7 +419,7 @@ function activate(context) {
   /** @param {vscode.WebviewPanel} p */
   async function renderPanel(p) {
     const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
-    p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil());
+    p.webview.html = detailsHtml(summary, computeStatus(summary, toBudget(cfg)), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil(), cfg.importHistory ? historyError : '');
   }
 
   async function showDetails() {
@@ -514,8 +520,9 @@ const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache
  * @param {Config} cfg
  * @param {import('./history').HistoryStats | null} history
  * @param {number} pausedUntil Epoch seconds until which hard stops are paused.
+ * @param {string} [historyError] Why the last history rebuild failed, if it did.
  */
-function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
+function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyError = '') {
   const nonce = Math.random().toString(36).slice(2);
   const t = d.totals;
   const total = Number(t.credits || 0);
@@ -641,9 +648,10 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
           v.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxTok(v.daily), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`))}</section>
       </div>`;
 
-  const historyNote = history
-    ? `History: ${int.format(history.cliCalls)} older Copilot CLI calls from ${int.format(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int.format(history.vscodeRequests)} VS Code Chat requests from ${int.format(history.vscodeSessions)} sessions; rebuilt ${escapeHtml(localTime(history.builtAt))}.`
-    : 'History of older sessions is being imported…';
+  const historyNote = (history
+    ? `History: ${int.format(history.cliCalls)} older Copilot CLI calls from ${int.format(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int.format(history.vscodeRequests)} VS Code Chat requests from ${int.format(history.vscodeSessions)} sessions; rebuilt ${escapeHtml(localTime(history.builtAt))}.${history.skipped ? ` ${int.format(history.skipped)} unreadable records were left out.` : ''}`
+    : historyError ? '' : 'History of older sessions is being imported…')
+    + (historyError ? ` <strong>The last history import failed:</strong> ${escapeHtml(historyError)}` : '');
 
   /** @param {import('./settings').SettingDef} def */
   const control = (def) => {
@@ -656,7 +664,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     } else if (def.type === 'enum') {
       input = `<select id="${id}" data-key="${def.key}" data-type="enum">${(def.options || []).map((o) => `<option value="${escapeHtml(o.value)}" ${o.value === value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}</select>`;
     } else if (def.type === 'number') {
-      input = `<input type="number" id="${id}" data-key="${def.key}" data-type="number" value="${escapeHtml(value)}" ${def.min !== undefined ? `min="${def.min}"` : ''} ${def.max !== undefined ? `max="${def.max}"` : ''} step="${def.step ?? 'any'}">`;
+      input = `<input type="number" id="${id}" data-key="${def.key}" data-type="number" value="${escapeHtml(value)}" ${def.min !== undefined ? `min="${def.min}"` : ''} ${def.max !== undefined ? `max="${def.max}"` : ''} step="any" data-step="${def.step ?? 1}">`;
     } else {
       input = `<input type="text" id="${id}" data-key="${def.key}" data-type="string" value="${escapeHtml(value)}" placeholder="default">`;
     }
@@ -756,9 +764,23 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     settings.open = !!(vscode.getState() || {}).settingsOpen;
     settings.addEventListener('toggle', () => vscode.setState({ settingsOpen: settings.open }));
     settings.querySelectorAll('[data-key]').forEach((el) => el.addEventListener('change', () => {
-      if (!el.checkValidity()) return;
+      if (!el.checkValidity()) {
+        el.reportValidity();
+        return;
+      }
       const value = el.dataset.type === 'boolean' ? el.checked : el.dataset.type === 'number' ? Number(el.value) : el.value;
       vscode.postMessage({ type: 'setting', key: el.dataset.key, value });
+    }));
+    // step="any" lets every valid value through; the arrow keys still move by the setting's step.
+    settings.querySelectorAll('input[data-step]').forEach((el) => el.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      const step = Number(el.dataset.step) || 1;
+      let v = (Number(el.value) || 0) + (e.key === 'ArrowUp' ? step : -step);
+      if (el.min !== '') v = Math.max(Number(el.min), v);
+      if (el.max !== '') v = Math.min(Number(el.max), v);
+      el.value = String(Math.round(v * 1e9) / 1e9);
+      el.dispatchEvent(new Event('change'));
     }));
     settings.querySelectorAll('[data-pause]').forEach((b) => b.addEventListener('click', () => vscode.postMessage({ type: 'pauseHardStops', minutes: Number(b.dataset.pause) })));
     document.getElementById('openSettings').addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));

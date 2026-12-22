@@ -73,3 +73,21 @@ test('SEC-12: chat-session replay cannot pollute Object.prototype', async () => 
   assert.equal(({}).polluted2, undefined);
   assert.equal(state.customTitle, 'ok');
 });
+
+test('QA-7: one bad record does not abort the rebuild', async () => {
+  const dir = tempDir();
+  writeSession(dir, 'sess-good', [usage]);
+  fs.mkdirSync(path.join(dir, 'session-state', 'sess-dir', 'events.jsonl'), { recursive: true });
+  const ws = path.join(dir, 'vscode', 'workspaceStorage', 'h1', 'chatSessions');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'badts.json'), JSON.stringify({ sessionId: 'v2', requests: [{ requestId: 'r1', timestamp: 'not-a-date', result: { metadata: { promptTokens: 1 } } }] }));
+  fs.writeFileSync(path.join(ws, 'nul.json'), JSON.stringify({ sessionId: 'v3', requests: [{ requestId: 'r\u0000nul', timestamp: 1766400000000, result: { metadata: { promptTokens: 7 } } }] }));
+  fs.writeFileSync(path.join(ws, 'broken.json'), '{ not json');
+  const out = path.join(dir, 'history.db');
+  const stats = await buildHistory({ dbPath: path.join(dir, 'missing.db'), copilotDir: dir, outPath: out, vscodeUserDir: path.join(dir, 'vscode') });
+  assert.equal(stats.cliSessions, 1);
+  assert.equal(stats.vscodeRequests, 2);
+  assert.equal(stats.skipped, 1, 'the unparsable chat file');
+  const rows = JSON.parse(sqlite(out, '.mode json\nSELECT request_id, created_at FROM vscode_requests ORDER BY request_id;'));
+  assert.deepEqual(rows, [{ request_id: 'r1', created_at: null }, { request_id: 'rnul', created_at: '2025-12-22T10:40:00.000Z' }]);
+});

@@ -412,6 +412,23 @@ function computeStatus(summary, budget, now = new Date()) {
 }
 
 /**
+ * The budget computeStatus needs, from the extension's settings (whose key for the cycle start
+ * is billingCycleStartDay, not cycleStartDay).
+ * @param {Record<string, any>} cfg
+ * @returns {Budget}
+ */
+function toBudget(cfg) {
+  return {
+    monthlyBudget: cfg.monthlyBudget,
+    workdays: cfg.workdays,
+    cycleStartDay: cfg.billingCycleStartDay,
+    colorBy: cfg.colorBy,
+    warningAtPercent: cfg.warningAtPercent,
+    errorAtPercent: cfg.errorAtPercent,
+  };
+}
+
+/**
  * Plain-language observations about what drives the cost, for the details view.
  * @param {Details} d
  * @returns {string[]}
@@ -453,4 +470,4 @@ function insights(d) {
   return out;
 }
 
-module.exports = { SQLITE3, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+module.exports = { SQLITE3, runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
