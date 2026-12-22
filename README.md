@@ -258,13 +258,41 @@ npx copilot-meter install-hook     # install the Copilot CLI hook
 npx copilot-meter uninstall-hook   # remove it, with its state and config.env
 npx copilot-meter report           # last hour, today, last 7 days, month, forecast, last session
 npx copilot-meter report --json    # the same as JSON
+npx copilot-meter report --period week --by model      # a table of one period by one dimension
+npx copilot-meter report --since 2026-12-01 --by day   # from a date on
+npx copilot-meter doctor           # check the setup; exits with 1 when something is broken
+npx copilot-meter watch            # a live line, refreshed every 10 seconds; Ctrl-C stops
 npx copilot-meter --version
 ```
 
-`report` reads `$COPILOT_HOME/session-store.db` (default `~/.copilot`) and the budget from the hook's
-`config.env`, falling back to the defaults. It does not use the extension's `dbPath` setting or its
-imported history. The `--json` output includes the last session's summary (the start of its first
-prompt) and its working directory: remove them before sharing it.
+`report` options:
+
+| Option | Values | Default |
+|---|---|---|
+| `--period` | `today`, `week` (last 7 days), `month` (billing month), `30d`, `all` | `month` |
+| `--by` | `model`, `repo`, `effort`, `day`, `session` | `model` |
+| `--since` | `YYYY-MM-DD`: from local midnight of that day; with `--period` the later start wins | |
+| `--json` | Machine-readable output | |
+| `--verbose` | Adds session summaries (the start of the first prompt) and working directories | |
+
+Any of `--period`, `--by` or `--since` prints the table; without them `report` prints the summary.
+`month` follows `TOKEN_ALERT_CYCLE_START_DAY` from `config.env`. `--by repo` shows the GitHub
+repository of each session, `(no repository)` when there is none (its working directory with
+`--verbose`).
+
+`doctor` checks the platform, Node.js, `/usr/bin/sqlite3` and `/usr/bin/osascript`, the session
+store and its `schema_version`, whether the hook is installed, current or failing and which
+implementation (bash or Node.js) is registered, the `TOKEN_ALERT_*` lines of `config.env`, and shows
+the last five errors from the hook's `state/alerts.log`. `doctor --json` prints the same as JSON.
+
+`watch [--interval N]` prints the live session, today, the billing month and the cost of the last
+hour every N seconds (1 to 3600, default 10). In a terminal it rewrites one line; piped to a file or
+another program it prints one line per refresh.
+
+The CLI reads `$COPILOT_HOME/session-store.db` (default `~/.copilot`) read-only, and the budget from
+the hook's `config.env`, falling back to the defaults. It does not use the extension's `dbPath`
+setting or its imported history. `report --json` leaves out the last session's summary and its
+working directory unless `--verbose` is given: check `--verbose` output before sharing it.
 
 ## Privacy
 
