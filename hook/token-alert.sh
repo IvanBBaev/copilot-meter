@@ -92,6 +92,7 @@ fi
 # created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"), so bounds are built the same way.
 # Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
 shift_days=$(( CYCLE_DAY - 1 ))
+# Keep nano-credit precision through hard-stop comparisons and round only for display.
 read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano effort < <(
   sqlite3 -separator ' ' -readonly "file:$DB?mode=ro" "
     WITH b AS (
@@ -99,9 +100,9 @@ read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano effort 
              strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
     )
     SELECT
-      printf('%.2f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9),
-      printf('%.2f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
-      printf('%.2f', COALESCE((SELECT SUM(total_nano_aiu) FROM assistant_usage_events WHERE session_id = '$session_id'), 0) / 1e9),
+      printf('%.9f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9),
+      printf('%.9f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
+      printf('%.9f', COALESCE((SELECT SUM(total_nano_aiu) FROM assistant_usage_events WHERE session_id = '$session_id'), 0) / 1e9),
       (SELECT COUNT(*) FROM assistant_usage_events WHERE session_id = '$session_id'),
       COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(e.total_nano_aiu), 0),
@@ -200,7 +201,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   logline "hard stop asked: $reason $spent"
   answer=$(osascript -e "display dialog \"$(as_escape "$reason")\" & return & return & \"$(as_escape "$spent")\" & return & return & \"$(as_escape "$again") No answer in $HARD_ASK_TIMEOUT seconds stops Copilot.\" with title \"Copilot Spend Guard: hard stop\" buttons {\"Stop\", \"Continue all sessions\", \"Continue this session\"} default button \"Stop\" with icon caution giving up after $HARD_ASK_TIMEOUT" 2>/dev/null)
   # With no repeat step the override never expires: use a threshold no usage will reach.
-  step() { awk -v a="$1" -v r="$HARD_REPEAT" 'BEGIN { if (r > 0) printf "%.2f", a + r; else print "999999999999" }'; }
+  step() { awk -v a="$1" -v r="$HARD_REPEAT" 'BEGIN { if (r > 0) printf "%.9f", a + r; else print "999999999999" }'; }
   case "$answer" in
     *"Continue this session"*)
       step "$sess_cr" > "$allow_file"

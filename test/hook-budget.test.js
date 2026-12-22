@@ -30,11 +30,39 @@ function fixture(t, nanoCredits, monthly, workdays) {
     TOKEN_ALERT_MONTHLY_BUDGET: monthly, TOKEN_ALERT_WORKDAYS: workdays,
   };
   return {
+    /** @param {string} scope */
+    checkStop(scope, resume = false) {
+      const answer = resume ? 'Continue this session' : 'Stop';
+      fs.writeFileSync(path.join(dir, 'osascript'), `#!/bin/sh\necho "${answer}"\n`, { mode: 0o755 });
+      return execFileSync('bash', [hook, 'preToolUse'], {
+        env: {
+          ...env, PATH: dir + ':' + env.PATH, TOKEN_ALERT_HARD_STOP: '1', TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: '1',
+          [`TOKEN_ALERT_HARD_STOP_${scope}`]: '1',
+        },
+        input: JSON.stringify({ sessionId: 'sample' }), encoding: 'utf8',
+      });
+    },
+    sessionOverride: path.join(dir, 'state', 'allow-sample'),
     /** @param {string} event */
     run: (event) => execFileSync('bash', [hook, event], { env, input: '{}', encoding: 'utf8' }),
     log: path.join(dir, 'state', 'alerts.log'),
   };
 }
+
+for (const scope of ['SESSION', 'DAY', 'MONTH']) {
+  test(`${scope} hard stop waits for the full credit`, options, (t) => {
+    const below = fixture(t, 999999999, '1', '1');
+    assert.equal(below.checkStop(scope), '');
+    const exact = fixture(t, 1000000000, '1', '1');
+    assert.equal(JSON.parse(exact.checkStop(scope)).permissionDecision, 'deny');
+  });
+}
+
+test('continuing keeps the fractional spend in the next session limit', options, (t) => {
+  const hook = fixture(t, 1000000001, '1', '1');
+  assert.equal(hook.checkStop('SESSION', true), '');
+  assert.equal(fs.readFileSync(hook.sessionOverride, 'utf8').trim(), '2.000000001');
+});
 
 test('the daily budget can be less than one credit', options, (t) => {
   const hook = fixture(t, 50000000, '1', '20');
