@@ -90,3 +90,16 @@ test('unidentified sessions with matching filenames stay independent across work
   f.createStore();
   assert.equal((await getDetails(f.dbPath, 'all', f.outPath)).vscode.totals.sessions, 2);
 });
+
+test('embedded null characters do not break a rebuild or truncate the rest of a title', async (t) => {
+  const f = fixture(t);
+  const requests = ['first', 'second'].map((requestId) => ({
+    requestId, result: { metadata: { promptTokens: 7 } },
+  }));
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({
+    sessionId: 'one', customTitle: "What's\0next?\0", requests,
+  }));
+  assert.equal((await f.rebuild()).vscodeRequests, 2);
+  const rows = await runQuery(f.outPath, 'SELECT DISTINCT title FROM vscode_requests');
+  assert.deepEqual(rows, [{ title: "What's\uFFFDnext?\uFFFD" }]);
+});

@@ -44,7 +44,8 @@ function sql(v) {
   if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) return 'NULL';
   if (typeof v === 'number') return String(v);
   if (typeof v === 'boolean') return v ? '1' : '0';
-  return `'${String(v).replace(/'/g, "''")}'`;
+  // The sqlite3 shell treats NUL as the end of the SQL input line.
+  return `'${String(v).replace(/\0/g, '\uFFFD').replace(/'/g, "''")}'`;
 }
 
 /**
