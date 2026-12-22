@@ -39,6 +39,7 @@ jobs:
       - name: Package the extension
         run: |
           npm install --no-save @vscode/vsce ovsx
+          mkdir -p dist
           npx vsce package --target darwin-arm64 --out dist/
           npx vsce package --target darwin-x64 --out dist/
 
