@@ -31,8 +31,8 @@ function fixture(t, nanoCredits, monthly, workdays) {
   };
   return {
     /** @param {string} scope */
-    checkStop(scope, resume = false) {
-      const answer = resume ? 'Continue this session' : 'Stop';
+    checkStop(scope, resume = false, allSessions = false) {
+      const answer = allSessions ? 'Continue all sessions' : resume ? 'Continue this session' : 'Stop';
       fs.writeFileSync(path.join(dir, 'osascript'), `#!/bin/sh\necho "${answer}"\n`, { mode: 0o755 });
       return execFileSync('bash', [hook, 'preToolUse'], {
         env: {
@@ -114,4 +114,30 @@ test('hook settings retain fractional repeat credits as decimal numbers', () => 
   assert.equal(repeat(1000, 0.01), '100000');
   assert.equal(repeat(0, 1), '0');
   assert.equal(repeat(1, 0), '0');
+});
+
+test('monthly warning state follows the full cycle start date', options, (t) => {
+  const hook = fixture(t, 500000000, '1', '1');
+  const config = path.join(path.dirname(hook.dbPath), 'config.env');
+  // At least two of these cycles always start in the same calendar month.
+  for (const day of [2, 3, 4, 4]) {
+    fs.writeFileSync(config, `TOKEN_ALERT_CYCLE_START_DAY=${day}\nTOKEN_ALERT_THROTTLE_SEC=0\n`);
+    hook.run('postToolUse');
+  }
+  const alerts = fs.readFileSync(hook.log, 'utf8').match(/month 50% reached/g);
+  assert.equal(alerts?.length, 3);
+});
+
+test('a continuation for all sessions is scoped to the configured cycle', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  const root = path.dirname(hook.dbPath);
+  const config = path.join(root, 'config.env');
+  const cache = path.join(root, 'state', 'hard-sample');
+  fs.writeFileSync(config, 'TOKEN_ALERT_CYCLE_START_DAY=2\n');
+  assert.equal(hook.checkStop('MONTH', false, true), '');
+  fs.unlinkSync(cache);
+  assert.equal(hook.checkStop('MONTH'), '');
+  fs.unlinkSync(cache);
+  fs.writeFileSync(config, 'TOKEN_ALERT_CYCLE_START_DAY=3\n');
+  assert.equal(JSON.parse(hook.checkStop('MONTH')).permissionDecision, 'deny');
 });

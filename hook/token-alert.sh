@@ -93,7 +93,7 @@ fi
 # Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
 shift_days=$(( CYCLE_DAY - 1 ))
 # Keep nano-credit precision through hard-stop comparisons and round only for display.
-read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano effort < <(
+read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano cycle_key effort < <(
   sqlite3 -separator ' ' -readonly "file:$DB?mode=ro" "
     WITH b AS (
       SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
@@ -107,6 +107,7 @@ read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano effort 
       COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(e.total_nano_aiu), 0),
       COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0),
+      (SELECT date(m, 'localtime') FROM b),
       COALESCE((SELECT NULLIF(reasoning_effort, '') FROM assistant_usage_events
                 WHERE session_id = '$session_id' ORDER BY created_at DESC, id DESC LIMIT 1), '-')
     FROM assistant_usage_events e, b
@@ -124,7 +125,6 @@ if [ "$EVENT" = "preToolUse" ]; then
   cache="$STATE_DIR/hard-${session_id:-none}"
   allow_file="$STATE_DIR/allow-${session_id:-none}"
   all_file="$STATE_DIR/allow-all"
-  cycle_key=$(date -v-"${shift_days}"d +%Y-%m)
 
   reason=""
   if reached "$sess_cr" "$HARD_SESSION"; then
@@ -234,7 +234,6 @@ read -r day_budget month_pct day_pct < <(
 )
 
 # Linear projection of this billing month's spend to its end.
-cycle_key=$(date -v-"${shift_days}"d +%Y-%m)
 dom=$(( $(date +%-d) - shift_days ))
 dim=$(date -v-"${shift_days}"d -v+1m -v1d -v-1d +%-d 2>/dev/null || echo 30)
 (( dom < 1 )) && dom=$(( dom + dim ))
