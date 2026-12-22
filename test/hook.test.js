@@ -228,7 +228,7 @@ test('HOOK-4: a sub-agent waiting on its session\'s dialog gets that answer', as
   h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
   h.run('subagentStart', { sessionId: SESSION, agentId: AGENT });
   const asker = h.start('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW, STUB_SLEEP: '2' });
-  await new Promise((r) => setTimeout(r, 700));
+  await h.dialogOpen();
   const waiter = h.run('preToolUse', { sessionId: AGENT }, { STUB_ANSWER: STOP });
   const a = await asker.done;
   assert.equal(a.stdout, '');
@@ -241,7 +241,7 @@ test('HOOK-5: SIGTERM during the dialog counts as Stop and releases the lock', a
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   const run = h.start('preToolUse', { sessionId: SESSION }, { STUB_SLEEP: '20' });
-  await new Promise((r) => setTimeout(r, 1000));
+  await h.dialogOpen();
   run.child.kill('SIGTERM');
   const started = Date.now();
   const r = await run.done;

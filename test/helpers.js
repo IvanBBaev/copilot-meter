@@ -10,7 +10,8 @@ const ROOT = path.join(__dirname, '..');
 /** A fresh temp directory, removed when the process exits. */
 function tempDir(prefix = 'spend-guard-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+  // The hook's detached popups can still write here while the directory is removed (ENOTEMPTY).
+  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -98,6 +99,14 @@ case "$*" in *"display dialog"*) sleep "\${STUB_SLEEP:-0}"; printf '%s\\n' "\${S
     dialogs() {
       if (!fs.existsSync(calls)) return 0;
       return fs.readFileSync(calls, 'utf8').split('---').filter((c) => c.includes('display dialog')).length;
+    },
+    /** Resolves when a dialog is open; a fixed delay is too short on a busy machine. */
+    async dialogOpen(timeoutMs = 15000) {
+      const end = Date.now() + timeoutMs;
+      while (h.dialogs() === 0) {
+        if (Date.now() > end) throw new Error('The hook opened no dialog');
+        await new Promise((r) => setTimeout(r, 25));
+      }
     },
     osascriptCalls() {
       return fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '';
