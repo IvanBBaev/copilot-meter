@@ -74,6 +74,15 @@ git clone https://github.com/IvanBBaev/copilot-meter.git
 cd copilot-meter && node bin/cli.js install-hook
 ```
 
+The hook comes in two implementations that behave the same and share their settings and state, so
+you can switch between them at any time. `install-hook` installs the **Node.js** version and records
+the absolute path of the `node` that ran it (Copilot CLI may not have `node` on its `PATH`); it uses
+the built-in `node:sqlite` on Node.js 22.13 or later and `/usr/bin/sqlite3` on older versions.
+`install-hook --bash` installs the **bash** version, which needs no Node.js; the extension's
+**Install / update Copilot CLI hook** command installs it too, but keeps a Node.js install as it is.
+Both scripts are always copied: if the recorded `node` disappears (for example after removing an nvm
+version), the hook falls back to the bash version and the extension asks you to install it again.
+
 The extension writes the hook's settings to `~/.copilot/hooks/token-alert/config.env` when it starts
 and whenever a setting changes, but only if the hook is installed. If you install the hook after the
 extension, reload the VS Code window (or change any setting) once. Without the extension the hook

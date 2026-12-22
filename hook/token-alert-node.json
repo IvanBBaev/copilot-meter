@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      { "type": "command", "bash": "if [ -x @NODE@ ]; then exec @NODE@ \"$COPILOT_HOOK_DIR/token-alert/token-alert.js\" preToolUse; else exec \"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" preToolUse; fi", "timeoutSec": 120 }
+    ],
+    "postToolUse": [
+      { "type": "command", "bash": "if [ -x @NODE@ ]; then exec @NODE@ \"$COPILOT_HOOK_DIR/token-alert/token-alert.js\" postToolUse; else exec \"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" postToolUse; fi", "timeoutSec": 10 }
+    ],
+    "agentStop": [
+      { "type": "command", "bash": "if [ -x @NODE@ ]; then exec @NODE@ \"$COPILOT_HOOK_DIR/token-alert/token-alert.js\" agentStop; else exec \"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" agentStop; fi", "timeoutSec": 10 }
+    ],
+    "sessionEnd": [
+      { "type": "command", "bash": "if [ -x @NODE@ ]; then exec @NODE@ \"$COPILOT_HOOK_DIR/token-alert/token-alert.js\" sessionEnd; else exec \"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" sessionEnd; fi", "timeoutSec": 10 }
+    ],
+    "subagentStart": [
+      { "type": "command", "bash": "if [ -x @NODE@ ]; then exec @NODE@ \"$COPILOT_HOOK_DIR/token-alert/token-alert.js\" subagentStart; else exec \"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" subagentStart; fi", "timeoutSec": 10 }
+    ],
+    "subagentStop": [
+      { "type": "command", "bash": "if [ -x @NODE@ ]; then exec @NODE@ \"$COPILOT_HOOK_DIR/token-alert/token-alert.js\" subagentStop; else exec \"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" subagentStop; fi", "timeoutSec": 10 }
+    ],
+    "userPromptSubmitted": [
+      { "type": "command", "bash": "if [ -x @NODE@ ]; then exec @NODE@ \"$COPILOT_HOOK_DIR/token-alert/token-alert.js\" userPromptSubmitted; else exec \"$COPILOT_HOOK_DIR/token-alert/token-alert.sh\" userPromptSubmitted; fi", "timeoutSec": 10 }
+    ]
+  }
+}

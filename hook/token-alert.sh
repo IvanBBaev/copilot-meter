@@ -4,6 +4,8 @@
 # Warnings never add context for the model (that would cost tokens). Blocking tool calls
 # is opt-in ("hard stops") and only happens on preToolUse.
 #
+# token-alert.js next to it is the Node.js implementation of the same hook; keep the two in step.
+#
 # Usage:
 #   token-alert.sh <event>   (from the hook, event JSON on stdin) where <event> is one of
 #                            preToolUse postToolUse agentStop sessionEnd
@@ -20,7 +22,7 @@
 
 set -u
 
-HOOK_VERSION=3
+HOOK_VERSION=4
 
 # Fixed system paths: a repository-controlled PATH entry must not answer for sqlite3 or osascript.
 # COPILOT_METER_TEST_BIN lets the test suite put stubs (osascript) first.
@@ -149,6 +151,10 @@ case "$EVENT" in
     # Prompts that sub-agents receive carry an agentId and do not count.
     [ -z "$agent_field" ] && [[ "$raw_id" =~ $ID_RE ]] && rm -f "$STATE_DIR/stopped-$raw_id" "$STATE_DIR/hard-$raw_id"
     exit 0
+    ;;
+  postToolUse|agentStop)
+    # Nothing to show or enforce: no usage query (HOOK-8).
+    [ "$POPUPS" = 0 ] && [ "$MAX_EFFORT_NOTICE" = 0 ] && [ "$HARD_STOP" = 0 ] && exit 0
     ;;
 esac
 

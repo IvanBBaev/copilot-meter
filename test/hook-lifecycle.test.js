@@ -226,3 +226,192 @@ test('pause file: shared value, resume to 0, missing file is null', () => {
   fs.writeFileSync(file, 'junk');
   assert.equal(lifecycle.readPause(file), 0);
 });
+
+// --- The Node.js implementation ------------------------------------------------------------
+
+const BUNDLED_NODE_SCRIPT = fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.js'), 'utf8');
+const installNode = (/** @type {string} */ home, nodePath = process.execPath) =>
+  lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin', requiredBins: [], impl: 'node', nodePath });
+const darwinOnly = { skip: process.platform === 'darwin' ? false : 'the token-alert hook runs on macOS only' };
+
+/**
+ * Runs the command Copilot CLI would run for `event`, from the installed registration, with bash.
+ * @param {ReturnType<typeof hookHome>} h @param {string} event @param {object} payload @param {Record<string, string>} [env]
+ */
+function runRegistered(h, event, payload, env = {}) {
+  const reg = JSON.parse(fs.readFileSync(lifecycle.hookPaths(h.home).json, 'utf8'));
+  const cmd = reg.hooks[event][0].bash;
+  const r = spawnSync('/bin/bash', ['-c', cmd], {
+    input: JSON.stringify(payload), encoding: 'utf8', timeout: 60000,
+    env: { ...h.env(env), COPILOT_HOOK_DIR: lifecycle.hookPaths(h.home).hooksDir },
+  });
+  return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr };
+}
+
+test('both hook scripts declare the same version', () => {
+  assert.equal(lifecycle.scriptVersion(BUNDLED_NODE_SCRIPT), BUNDLED_VERSION);
+  assert.equal(BUNDLED_VERSION, 4);
+});
+
+test('install --node: both scripts, a registration that records the absolute node, status ok', () => {
+  const home = tempDir();
+  const r = installNode(home);
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.impl, 'node');
+  assert.match(r.message, /Node\.js hook, run with /);
+  const p = lifecycle.hookPaths(home);
+  assert.equal(fs.readFileSync(p.nodeScript, 'utf8'), BUNDLED_NODE_SCRIPT);
+  assert.equal(fs.readFileSync(p.script, 'utf8'), BUNDLED_SCRIPT, 'the bash script is the fallback');
+  const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
+  assert.deepEqual(Object.keys(reg.hooks), Object.keys(JSON.parse(fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.json'), 'utf8')).hooks));
+  for (const [event, [h]] of Object.entries(reg.hooks)) {
+    assert.ok(h.bash.includes(`exec ${lifecycle.shellQuote(process.execPath)} "$COPILOT_HOOK_DIR/token-alert/token-alert.js" ${event};`), h.bash);
+  }
+  const s = status(home);
+  assert.equal(s.state, 'ok', s.reason);
+  assert.equal(s.impl, 'node');
+  assert.equal(s.nodePath, process.execPath);
+  assert.equal(s.installedVersion, BUNDLED_VERSION);
+});
+
+test('the registered Node.js command runs the hook; SIGTERM reaches node (exec)', { ...darwinOnly }, async () => {
+  const h = hookHome({ impl: 'node' });
+  assert.equal(installNode(h.home).ok, true);
+  h.addUsage('sess-reg-1', 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  const r = runRegistered(h, 'preToolUse', { sessionId: 'sess-reg-1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).permissionDecision, 'deny');
+
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  fs.rmSync(path.join(h.state, 'hard-sess-reg-1'));
+  const reg = JSON.parse(fs.readFileSync(lifecycle.hookPaths(h.home).json, 'utf8'));
+  const { spawn } = require('child_process');
+  const child = spawn('/bin/bash', ['-c', reg.hooks.preToolUse[0].bash], {
+    env: { ...h.env({ STUB_SLEEP: '20' }), COPILOT_HOOK_DIR: lifecycle.hookPaths(h.home).hooksDir },
+  });
+  let out = '';
+  child.stdout.on('data', (c) => { out += c; });
+  child.stdin.end(JSON.stringify({ sessionId: 'sess-reg-1' }));
+  await new Promise((res) => setTimeout(res, 1500));
+  child.kill('SIGTERM');
+  await new Promise((res) => child.on('close', res));
+  assert.match(out, /The user chose Stop/);
+  assert.equal(fs.existsSync(path.join(h.state, 'ask-day.lock')), false);
+});
+
+test('a node binary that is gone: the registration falls back to bash, status says reinstall, keep installs bash', { ...darwinOnly }, () => {
+  const h = hookHome({ impl: 'node' });
+  const dir = tempDir();
+  const fake = path.join(dir, 'node');
+  fs.symlinkSync(process.execPath, fake);
+  assert.equal(installNode(h.home, fake).ok, true);
+  assert.equal(status(h.home).state, 'ok');
+  fs.rmSync(fake);
+  const s = status(h.home);
+  assert.equal(s.state, 'outdated');
+  assert.match(s.reason, /is gone, so the hook runs its bash version/);
+
+  h.addUsage('sess-gone-1', 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  const r = runRegistered(h, 'preToolUse', { sessionId: 'sess-gone-1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).permissionDecision, 'deny', 'the bash fallback enforces the limit');
+
+  const keep = lifecycle.installHook({ root: ROOT, copilotHome: h.home, platform: 'darwin', requiredBins: [] });
+  assert.equal(keep.impl, 'bash');
+  assert.equal(status(h.home).state, 'ok');
+  assert.equal(status(h.home).impl, 'bash');
+});
+
+test('keep (the extension\'s update) keeps a working Node.js install', () => {
+  const home = tempDir();
+  installNode(home);
+  const p = lifecycle.hookPaths(home);
+  fs.writeFileSync(p.nodeScript, BUNDLED_NODE_SCRIPT.replace(/^const HOOK_VERSION = \d+;$/m, 'const HOOK_VERSION = 3;'));
+  assert.equal(status(home).state, 'outdated');
+  assert.match(status(home).reason, /version 3; this extension ships version/);
+  const r = install(home);
+  assert.equal(r.impl, 'node');
+  assert.equal(status(home).state, 'ok');
+  assert.equal(status(home).nodePath, process.execPath);
+});
+
+test('switching between bash and Node.js keeps state/ and config.env', () => {
+  const home = tempDir();
+  install(home);
+  const p = lifecycle.hookPaths(home);
+  fs.mkdirSync(p.state, { recursive: true });
+  fs.writeFileSync(path.join(p.state, 'stopped-sess-1'), '');
+  fs.writeFileSync(p.config, 'TOKEN_ALERT_HARD_STOP=1\n');
+  assert.equal(installNode(home).ok, true);
+  assert.equal(status(home).impl, 'node');
+  assert.ok(fs.existsSync(path.join(p.state, 'stopped-sess-1')));
+  assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin', requiredBins: [], impl: 'bash' }).impl, 'bash');
+  assert.equal(status(home).impl, 'bash');
+  assert.equal(status(home).state, 'ok');
+  assert.ok(fs.existsSync(path.join(p.state, 'stopped-sess-1')));
+  assert.equal(fs.readFileSync(p.config, 'utf8'), 'TOKEN_ALERT_HARD_STOP=1\n');
+});
+
+test('status of the Node.js hook: modified script, newer script, changed registration, broken bash fallback', () => {
+  const home = tempDir();
+  installNode(home);
+  const p = lifecycle.hookPaths(home);
+  fs.writeFileSync(p.nodeScript, `${BUNDLED_NODE_SCRIPT}\n// local edit\n`);
+  assert.match(status(home).reason, /differs/);
+  fs.writeFileSync(p.nodeScript, BUNDLED_NODE_SCRIPT.replace(/^const HOOK_VERSION = \d+;$/m, `const HOOK_VERSION = ${BUNDLED_VERSION + 1};`));
+  assert.equal(status(home).state, 'newer');
+  installNode(home);
+  const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
+  delete reg.hooks.subagentStart;
+  fs.writeFileSync(p.json, JSON.stringify(reg));
+  assert.match(status(home).reason, /registration/);
+  installNode(home);
+  fs.writeFileSync(p.script, `${BUNDLED_SCRIPT}\n# edit\n`, { mode: 0o755 });
+  assert.match(status(home).reason, /bash fallback/);
+  installNode(home);
+  fs.rmSync(p.nodeScript);
+  assert.equal(status(home).state, 'missing');
+});
+
+test('install --node quotes a node path with spaces and quotes, and refuses Node.js before 18', { ...darwinOnly }, () => {
+  const h = hookHome({ impl: 'node' });
+  const dir = path.join(tempDir(), "it's a dir");
+  fs.mkdirSync(dir);
+  const odd = path.join(dir, 'node');
+  fs.symlinkSync(process.execPath, odd);
+  assert.equal(installNode(h.home, odd).ok, true);
+  assert.equal(status(h.home).nodePath, odd);
+  assert.equal(status(h.home).state, 'ok');
+  h.addUsage('sess-q-1', 5);
+  const r = runRegistered(h, 'postToolUse', { sessionId: 'sess-q-1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(h.state, 'last-ok')), 'the Node.js hook ran');
+
+  const old = path.join(dir, 'node16');
+  fs.writeFileSync(old, '#!/bin/bash\necho 16.20.2\n', { mode: 0o755 });
+  const refused = installNode(tempDir(), old);
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /needs Node\.js 18 or later.*version 16/);
+  assert.equal(installNode(tempDir(), 'node').ok, false, 'a bare name is not recorded');
+});
+
+test('CLI: install-hook installs the Node.js hook, --bash the bash one', () => {
+  const home = tempDir();
+  const env = { ...process.env, COPILOT_HOME: home };
+  const cli = path.join(ROOT, 'bin', 'cli.js');
+  const n = spawnSync(process.execPath, [cli, 'install-hook'], { env, encoding: 'utf8' });
+  assert.equal(n.status, 0, n.stderr);
+  assert.match(n.stdout, /Node\.js hook, run with /);
+  assert.equal(status(home).impl, 'node');
+  assert.equal(status(home).nodePath, process.execPath);
+  const b = spawnSync(process.execPath, [cli, 'install-hook', '--bash'], { env, encoding: 'utf8' });
+  assert.equal(b.status, 0, b.stderr);
+  assert.match(b.stdout, /bash hook/);
+  assert.equal(status(home).impl, 'bash');
+  assert.equal(status(home).state, 'ok');
+  const bad = spawnSync(process.execPath, [cli, 'install-hook', '--python'], { env, encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /Unknown option/);
+});

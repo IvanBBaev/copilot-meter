@@ -63,6 +63,8 @@
     "bin/",
     "hook/token-alert.sh",
     "hook/token-alert.json",
+    "hook/token-alert.js",
+    "hook/token-alert-node.json",
     "usage.js",
     "history.js",
     "settings.js",
@@ -433,7 +435,7 @@
   },
   "scripts": {
     "package": "bash scripts/package.sh",
-    "check": "node --check extension.js && node --check format.js && node --check status.js && node --check hook-state.js && node --check view.js && node --check usage.js && node --check history.js && node --check settings.js && node --check hook-lifecycle.js && node --check owner-lock.js && node --check bin/cli.js && bash -n hook/token-alert.sh",
+    "check": "node --check extension.js && node --check format.js && node --check status.js && node --check hook-state.js && node --check view.js && node --check usage.js && node --check history.js && node --check settings.js && node --check hook-lifecycle.js && node --check owner-lock.js && node --check bin/cli.js && node --check hook/token-alert.js && bash -n hook/token-alert.sh",
     "sync-settings": "node scripts/sync-settings.js",
     "install-hook": "bash scripts/install-hook.sh",
     "vsce:package": "vsce package --target darwin-arm64 && vsce package --target darwin-x64",

@@ -10,10 +10,18 @@ dates are those of the first commit.
 ### Added
 
 - `SECURITY.md`, `CONTRIBUTING.md`, issue templates and Dependabot configuration.
+- A Node.js implementation of the Copilot CLI hook (`hook/token-alert.js`) with the same behaviour,
+  settings and state files as the bash one. `copilot-meter install-hook` now installs it, run with
+  the absolute path of the current `node` and falling back to the bash script if that binary is
+  removed; `install-hook --bash` installs the bash hook. It reads usage with `node:sqlite` (Node.js
+  22.13+, bound parameters) or `/usr/bin/sqlite3 -safe -readonly`. The extension keeps installing
+  the bash hook, but its update keeps an existing Node.js install. Hook version 4.
 
 ### Changed
 
 - Extension: the hard-stop lamp shows limits lifted by "Allow" ("allowed until $X") and a session held by Stop; the hover follows `warnContextTokens`; `defaultDetailsPeriod`, `importHistory` (off deletes history.db) and `dbPath` changes apply at once; a failed refresh keeps the last amount and logs to the "Copilot Spend Guard" output channel; the details view updates in place, has a stricter CSP, empty and error states and screen-reader labels; status and view logic moved to testable modules.
+- The hook skips the usage query on `postToolUse` and `agentStop` when popups, the max-effort notice
+  and hard stops are all off.
 - README rewritten for new users: requirements, install, what "budget" means, the status bar
   colours and lamps as they behave, hard stops, privacy, settings, command line and uninstall.
 - Landing page: install links point at GitHub Releases until the Marketplace and npm listings
