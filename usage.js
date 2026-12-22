@@ -342,9 +342,15 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.total_nano_aiu) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
         SUM(e.output_tokens) AS outputTokens, COUNT(DISTINCT e.session_id) AS sessions
       FROM ${E} GROUP BY day ORDER BY day DESC LIMIT 3700`),
-    q(`WITH ${P} SELECT strftime('%Y-W%W', e.created_at, 'localtime') AS week, MIN(date(e.created_at, 'localtime')) AS fromDay,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
-      FROM ${E} GROUP BY week ORDER BY week DESC LIMIT 520`),
+    q(`WITH ${P}, dated AS (
+        SELECT date(e.created_at, 'localtime') AS day, e.total_nano_aiu AS cost FROM ${E}
+      ), weeks AS (
+        -- The Thursday determines the ISO week-year, even on SQLite versions without %G and %V.
+        SELECT day, cost, date(day, '-3 days', 'weekday 4') AS thursday FROM dated
+      )
+      SELECT strftime('%Y-W', thursday) || printf('%02d', 1 + (strftime('%j', thursday) - 1) / 7) AS week,
+        MIN(day) AS fromDay, COUNT(*) AS calls, SUM(cost) ${CR} AS credits
+      FROM weeks GROUP BY week ORDER BY week DESC LIMIT 520`),
     q(`WITH ${P} SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
       FROM session_files f, p WHERE replace(f.first_seen_at, ' ', 'T') >= p.s GROUP BY tool ORDER BY files DESC`),
     q(`WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count

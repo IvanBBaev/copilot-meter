@@ -255,3 +255,20 @@ test('output speed uses matching token and elapsed-time measurements', async (t)
   execFileSync('sqlite3', [f.dbPath, 'DELETE FROM assistant_usage_events WHERE id <= 2']);
   assert.equal((await getDetails(f.dbPath, 'all', f.outPath)).totals.outputTokensPerSec, null);
 });
+
+test('Monday-based weeks stay together across both ISO year boundaries', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    WITH dates(day) AS (VALUES ('2024-12-30'), ('2025-01-01'), ('2026-12-31'), ('2027-01-03'), ('2027-01-04'))
+    INSERT INTO assistant_usage_events (session_id, created_at, total_nano_aiu)
+    SELECT 'sample', strftime('%Y-%m-%dT%H:%M:%SZ', day || ' 12:00:00', 'utc'), 500000000 FROM dates;
+  ` });
+  const { weekly } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.deepEqual(weekly, [
+    { week: '2027-W01', fromDay: '2027-01-04', calls: 1, credits: 0.5 },
+    { week: '2026-W53', fromDay: '2026-12-31', calls: 2, credits: 1 },
+    { week: '2025-W01', fromDay: '2024-12-30', calls: 2, credits: 1 },
+  ]);
+});
