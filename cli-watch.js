@@ -8,10 +8,10 @@
  */
 
 const fs = require('fs');
-const { getSummary, computeStatus } = require('./usage');
+const { computeStatus } = require('./usage');
 const { isLive } = require('./status');
 const { usd, int } = require('./format');
-const { parseOptions, readHookConfig, budgetFrom, clip } = require('./cli-report');
+const { parseOptions, readHookConfig, budgetFrom, budgetSummary, clip } = require('./cli-report');
 
 /** @typedef {import('./usage').Summary} Summary */
 /** @typedef {import('./cli-report').CliBudget} CliBudget */
@@ -105,8 +105,9 @@ function runWatch(args, ctx) {
       busy = true;
       try {
         // config.env is re-read so a budget changed in VS Code shows on the next line.
-        const budget = budgetFrom(readHookConfig(ctx.configFile).values);
-        const summary = await getSummary(ctx.db, '', { cycleStartDay: budget.cycleStartDay });
+        const { values } = readHookConfig(ctx.configFile);
+        const budget = budgetFrom(values);
+        const summary = await budgetSummary(ctx.db, values, budget);
         if (!stopped) show(watchLine(summary, budget));
       } catch (e) {
         if (!stopped) show(`${clock(new Date())}  error: ${clip(e instanceof Error ? e.message : String(e), 200)}`);

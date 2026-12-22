@@ -427,3 +427,16 @@ test('watch validates --interval and needs the store', () => {
   fs.rmSync(h.db);
   assert.equal(h.run('watch').status, 1);
 });
+
+test('the summary and watch add the VS Code Chat cost that the extension left in config.env', () => {
+  const h = populated();
+  const d = new Date();
+  const date = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+  h.config(`TOKEN_ALERT_CHAT_MONTH=55\nTOKEN_ALERT_CHAT_DAY=20\nTOKEN_ALERT_CHAT_DATE=${date}\n`);
+  const r = h.run('report');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /This month\s+\$1\.00/);
+  assert.match(r.stdout, /include VS Code Chat, as VS Code last reported it: \$0\.20 today, \$0\.55 this month/);
+  assert.equal(h.json('report', '--json').summary.monthCredits, 100);
+  assert.deepEqual(readHookConfig(path.join(h.hookDir, 'config.env')).unknownKeys, []);
+});

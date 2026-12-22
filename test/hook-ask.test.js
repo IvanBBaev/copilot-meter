@@ -1,0 +1,75 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { tempDir } = require('./helpers');
+const ask = require('../hook-ask');
+
+const NOW = 1_800_000_000_000;
+const SEC = NOW / 1000;
+const ID = 'abcdef0123456789-1';
+
+function setup() {
+  const dir = tempDir();
+  const stateDir = path.join(dir, 'token-alert', 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const put = (/** @type {Record<string, any>} */ over = {}, id = ID) => fs.writeFileSync(path.join(stateDir, `vscode-ask-${id}.json`), JSON.stringify({ id, at: SEC, expires: SEC + 60, text: 'Limit reached', allow: 'Allow $20 more', ...over }));
+  const answer = (id = ID) => JSON.parse(fs.readFileSync(path.join(stateDir, `vscode-answer-${id}.json`), 'utf8'));
+  return { dir, stateDir, alertDir: path.join(dir, 'alerts'), put, answer };
+}
+
+test('hard-stop question: one window asks, the focused one first', () => {
+  const s = setup();
+  s.put();
+  const [a, b, c] = [new ask.AskWatcher(), new ask.AskWatcher(), new ask.AskWatcher()];
+  const poll = (/** @type {any} */ w, /** @type {boolean} */ focused, ms = 0) => w.poll({ stateDir: s.stateDir, alertDir: s.alertDir, focused, now: NOW + ms }).map((/** @type {any} */ x) => x.id);
+  assert.deepEqual(poll(a, false), [], 'an unfocused window waits');
+  assert.deepEqual(poll(b, true), [ID]);
+  assert.deepEqual(poll(b, true, 2000), [], 'once');
+  assert.deepEqual(poll(a, false, 6000), [], 'another window has it');
+  s.put({}, 'second-question-01');
+  assert.deepEqual(poll(c, false, 6000), []);
+  assert.deepEqual(poll(c, false, 10000), ['second-question-01'], 'no window is focused: ask after four seconds');
+});
+
+test('hard-stop question: the answer is written once, whole, and only while the question is open', () => {
+  const s = setup();
+  s.put();
+  assert.equal(ask.answerAsk(s.stateDir, ID, 'allow', NOW), true);
+  assert.deepEqual(s.answer(), { id: ID, answer: 'allow' });
+  assert.equal(ask.answerAsk(s.stateDir, ID, 'stop', NOW), false, 'already answered');
+  assert.deepEqual(s.answer(), { id: ID, answer: 'allow' });
+  assert.deepEqual(ask.openAsks(s.stateDir, NOW), []);
+  s.put({}, 'second-question-01');
+  assert.equal(ask.answerAsk(s.stateDir, 'second-question-01', 'allow', NOW + 61000), false, 'expired');
+  assert.equal(ask.answerAsk(s.stateDir, '../../etc/passwd-0000', 'allow', NOW), false);
+  assert.deepEqual(fs.readdirSync(s.stateDir).sort(), [`vscode-answer-${ID}.json`, `vscode-ask-${ID}.json`, 'vscode-ask-second-question-01.json'], 'no temp files left');
+});
+
+test('hard-stop question: malformed questions are ignored, texts are plain', () => {
+  const s = setup();
+  for (const bad of [{ id: 'other-question-001' }, { text: 1 }, { text: ' ' }, { allow: '' }, { allow: 'Stop' }, { at: SEC + 120 }, { expires: SEC }, { expires: SEC + 3600 }, { expires: '9' }, { text: 'x'.repeat(5000) }]) {
+    s.put(bad);
+    assert.equal(ask.readAsk(s.stateDir, ID, NOW), null, JSON.stringify(bad).slice(0, 50));
+  }
+  s.put({ text: 'a\n[b](command:x)\x1b', allow: 'Allow\nmore' });
+  const a = ask.readAsk(s.stateDir, ID, NOW);
+  assert.deepEqual([a?.text, a?.allow], ['a [b] (command:x)', 'Allow more']);
+});
+
+test('heartbeat: every ten seconds, and only next to an installed hook', () => {
+  const s = setup();
+  const w = new ask.AskWatcher();
+  const beat = () => fs.readFileSync(path.join(s.stateDir, 'vscode-alive'), 'utf8').trim();
+  const o = { stateDir: s.stateDir, alertDir: s.alertDir, focused: true };
+  w.poll({ ...o, now: NOW });
+  w.poll({ ...o, now: NOW + 8000 });
+  assert.equal(beat(), String(SEC));
+  w.poll({ ...o, now: NOW + 10000 });
+  assert.equal(beat(), String(SEC + 10));
+  const none = path.join(s.dir, 'missing', 'state');
+  assert.deepEqual(new ask.AskWatcher().poll({ ...o, stateDir: none, now: NOW }), []);
+  assert.equal(fs.existsSync(path.dirname(none)), false);
+});

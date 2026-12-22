@@ -17,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const usage = require('./usage');
+const { withChat } = require('./chat-budget');
 const { num, usd, escapeMd } = require('./format');
 const { PRODUCT } = require('./alerts');
 
@@ -249,7 +250,7 @@ const pctText = (p) => `${num(p) < 10 ? Math.round(num(p) * 10) / 10 : Math.roun
  * @property {Record<string, any>} cfg
  * @property {boolean} includePrompts
  * @property {Date} now
- * @property {{ budgetCredits: number, usedPct: number, forecastCredits?: number, overCredits: number }} [budget]
+ * @property {{ budgetCredits: number, usedPct: number, forecastCredits?: number, overCredits: number, chatCredits?: number }} [budget] chatCredits: the VS Code Chat part.
  */
 
 /**
@@ -284,6 +285,7 @@ function markdownReport(d, ctx) {
   if (ctx.budget) {
     const b = ctx.budget;
     summary.push(['Monthly budget', $(b.budgetCredits)], ['Budget used', pctText(b.usedPct)]);
+    if (num(b.chatCredits) > 0) summary.push(['VS Code Chat, counted in the budget', $(b.chatCredits)]);
     if (b.forecastCredits !== undefined) summary.push(['Forecast to the end of the cycle', $(b.forecastCredits)]);
     if (num(b.overCredits) > 0) summary.push(['Over budget', $(b.overCredits)]);
   }
@@ -420,6 +422,22 @@ async function queryRange(dbPath, historyPath, range, topN) {
   };
 }
 
+/**
+ * The recorded cost of VS Code Chat in the range, in credits; 0 without imported history or when
+ * that history was built before the cost was read.
+ * @param {string} dbPath
+ * @param {string} historyPath
+ * @param {Range} range
+ */
+async function chatInRange(dbPath, historyPath, range) {
+  if (!historyPath) return 0;
+  const [col] = await usage.runQuery(dbPath, "SELECT COUNT(*) AS n FROM pragma_table_info('vsc') WHERE name = 'credits'", historyPath);
+  if (!Number(col?.n)) return 0;
+  const [r] = await usage.runQuery(dbPath, `SELECT SUM(e.credits) AS c FROM vsc e WHERE ${rangeSql(range)}
+      AND NOT EXISTS (SELECT 1 FROM main.assistant_usage_events u WHERE u.session_id = e.session_id)`, historyPath);
+  return num(r?.c);
+}
+
 // ---------------------------------------------------------------- Command
 
 /**
@@ -497,14 +515,15 @@ async function exportCommand(vscode, deps) {
       let budget;
       if (what.cycle === 'previous') {
         data = await queryRange(cfg.dbPath, historyPath, range, cfg.topN);
-        const used = num(data.totals.credits);
-        budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: num(cfg.monthlyBudget) > 0 ? (used / num(cfg.monthlyBudget)) * 100 : 0, overCredits: Math.max(0, used - num(cfg.monthlyBudget)) };
+        const chatCredits = await chatInRange(cfg.dbPath, historyPath, range);
+        const used = num(data.totals.credits) + chatCredits;
+        budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: num(cfg.monthlyBudget) > 0 ? (used / num(cfg.monthlyBudget)) * 100 : 0, overCredits: Math.max(0, used - num(cfg.monthlyBudget)), chatCredits };
       } else {
         data = await usage.getDetails(cfg.dbPath, what.id, historyPath, opts);
         if (what.cycle) {
-          const summary = await usage.getSummary(cfg.dbPath, historyPath, opts);
+          const summary = withChat(await usage.getSummary(cfg.dbPath, historyPath, opts));
           const st = usage.computeStatus(summary, usage.toBudget(cfg), now);
-          budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: st.monthPct, forecastCredits: st.forecastCredits, overCredits: st.overBudgetCredits };
+          budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: st.monthPct, forecastCredits: st.forecastCredits, overCredits: st.overBudgetCredits, chatCredits: summary.chatMonthCredits };
         }
       }
       const label = what.cycle ? (what.cycle === 'current' ? 'This billing month' : 'Previous billing month') : what.label;
@@ -522,5 +541,5 @@ async function exportCommand(vscode, deps) {
 
 module.exports = {
   CALL_COLUMNS, periodRange, cycleRange, rangeLabel, rangeSql, csvCell, toCsv, callsCsv, folderName, hideHomes, sanitizeDetails, toJson,
-  mdCell, mdTable, markdownReport, defaultFileName, queryCalls, queryRange, exportCommand,
+  mdCell, mdTable, markdownReport, defaultFileName, queryCalls, queryRange, chatInRange, exportCommand,
 };

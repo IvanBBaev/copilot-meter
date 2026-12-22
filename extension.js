@@ -27,6 +27,9 @@ const { readOverrides } = require('./hook-state');
 const view = require('./view');
 const alerts = require('./alerts');
 const exporter = require('./export');
+const { readHookConfig } = require('./cli-report');
+const hookAsk = require('./hook-ask');
+const { withChat, chatSpend, updateChatLines } = require('./chat-budget');
 const { createSessionCommand } = require('./session-view');
 
 /** @typedef {import('./usage').Period} Period */
@@ -80,6 +83,15 @@ function legacyValues(c) {
     if (info && info.globalValue !== undefined) out[def.key] = info.globalValue;
   }
   return out;
+}
+
+/**
+ * The chat spend a window wrote to config.env earlier; zeros when there is none.
+ * @param {string} file
+ */
+function chatInFile(file) {
+  const v = readHookConfig(file).values;
+  return { month: v.TOKEN_ALERT_CHAT_MONTH || 0, day: v.TOKEN_ALERT_CHAT_DAY || 0, date: v.TOKEN_ALERT_CHAT_DATE || 0 };
 }
 
 /**
@@ -181,6 +193,10 @@ function activate(context) {
   let otherHomes = [];
   /** The hook state the install offer was last shown for in this window. */
   let offeredFor = '';
+  /** What VS Code Chat cost, for the hook; known after the first refresh. */
+  let chat = { month: 0, day: 0, date: 0 };
+  const askWatcher = new hookAsk.AskWatcher();
+  let lastAskError = '';
   const hookProblem = () => status.hookProblem(hook, otherHomes, copilotHome());
 
   /** @param {string} what @param {unknown} [err] */
@@ -212,9 +228,58 @@ function activate(context) {
       // Re-read: this window may not have seen the latest settings change yet.
       const current = periodic ? readConfig(copied()) : cfg;
       if (periodic && !hookConfigNeedsRepair(lifecycle.hookPaths(home).config, current)) return;
-      lifecycle.writeHookConfigFile(home, lifecycle.hookConfigText(current, pausedUntil()));
+      // Before the first refresh the chat values are not known: keep the ones in the file.
+      const text = lifecycle.hookConfigText(current, pausedUntil(), chat.date ? chat : chatInFile(lifecycle.hookPaths(home).config));
+      lifecycle.writeHookConfigFile(home, text);
     } catch (err) {
       logError('Could not write the hook config', err);
+    }
+  }
+
+  /**
+   * Tells the hook what VS Code Chat cost, which it cannot read itself. Only these values are
+   * changed in an existing config.env, and only when they grew or the day changed.
+   * @param {import('./usage').Summary} summary
+   */
+  function syncChatSpend(summary) {
+    chat = chatSpend(summary, new Date());
+    const home = copilotHome();
+    try {
+      const file = lifecycle.hookPaths(home).config;
+      const text = fs.existsSync(file) ? updateChatLines(fs.readFileSync(file, 'utf8'), chat) : null;
+      if (text !== null) lifecycle.writeHookConfigFile(home, text);
+    } catch (err) {
+      logError('Could not write the chat cost for the hook', err);
+    }
+  }
+
+  /**
+   * Shows the hook's hard-stop questions and returns the answers. Closing a question is Stop.
+   */
+  function pollAsks() {
+    if (cfg.hookSystemAlerts || !cfg.hardStopEnabled || !cfg.hardStopAskToContinue) return;
+    const stateDir = lifecycle.hookPaths(copilotHome()).state;
+    let asks;
+    try {
+      const focused = !vscode.window.state || vscode.window.state.focused;
+      asks = askWatcher.poll({ stateDir, alertDir, focused, now: Date.now() });
+      lastAskError = '';
+    } catch (err) {
+      // Every two seconds: log a repeating failure once.
+      if (errText(err) !== lastAskError) logError('Could not check for hard-stop questions', err);
+      lastAskError = errText(err);
+      return;
+    }
+    for (const a of asks) {
+      const text = a.text.startsWith(alerts.PRODUCT) ? a.text : `${alerts.PRODUCT}: ${a.text}`;
+      // An error: VS Code hides a warning after some seconds, buttons or not, while the hook waits.
+      vscode.window.showErrorMessage(text, hookAsk.STOP, a.allow).then((/** @type {string|undefined} */ choice) => {
+        const sent = hookAsk.answerAsk(stateDir, a.id, choice === a.allow ? 'allow' : 'stop', Date.now());
+        if (!sent && choice === a.allow) {
+          vscode.window.showWarningMessage(`${alerts.PRODUCT}: the question had expired, so Copilot CLI was stopped. Send a new prompt to be asked again, or pause hard stops from the status bar menu.`);
+        }
+        refresh();
+      }).then(undefined, (/** @type {unknown} */ err) => logError('Could not answer the hard-stop question', err));
     }
   }
 
@@ -625,7 +690,9 @@ function activate(context) {
       return;
     }
     try {
-      const summary = await getSummary(cfg.dbPath, history(), queryOpts());
+      const cliSummary = await getSummary(cfg.dbPath, history(), queryOpts());
+      syncChatSpend(cliSummary);
+      const summary = withChat(cliSummary);
       const st = computeStatus(summary, toBudget(cfg));
       const live = status.isLive(summary);
       /** @type {import('./status').ItemModel} */
@@ -711,7 +778,8 @@ function activate(context) {
       logError('Could not compare with the previous period', err);
       return null;
     });
-    const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
+    const [cliSummary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
+    const summary = withChat(cliSummary);
     return { ...baseModel(), summary, status: computeStatus(summary, toBudget(cfg)), details, comparison: await comparison };
   }
 
@@ -868,6 +936,8 @@ function activate(context) {
         historyStats = null;
         historyError = '';
       }
+      // The month's chat cost belongs to the old billing month; the refresh below adds the new one.
+      if (cfg.billingCycleStartDay !== prev.billingCycleStartDay) chat = { ...chat, month: 0 };
       syncHookConfig();
       offeredFor = '';
       schedule();
@@ -897,6 +967,9 @@ function activate(context) {
 
   migrateAlertState();
   schedule();
+  const askTimer = setInterval(pollAsks, hookAsk.POLL_MS);
+  context.subscriptions.push({ dispose: () => clearInterval(askTimer) });
+  pollAsks();
   refresh();
   // Parsing older sessions takes a second or two; keep it off the startup path.
   // Only the window that wins the history lock rebuilds; the others read history.db.

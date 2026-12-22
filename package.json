@@ -83,6 +83,8 @@
     "view.js",
     "alerts.js",
     "export.js",
+    "chat-budget.js",
+    "hook-ask.js",
     "analytics.js",
     "session-view.js",
     "compare.js",
@@ -291,7 +293,7 @@
         "copilotMeter.hookSystemAlerts": {
           "type": "boolean",
           "default": false,
-          "description": "Let the Copilot CLI hook show its own notifications and popups outside VS Code. When off, alerts appear only in VS Code, so none are shown while VS Code is closed. The question at a hard stop is always a system dialog.",
+          "description": "Let the Copilot CLI hook show its own notifications and popups outside VS Code. When off, alerts appear only in VS Code, so none are shown while VS Code is closed, and a reached hard stop then blocks without asking.",
           "scope": "application"
         },
         "copilotMeter.hookPopups": {
@@ -345,13 +347,13 @@
         "copilotMeter.hardStopAskToContinue": {
           "type": "boolean",
           "default": true,
-          "description": "When a limit is reached, hold the tool call and show a dialog with Stop and Allow more. Allowing lifts only the limit that was reached: the session limit for that session, the daily limit for today, the monthly limit for this billing month. No answer within 60 seconds stops. When off, the call is blocked without asking.",
+          "description": "When a limit is reached, hold the tool call and ask in VS Code (or in a system dialog, with system notifications on): Stop or Allow more. Allowing lifts only the limit that was reached: the session limit for that session, the daily limit for today, the monthly limit for this billing month. No answer within 60 seconds stops. When off, the call is blocked without asking.",
           "scope": "application"
         },
         "copilotMeter.hardStopRepeatUsd": {
           "type": "number",
           "default": 20,
-          "description": "How much more the Allow button lets the reached limit spend before the dialog asks again. 0 lifts the limit until the session ends or the day or billing month resets.",
+          "description": "How much more the Allow button lets the reached limit spend before you are asked again. 0 lifts the limit until the session ends or the day or billing month resets.",
           "scope": "application",
           "minimum": 0,
           "maximum": 100000
@@ -397,7 +399,7 @@
         "copilotMeter.showVscodeChat": {
           "type": "boolean",
           "default": true,
-          "description": "Show token usage of Copilot Chat in VS Code, and its cost where VS Code recorded one. It is not part of the budget.",
+          "description": "Show token usage of Copilot Chat in VS Code, and its cost where VS Code recorded one. That cost counts toward the budget also when the section is hidden.",
           "scope": "application"
         },
         "copilotMeter.dbPath": {

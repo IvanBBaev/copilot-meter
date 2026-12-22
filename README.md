@@ -31,10 +31,14 @@ sessions and prompts.
 - **Details view**: cost and usage per period with plain-language insights and breakdowns by
   reasoning effort, initiator, model, context size, repository, session, prompt and time.
 
-It covers **GitHub Copilot CLI**. Copilot Chat in VS Code is shown separately, in tokens and with
-its cost where VS Code recorded one (it does so for some requests only); that cost is not part of
-the totals, budget or hard stops. Cloud agents, code review and other clients are not recorded locally and
-are not included.
+It covers **GitHub Copilot CLI**. The cost of Copilot Chat in VS Code counts toward the budget,
+the alerts and the daily and monthly limits too, where VS Code recorded one (it does so for some
+requests only), so it is a lower bound. **A reached limit stops Copilot CLI, not Copilot Chat.** The
+chat cost is read from the chat history on this computer every `historyRebuildMinutes`, and not with
+`importHistory` off. While VS Code is closed, the hook and the command line use the last known
+amounts: today's until midnight, the month's until the billing month ends. The hook must be updated
+to count it. Breakdowns by model, repository and session cover Copilot CLI only. Cloud agents, code
+review and other clients are not recorded locally and are not included.
 
 ## Requirements
 
@@ -175,7 +179,7 @@ has its own tooltip and opens the details view. Colours come from your theme's c
 
 The budget lamp follows the same rule as the background colour; with `colorBy` set to none it stays
 green. The hard-stop lamp compares usage with the configured limits only: after you allow more in
-the dialog it stays red while usage is above the limit, although the hook lets the calls through.
+the question it stays red while usage is above the limit, although the hook lets the calls through.
 The session limit and the max-effort block are shown only for a live session.
 
 ## Hard stops (off by default)
@@ -187,8 +191,8 @@ call used reasoning effort max. Sub-agent calls count towards their parent sessi
 The hook checks the limits before every Copilot CLI tool call (results are reused for up to 15
 seconds). When a limit is reached:
 
-- With **Ask whether to continue** on (default), the tool call is held and a dialog shows what was
-  spent (session, today, month) with two buttons:
+- With **Ask whether to continue** on (default), the tool call is held and VS Code asks, showing
+  what was spent (session, today, month), with two buttons:
   - **Stop** (default). The tool call is refused and the agent is told to stop and report to you.
     The session stays stopped until **you send it a new prompt**; then the next tool call asks
     again if the limit still applies. Raising the limit, pausing hard stops, or the day or billing
@@ -196,11 +200,13 @@ seconds). When a limit is reached:
   - **Allow $20.00 more in this session** / **today** / **this month**, or **Allow max effort in
     this session**. Allowing lifts **only the limit that was reached**: the session limit for that
     session, the daily limit for every session today, the monthly limit for every session this
-    billing month. The dialog comes back once that limit has spent the allowed amount more. The step
+    billing month. The question comes back once that limit has spent the allowed amount more. The step
     is `copilotMeter.hardStopRepeatUsd` ($20 by default); 0 lifts the limit for the rest of the
     session, day or billing month.
-  - **No answer within 60 seconds counts as Stop.** So does Copilot CLI ending the hook. One dialog
-    is shown per limit at a time; other sessions and sub-agents that hit the same limit wait for it.
+  - **No answer within 60 seconds counts as Stop.** So does closing the question, and Copilot CLI
+    ending the hook. One question is shown per limit at a time; other sessions and sub-agents that hit the same limit wait for it.
+  - **While VS Code is closed nobody can answer**, so the call is refused at once. With
+    `hookSystemAlerts` on, a system dialog asks instead.
 - With **Ask whether to continue** off, the call is refused without asking, with one alert per
   session.
 
@@ -283,7 +289,7 @@ path.
 | | `hardStopSessionUsd` | 0 | Session limit in dollars (0 = off) |
 | | `hardStopDailyUsd` | 0 | Daily limit in dollars, all sessions (0 = off) |
 | | `hardStopMonthlyUsd` | 0 | Billing-month limit in dollars, all sessions (0 = off) |
-| | `hardStopAskToContinue` | true | Show the Stop / Allow dialog instead of refusing outright |
+| | `hardStopAskToContinue` | true | Ask Stop / Allow in VS Code instead of refusing outright |
 | | `hardStopRepeatUsd` | 20 | Dollars the Allow button adds to the reached limit (0 = rest of the period) |
 | | `hardStopFailClosed` | false | Refuse tool calls when usage cannot be read |
 | | `hardStopMaxEffort` | false | Block sessions running on max reasoning effort |
