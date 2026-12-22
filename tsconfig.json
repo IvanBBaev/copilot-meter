@@ -10,5 +10,5 @@
     "types": ["node", "vscode"],
     "skipLibCheck": true
   },
-  "include": ["extension.js", "usage.js", "history.js", "settings.js", "bin/cli.js", "scripts/*.js", "test/*.js"]
+  "include": ["extension.js", "usage.js", "history.js", "settings.js", "hook-lifecycle.js", "owner-lock.js", "bin/cli.js", "scripts/*.js", "test/*.js"]
 }
