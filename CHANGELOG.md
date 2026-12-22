@@ -17,6 +17,7 @@ dates are those of the first commit.
   22.13+, bound parameters) or `/usr/bin/sqlite3 -safe -readonly`. The extension keeps installing
   the bash hook, but its update keeps an existing Node.js install. Hook version 4.
 - Alerts: budget levels reduced to 50/75/90/100% of the month then every further 50%, and 100/200/500/1000% of the day; each alert shows once in one window (shared marker files), is skipped when the Copilot CLI hook already popped up for that level, is signed "Copilot Spend Guard" and offers Details, Pause hard stops and Snooze today. New command `copilotMeter.export`: per-call CSV, JSON or Markdown for a period, and a Markdown monthly report for the current or previous billing cycle; prompt text is left out unless asked for (never with `hidePrompts`).
+- **Copilot Meter: Analyse a Session** (`copilotMeter.showSession`): prompt timeline with cost per turn, context growth and compactions, cost per sub-agent run and type, cache rebuilds after idle gaps, and tools with estimated cost (`analytics.js`, `session-view.js`).
 
 ### Changed
 

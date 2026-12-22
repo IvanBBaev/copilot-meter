@@ -23,6 +23,7 @@ const { readOverrides } = require('./hook-state');
 const view = require('./view');
 const alerts = require('./alerts');
 const exporter = require('./export');
+const { createSessionCommand } = require('./session-view');
 
 /** @typedef {import('./usage').Period} Period */
 
@@ -768,6 +769,8 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.installHook', installHookCommand),
     vscode.commands.registerCommand('copilotMeter.removeHook', removeHookCommand),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
+    // Optional argument: a session id (string or { sessionId }); without one a quick pick opens.
+    vscode.commands.registerCommand('copilotMeter.showSession', createSessionCommand({ vscode, getConfig: () => cfg, getHistoryPath: history, logError })),
     vscode.commands.registerCommand('copilotMeter.showLog', () => log.show(true)),
     vscode.commands.registerCommand('copilotMeter.quickActions', quickActionsCommand),
     vscode.commands.registerCommand('copilotMeter.setup', setupCommand),

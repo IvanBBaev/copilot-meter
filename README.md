@@ -214,6 +214,19 @@ The history covers what Copilot CLI has kept on disk. Older sessions that exist 
 after start-up, every 15 minutes (`historyRebuildMinutes`), and on **Copilot Meter: Re-import
 History**. A failed import is shown in the details view.
 
+### Session drill-down
+
+Run **Copilot Meter: Analyse a Session** and pick one of the recent or most expensive sessions.
+
+- Prompt timeline: cost, calls, sub-agents and peak context per prompt.
+- Context growth of the main agent per call, with compactions and what each cost.
+- Sub-agents: cost per run and per agent type (names come from the session's `events.jsonl`; the
+  session store records only an id).
+- Cache rebuilds: calls that rewrote the prompt cache after more than 5 idle minutes, and what that
+  cost above cache reads of the same tokens.
+- Tools: runs, failures, time and result tokens per tool, and the size of the tool definitions sent
+  with every call. Their cost is an estimate, and only sessions with an `events.jsonl` have them.
+
 ## Settings
 
 Every setting is under `copilotMeter.*`, edited in the Settings form of the details view or in the
