@@ -76,9 +76,24 @@ function viewArgs(historyPath) {
   const h = !!historyPath && fs.existsSync(historyPath);
   const stmts = [];
   if (h) stmts.push(`ATTACH '${String(historyPath).replace(/'/g, "''")}' AS h`);
-  stmts.push(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS} FROM main.assistant_usage_events${h ? ` UNION ALL SELECT ${USAGE_COLUMNS} FROM h.extra_usage` : ''}`);
-  stmts.push(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${h ? ' UNION ALL SELECT id, cwd, repository, branch, summary FROM h.extra_sessions' : ''}`);
-  stmts.push(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${h ? ' UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns' : ''}`);
+  // The CLI can persist a previously imported session between history rebuilds.
+  // Match buildHistory's usage ownership, but prefer live metadata independently.
+  const archivedUsage = h ? `
+    UNION ALL SELECT ${USAGE_COLUMNS} FROM h.extra_usage
+    WHERE session_id NOT IN (
+      SELECT session_id FROM main.assistant_usage_events WHERE session_id IS NOT NULL
+    )` : '';
+  const archivedSessions = h ? `
+    UNION ALL SELECT id, cwd, repository, branch, summary FROM h.extra_sessions AS a
+    WHERE NOT EXISTS (SELECT 1 FROM main.sessions AS s WHERE s.id = a.id)` : '';
+  const archivedTurns = h ? `
+    UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns AS a
+    WHERE NOT EXISTS (
+      SELECT 1 FROM main.turns AS t WHERE t.session_id = a.session_id AND t.turn_index = a.turn_index
+    )` : '';
+  stmts.push(`CREATE TEMP VIEW ev AS SELECT ${USAGE_COLUMNS} FROM main.assistant_usage_events${archivedUsage}`);
+  stmts.push(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${archivedSessions}`);
+  stmts.push(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${archivedTurns}`);
   stmts.push(h
     ? 'CREATE TEMP VIEW vsc AS SELECT * FROM h.vscode_requests'
     : 'CREATE TEMP TABLE vsc (session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL, prompt_tokens INTEGER, output_tokens INTEGER, tool_rounds INTEGER, elapsed_ms INTEGER, agent TEXT, workspace TEXT, title TEXT)');

@@ -1,0 +1,62 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { buildHistory } = require('../history');
+const { getSummary, runQuery } = require('../usage');
+
+test('live usage takes precedence over imported history without multiplying session and turn rows', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-meter-history-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'store.db');
+  const outPath = path.join(dir, 'history.db');
+  const opts = { dbPath, outPath, copilotDir: dir, vscodeUserDir: path.join(dir, 'empty') };
+  const timestamp = new Date().toISOString();
+  for (const id of ['late', 'archive']) {
+    const folder = path.join(dir, 'session-state', id);
+    fs.mkdirSync(folder, { recursive: true });
+    const events = [
+      { type: 'session.start', timestamp, data: { context: { cwd: '/sample', branch: 'main' } } },
+      { type: 'user.message', timestamp, data: { content: 'Imported' } },
+      { type: 'session.usage_record', timestamp, data: { usage: { copilotUsage: { totalNanoAiu: 1e9 } } } },
+    ];
+    fs.writeFileSync(path.join(folder, 'events.jsonl'), events.map((e) => JSON.stringify(e)).join('\n'));
+  }
+
+  await buildHistory(opts);
+  /** @param {string} sql */
+  const write = (sql) => execFileSync('sqlite3', [dbPath], { input: sql });
+  write(`
+    ATTACH '${outPath.replace(/'/g, "''")}' AS h;
+    CREATE TABLE assistant_usage_events AS SELECT 0 AS id, * FROM h.extra_usage WHERE 0;
+    CREATE TABLE sessions AS SELECT * FROM h.extra_sessions WHERE 0;
+    CREATE TABLE turns AS SELECT * FROM h.extra_turns WHERE 0;
+    INSERT INTO sessions (id, summary) VALUES ('late', 'Live');
+    INSERT INTO turns (session_id, turn_index, user_message) VALUES ('late', 0, 'Live prompt');
+  `);
+  const query = `SELECT e.session_id, s.summary, t.user_message, e.total_nano_aiu
+    FROM ev e JOIN ses s ON s.id = e.session_id
+    JOIN trn t ON t.session_id = e.session_id AND t.turn_index = e.turn_index
+    ORDER BY e.session_id, e.total_nano_aiu`;
+  const imported = { session_id: 'archive', summary: 'Imported', user_message: 'Imported', total_nano_aiu: 1e9 };
+  const live = { session_id: 'late', summary: 'Live', user_message: 'Live prompt', total_nano_aiu: 1e9 };
+  assert.deepEqual(await runQuery(dbPath, query, outPath), [imported, live]);
+
+  // The CLI can flush its events between two periodic imports.
+  write(`INSERT INTO assistant_usage_events (id, session_id, turn_index, total_nano_aiu, created_at)
+    VALUES (1, 'late', 0, 2000000000, '${timestamp}'), (2, 'late', 0, 3000000000, '${timestamp}')`);
+  const expected = [imported, { ...live, total_nano_aiu: 2e9 }, { ...live, total_nano_aiu: 3e9 }];
+  assert.deepEqual(await runQuery(dbPath, query, outPath), expected);
+  assert.deepEqual(await runQuery(dbPath, query, ''), expected.slice(1));
+  assert.deepEqual(await runQuery(dbPath, "SELECT cwd, branch FROM ses WHERE id = 'archive'", outPath),
+    [{ cwd: '/sample', branch: 'main' }]);
+  const summary = await getSummary(dbPath, outPath);
+  assert.equal(summary.lastSession?.credits, 5);
+  assert.equal(summary.lastSession?.calls, 2);
+  assert.equal((await buildHistory(opts)).cliSessions, 1);
+  assert.deepEqual(await runQuery(dbPath, query, outPath), expected);
+});

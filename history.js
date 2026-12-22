@@ -88,16 +88,18 @@ async function importCliSessions(copilotDir, knownSessions, out) {
     if (knownSessions.has(id) || !fs.existsSync(file)) continue;
 
     let turn = -1;
+    /** @type {string|null} */
     let effort = null;
+    /** @type {string|null} */
     let firstPrompt = null;
-    /** @type {Record<string, any>|null} */
-    let start = null;
+    /** @type {{cwd?: string, branch?: string, startTime?: string}} */
+    let start = {};
     let sessionCalls = 0;
     await readJsonl(file, (ev) => {
       const d = ev.data || {};
       switch (ev.type) {
         case 'session.start':
-          start = { cwd: d.context?.cwd, gitRoot: d.context?.gitRoot, branch: d.context?.branch, startTime: d.startTime };
+          start = { cwd: d.context?.cwd, branch: d.context?.branch, startTime: d.startTime };
           effort = d.reasoningEffort || effort;
           break;
         case 'session.model_change':
@@ -142,15 +144,14 @@ async function importCliSessions(copilotDir, knownSessions, out) {
       }
     });
     if (sessionCalls === 0) continue;
-    const s = start || {};
     out.push(insert('extra_sessions', {
       id,
-      cwd: s.cwd || null,
+      cwd: start.cwd || null,
       // session-store.db only fills repository for GitHub remotes and otherwise groups by cwd; match that.
       repository: null,
-      branch: s.branch || null,
+      branch: start.branch || null,
       summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
-      created_at: s.startTime || null,
+      created_at: start.startTime || null,
     }));
     sessions += 1;
     calls += sessionCalls;
