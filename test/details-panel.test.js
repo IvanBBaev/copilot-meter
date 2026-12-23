@@ -5,8 +5,10 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-function fixture(settings = {}) {
+/** @param {Record<string, unknown>} [settings] @param {Record<string, unknown>} [summary] */
+function fixture(settings = {}, summary = undefined) {
   const commands = new Map();
+  const items = new Map();
   /** @type {Map<Function, number>} */
   const timers = new Map();
   const schedule = (/** @type {Function} */ run, /** @type {number} */ delay) => {
@@ -24,6 +26,7 @@ function fixture(settings = {}) {
   };
   const vscode = {
     ThemeColor: class {}, StatusBarAlignment: {}, ViewColumn: {},
+    MarkdownString: class { appendMarkdown() {} },
     commands: {
       registerCommand(/** @type {string} */ name, /** @type {Function} */ run) { commands.set(name, run); },
     },
@@ -32,7 +35,11 @@ function fixture(settings = {}) {
       onDidChangeConfiguration(/** @type {Function} */ listener) { commands.set('configuration', listener); },
     },
     window: {
-      createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+      createStatusBarItem(/** @type {string} */ id) {
+        const item = { show() {}, hide() {}, dispose() {} };
+        items.set(id, item);
+        return item;
+      },
       createWebviewPanel: () => ({ webview, onDidDispose() {} }),
       onDidChangeWindowState() {},
     },
@@ -40,14 +47,15 @@ function fixture(settings = {}) {
   const usage = {
     ...require('../usage'),
     insights: () => [],
-    getSummary: async () => ({}),
+    getSummary: async () => summary ?? {},
     getDetails: (/** @type {string} */ db, /** @type {string} */ period) =>
       new Promise((resolve, reject) => pending.push({ period, resolve, reject })),
   };
   // Exercise the extension's message handler without starting VS Code or touching a store.
   const modules = new Map(Object.entries({
     vscode, './usage': usage, './history': {}, './settings': require('../settings'),
-    fs: { existsSync: () => false }, path: require('node:path'), os: { homedir: () => '/fixture' },
+    fs: { existsSync: (/** @type {string} */ file) => !!summary && file.endsWith('session-store.db') },
+    path: require('node:path'), os: { homedir: () => '/fixture' },
   }));
   const sandbox = {
     module: { exports: /** @type {any} */ ({}) }, require: modules.get.bind(modules),
@@ -59,8 +67,29 @@ function fixture(settings = {}) {
   const subscriptions = [];
   sandbox.module.exports.activate({ subscriptions, globalStorageUri: { fsPath: '/fixture' }, globalState: new Map() });
 
-  return { commands, config, pending, webview, timers, subscriptions };
+  return { commands, config, pending, webview, timers, subscriptions, items };
 }
+
+test('the hard-stop lamp describes the configured action and distinguishes an empty policy', async () => {
+  const { commands, items, config } = fixture({ hardStopEnabled: true, hardStopDailyCredits: 1,
+    hardStopAskToContinue: false }, { dayCredits: 1, monthCredits: 1 });
+  const tip = () => items.get('copilotMeter.lamp.stop').tooltip;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await settle();
+  assert.match(tip(), /daily.*block without asking/i);
+  config.set('hardStopAskToContinue', true);
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  await settle();
+  assert.match(tip(), /daily.*ask whether to continue/i);
+  config.set('hardStopDailyCredits', 0);
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  await settle();
+  assert.match(tip(), /no limits/i);
+  config.set('hardStopMaxEffort', true);
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  await settle();
+  assert.match(tip(), /armed/i);
+});
 
 test('refresh repeats at the configured interval and rescheduling cancels the previous timer', () => {
   const { commands, config, timers } = fixture();

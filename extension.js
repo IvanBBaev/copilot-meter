@@ -255,6 +255,9 @@ function activate(context) {
       costly.length ? `Live session: ${costly.join('; ')}` : 'No expensive settings in the live session');
 
     const paused = pausedUntil() * 1000 > Date.now();
+    const hasLimits = cfg.hardStopSessionCredits > 0 || cfg.hardStopDailyCredits > 0 ||
+      cfg.hardStopMonthlyCredits > 0 || cfg.hardStopMaxEffort;
+    const action = cfg.hardStopAskToContinue ? 'ask whether to continue' : 'block without asking';
     const reached = [];
     if (cfg.hardStopEnabled) {
       if (last && cfg.hardStopSessionCredits > 0 && last.credits >= cfg.hardStopSessionCredits) reached.push('session');
@@ -262,12 +265,12 @@ function activate(context) {
       if (cfg.hardStopMonthlyCredits > 0 && summary.monthCredits >= cfg.hardStopMonthlyCredits) reached.push('monthly');
       if (last && cfg.hardStopMaxEffort && last.effort === 'max') reached.push('max effort');
     }
-    setLamp(lamps.stop, 'spend-guard-stop',
-      !cfg.hardStopEnabled ? LAMP_COLORS.off : paused ? LAMP_COLORS.warning : reached.length ? LAMP_COLORS.error : undefined,
-      !cfg.hardStopEnabled ? 'Hard stops are off'
-        : paused ? `Hard stops paused until ${new Date(pausedUntil() * 1000).toLocaleTimeString()}`
-          : reached.length ? `Hard stop reached (${reached.join(', ')}): Copilot CLI asks before the next tool call`
-            : 'Hard stops are armed');
+    const stopLamp = setLamp.bind(null, lamps.stop, 'spend-guard-stop');
+    if (!cfg.hardStopEnabled) stopLamp(LAMP_COLORS.off, 'Hard stops are off');
+    else if (!hasLimits) stopLamp(LAMP_COLORS.off, 'Hard stops enabled with no limits configured');
+    else if (paused) stopLamp(LAMP_COLORS.warning, `Hard stops paused until ${new Date(pausedUntil() * 1000).toLocaleTimeString()}`);
+    else if (reached.length) stopLamp(LAMP_COLORS.error, `Hard stop reached (${reached.join(', ')}). Configured to ${action}.`);
+    else stopLamp(undefined, 'Hard stops are armed');
 
     setLamp(lamps.live, 'spend-guard-clock', last ? LAMP_COLORS.live : LAMP_COLORS.off,
       last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls` : 'No Copilot CLI session running');
