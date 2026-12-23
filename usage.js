@@ -12,6 +12,7 @@
  */
 
 const fs = require('fs');
+const path = require('path');
 const db = require('./db');
 const { computeStatus, toBudget, billingCycle, insights, isoWeek } = require('./stats');
 /** @typedef {import('./stats').Budget} Budget */
@@ -220,6 +221,20 @@ function attachHistory(conn, historyPath) {
 }
 
 /**
+ * Whether the attached history database was built for another Copilot CLI store. After a change of
+ * the store setting it is, until the next rebuild; its CLI sessions are then not this store's.
+ * @param {any} conn
+ * @param {string} dbPath
+ */
+function isOtherStore(conn, dbPath) {
+  try {
+    return !!conn.prepare("SELECT 1 FROM h.meta WHERE key = 'cliStore' AND value <> ?").get(path.resolve(dbPath));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Defines the unified temp views the queries use: ev (model calls), ses (sessions),
  * trn (user prompts), vsc (VS Code Chat requests). Without a history database the views cover
  * the Copilot store alone. History rows are added only for sessions the store does not have, so a
@@ -227,25 +242,27 @@ function attachHistory(conn, historyPath) {
  * after the history was built.
  * @param {any} conn
  * @param {string} historyPath
+ * @param {string} dbPath
  */
-function createViews(conn, historyPath) {
+function createViews(conn, historyPath, dbPath) {
   const h = attachHistory(conn, historyPath);
+  const cli = h && !isOtherStore(conn, dbPath);
   // Node 23.4 has node:sqlite but not function(), added in 22.13 and 23.5.
   if (typeof conn.function === 'function') conn.function('local_time', { deterministic: true }, localTime);
-  conn.exec(`CREATE TEMP VIEW ev AS SELECT ${EV_COLUMNS} FROM main.assistant_usage_events${h
+  conn.exec(`CREATE TEMP VIEW ev AS SELECT ${EV_COLUMNS} FROM main.assistant_usage_events${cli
     ? ` UNION ALL SELECT ${EV_COLUMNS} FROM h.extra_usage x
         WHERE NOT EXISTS (SELECT 1 FROM main.assistant_usage_events m WHERE m.session_id = x.session_id)` : ''}`);
-  conn.exec(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${h
+  conn.exec(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${cli
     ? ` UNION ALL SELECT id, cwd, repository, branch, summary FROM h.extra_sessions x
         WHERE NOT EXISTS (SELECT 1 FROM main.sessions m WHERE m.id = x.id)` : ''}`);
-  conn.exec(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${h
+  conn.exec(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${cli
     ? ` UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns x
         WHERE NOT EXISTS (SELECT 1 FROM main.turns m WHERE m.session_id = x.session_id)` : ''}`);
   // A chat session that is also a CLI session, in the store or imported from its events.jsonl, costs
   // 0 here: its cost is in ev, and the views that add chat to the CLI figures would count it twice.
   const credits = h && missingSchema(conn, { vscode_requests: [VSC_CREDITS] }, 'h').length === 0
     ? `CASE WHEN ${VSC_CREDITS} IS NOT NULL AND session_id IN (SELECT id FROM main.sessions
-        UNION SELECT session_id FROM main.assistant_usage_events UNION SELECT session_id FROM h.extra_usage)
+        UNION SELECT session_id FROM main.assistant_usage_events${cli ? ' UNION SELECT session_id FROM h.extra_usage' : ''})
         THEN 0 ELSE ${VSC_CREDITS} END AS ${VSC_CREDITS}`
     : `NULL AS ${VSC_CREDITS}`;
   conn.exec(h
@@ -279,7 +296,7 @@ function withStore(dbPath, historyPath, fn) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(msg.startsWith('The Copilot CLI session store') ? msg : `Could not read the Copilot CLI session store ${dbPath}: ${msg}`);
     }
-    const hasHistory = historyPath !== undefined ? createViews(conn, historyPath) : false;
+    const hasHistory = historyPath !== undefined ? createViews(conn, historyPath, dbPath) : false;
     return fn(conn, hasHistory);
   } finally {
     conn.close();
@@ -430,7 +447,7 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
       monthCalls: Number(t.monthCalls || 0),
       dayCalls: Number(t.dayCalls || 0),
       ...(hasHistory ? chatCredits(conn, bounds) : NO_CHAT_CREDITS),
-      ...(hasHistory ? importedCredits(conn, bounds) : { importedMonthCredits: 0, importedDayCredits: 0 }),
+      ...(hasHistory && !isOtherStore(conn, dbPath) ? importedCredits(conn, bounds) : { importedMonthCredits: 0, importedDayCredits: 0 }),
       lastSession: recent[0] || null,
       liveSessions: recent.filter((/** @type {LastSession} */ l) => l.lastAt >= liveSince),
     };
@@ -692,7 +709,7 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
         SUM(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END) AS premiumRequests,
         COUNT(CASE WHEN e.initiator = 'user' AND e.request_multiplier IS NULL THEN 1 END) AS missingMultipliers,
         COALESCE(SUM(CASE WHEN e.initiator = 'compaction' THEN 1 END), 0) AS compactions,
-        COALESCE(SUM(e.content_filter_triggered), 0) AS contentFilterHits,
+        COUNT(CASE WHEN e.content_filter_triggered IN (1, '1', 'true') THEN 1 END) AS contentFilterHits,
         MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
       FROM pe e`);
     const percentiles = q('percentiles', () => [periodPercentiles(conn)]);

@@ -418,7 +418,7 @@ test('DATA-1: a history database without the credits column still answers every 
  */
 async function chatHistory(dir, requests, importedSessions = []) {
   const historyPath = path.join(dir, 'history.db');
-  await buildHistory({ dbPath: path.join(dir, 'none.db'), copilotDir: path.join(dir, 'none'), outPath: historyPath, vscodeUserDir: path.join(dir, 'none') });
+  await buildHistory({ dbPath: path.join(dir, 'session-store.db'), copilotDir: path.join(dir, 'none'), outPath: historyPath, vscodeUserDir: path.join(dir, 'none') });
   const conn = openDb(historyPath);
   insertRows(conn, 'vscode_requests', requests.map((r) => ({ session_id: r.session || 'chat', created_at: new Date(r.at).toISOString(), credits: r.credits })));
   insertRows(conn, 'extra_usage', importedSessions.map((id) => ({ session_id: id, total_nano_aiu: 1e9, created_at: new Date().toISOString() })));
@@ -682,4 +682,42 @@ test('Local chat: unrecorded tokens, rounds and multipliers are null, and each a
   assert.deepEqual([none.totals.promptTokens, none.totals.outputTokens, none.totals.toolRounds, none.totals.premiumRequests, none.byModel[0].promptTokens, none.daily[0].promptTokens, none.byWorkspace[0].outputTokens], [null, null, null, null, null, null, null]);
   const some = add([{ tool_rounds: 4, multiplier: 0.33, prompt_tokens: 0 }]).totals;
   assert.deepEqual([some.requests, some.toolRounds, some.toolRoundSamples, some.premiumRequests, some.missingMultipliers, some.promptTokens], [2, 4, 1, 0.33, 1, 0]);
+});
+
+test('usage without a known time counts in the lifetime totals only', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir);
+  const vscodeUserDir = path.join(dir, 'vscode');
+  const chats = path.join(vscodeUserDir, 'workspaceStorage', 'w', 'chatSessions');
+  fs.mkdirSync(chats, { recursive: true });
+  const times = ['not a date', Date.now() + 864e5, '2001-01-10T12:00:00Z'];
+  fs.writeFileSync(path.join(chats, 's.json'), JSON.stringify({ sessionId: 'v', requests: times.map((timestamp, i) => ({ requestId: String(i), timestamp, result: { details: 'M • 2 credits', metadata: { promptTokens: 10 } } })) }));
+  writeSessionEvents(dir, 'x', times.map((timestamp) => ({ ...usageRecord(1), timestamp })));
+  const historyPath = path.join(dir, 'history.db');
+  await require('../history').buildHistory({ dbPath, copilotDir: dir, outPath: historyPath, vscodeUserDir });
+  const all = await getDetails(dbPath, 'all', historyPath);
+  assert.deepEqual([all.totals.calls, all.totals.credits, all.byRepo[0].calls, all.topSessions[0].calls], [3, 3, 3, 3]);
+  for (const rows of [all.hourly, all.weekday, all.daily, all.weekly, all.monthly, all.vscode.daily]) assert.deepEqual(rows.map((r) => r.calls ?? r.requests), [1]);
+  const v = all.vscode;
+  assert.deepEqual([v.totals.requests, v.totals.credits, v.byModel[0].requests, v.byWorkspace[0].requests], [3, 6, 3, 3]);
+  const today = await getDetails(dbPath, 'today', historyPath);
+  assert.deepEqual([today.totals.calls, today.vscode.totals.requests], [0, 0]);
+  assert.equal((await getSummary(dbPath, historyPath)).monthCredits, 0);
+});
+
+test('sessions imported for another store are left out until the history is rebuilt', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir);
+  const other = createStore(path.join(dir, 'other'));
+  writeSessionEvents(dir, 'x', [usageRecord(3)]);
+  const historyPath = path.join(dir, 'history.db');
+  await require('../history').buildHistory({ dbPath, copilotDir: dir, outPath: historyPath, vscodeUserDir: path.join(dir, 'none') });
+  const figures = async (/** @type {string} */ p) => { const s = await getSummary(p, historyPath); return [s.monthCredits, s.importedMonthCredits]; };
+  assert.deepEqual(await figures(dbPath), [3, 3]);
+  assert.deepEqual(await figures(other), [0, 0]);
+});
+
+test('content filter hits count only affirmative flags', async () => {
+  const dbPath = createStore(tempDir(), { events: [1, 0, 7, -1, 'true', 'false'].map((f) => ({ session_id: 's', content_filter_triggered: f })) });
+  assert.equal((await getDetails(dbPath, 'all')).totals.contentFilterHits, 2);
 });
