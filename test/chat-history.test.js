@@ -365,3 +365,19 @@ test('a clock rollback keeps previously imported chats out of current reports an
   assert.equal(lifetime.totals.requests, 2);
   assert.deepEqual(lifetime.daily, current.daily);
 });
+
+test('concurrent rebuilds use independent staging files', async (t) => {
+  const f = fixture(t);
+  const builds = await Promise.all([f.rebuild(), f.rebuild(), f.rebuild()]);
+  const rows = await runQuery(f.outPath, "SELECT value FROM meta WHERE key = 'stats'");
+  assert.ok(builds.some((stats) => JSON.stringify(stats) === rows[0].value));
+});
+
+test('failed replacement leaves no temporary database', async (t) => {
+  const f = fixture(t);
+  fs.mkdirSync(f.outPath);
+  const root = path.dirname(f.outPath);
+  const before = fs.readdirSync(root);
+  await assert.rejects(f.rebuild(), { code: /^(EISDIR|ENOTDIR|EPERM|EACCES)$/ });
+  assert.deepEqual(fs.readdirSync(root), before);
+});

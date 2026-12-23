@@ -347,10 +347,15 @@ async function buildHistory(opts) {
   stmts.push(insert('meta', { key: 'cliStore', value: path.resolve(opts.dbPath) }));
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
-  const tmp = `${opts.outPath}.${process.pid}.tmp`;
-  fs.rmSync(tmp, { force: true });
-  await execScript(tmp, `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n${stmts.join('\n')}\nCOMMIT;\n`);
-  fs.renameSync(tmp, opts.outPath);
+  // Keep each build on the destination filesystem for an atomic rename.
+  const staging = fs.mkdtempSync(`${opts.outPath}.tmp-`);
+  try {
+    const tmp = path.join(staging, 'history.db');
+    await execScript(tmp, `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n${stmts.join('\n')}\nCOMMIT;\n`);
+    fs.renameSync(tmp, opts.outPath);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
   return stats;
 }
 
