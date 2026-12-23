@@ -52,6 +52,30 @@ test('bad timestamps do not interrupt chat imports or assign tokens to a guessed
   assert.equal((await getDetails(f.dbPath, 'today', f.outPath)).vscode.totals.requests, 0);
 });
 
+test('calendar overflow and numeric strings do not invent days for imported usage', async (t) => {
+  const f = fixture(t);
+  const times = ['2025-02-29T10:00:00Z', '2024-04-31T23:15:00-03:00', '0', '12',
+    '2024-02-29T23:59:59-05:00'];
+  const requests = times.map((timestamp) => ({ timestamp, result: { metadata: { promptTokens: 7 } } }));
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({ sessionId: 'one', requests }));
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'calendar');
+  fs.mkdirSync(dir, { recursive: true });
+  const events = times.map((timestamp) => JSON.stringify({
+    type: 'session.usage_record', timestamp, data: { usage: { copilotUsage: { totalNanoAiu: 1e9 } } },
+  }));
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.join('\n'));
+  await f.rebuild();
+  f.createStore();
+  const all = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(all.totals.credits, 5);
+  assert.equal(all.vscode.totals.promptTokens, 35);
+  for (const data of [all, all.vscode]) {
+    assert.equal(data.daily.length, 1);
+    assert.equal(data.totals.firstAt, '2024-03-01T04:59:59.000Z');
+    assert.equal(data.totals.lastAt, data.totals.firstAt);
+  }
+});
+
 test('overlapping snapshots and journals count each identified request once per session', async (t) => {
   const f = fixture(t);
   /** @param {string|null} requestId @param {number} promptTokens */

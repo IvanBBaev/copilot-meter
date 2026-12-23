@@ -206,6 +206,17 @@ async function loadChatSession(file) {
 /** @param {unknown} value */
 function eventTimestamp(value) {
   if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string') {
+    // Date treats short numeric strings as months or years and rolls invalid
+    // days into the next month. Check the source date before applying its offset.
+    const text = value.trim();
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(text)) return null;
+    const day = /^\d{4}-\d{2}-\d{2}/.exec(text)?.[0];
+    if (day) {
+      const midnight = new Date(day + 'T00:00:00Z');
+      if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(day)) return null;
+    }
+  }
   const date = new Date(value);
   // Clock skew must not charge a future event to every current period.
   // A later rebuild restores the original time once it has passed.
