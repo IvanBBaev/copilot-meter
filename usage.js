@@ -283,6 +283,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     else await new Promise((resolve) => waitingReaders.push(() => resolve(undefined)));
     try {
       if (failed) return [];
+      if (opts.isCurrent && !opts.isCurrent()) throw new Error('Details request superseded.');
       return await runQuery(dbPath, sql, historyPath);
     } catch (error) {
       failed = true;
@@ -464,6 +465,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
 
 /**
  * @typedef {Object} QueryOptions
+ * @property {() => boolean} [isCurrent] Skip queued detail reads when the view changes.
  * @property {number} [cycleStartDay] Billing cycle start day (1-28).
  * @property {number} [topN] Rows in the "top" tables.
  */

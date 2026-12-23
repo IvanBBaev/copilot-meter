@@ -48,3 +48,15 @@ test('a failed view stops launching queries and releases its slots', async () =>
   assert.equal(stats().active, 0);
   assert.ok(stats().peak <= 3);
 });
+
+test('superseded views skip queued reads and leave the next view usable', async () => {
+  const { getDetails, stats } = fixture();
+  let current = true;
+  const old = getDetails('one.db', 'all', '', { isCurrent: () => current });
+  current = false;
+  await assert.rejects(old, /superseded/i);
+  assert.ok(stats().started <= 3);
+  const next = await getDetails('one.db', 'week');
+  assert.equal(next.period, 'week');
+  assert.equal(stats().active, 0);
+});

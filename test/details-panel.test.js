@@ -25,7 +25,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   /** @type {Map<string, unknown>} */
   const config = new Map([['importHistory', false]]);
   for (const [key, value] of Object.entries(settings)) config.set(key, value);
-  /** @type {Array<{period: string, resolve: (value: unknown) => void, reject: (error: string) => void}>} */
+  /** @type {Array<{period: string, isCurrent: () => boolean, resolve: (value: unknown) => void, reject: (error: string) => void}>} */
   const pending = [];
   const webview = {
     disposed: false,
@@ -60,8 +60,9 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
     ...require('../usage'),
     insights: () => [],
     getSummary,
-    getDetails: (/** @type {string} */ db, /** @type {string} */ period) =>
-      new Promise((resolve, reject) => pending.push({ period, resolve, reject })),
+    getDetails: (/** @type {string} */ db, /** @type {string} */ period, /** @type {string} */ path,
+      /** @type {{isCurrent: () => boolean}} */ opts) =>
+      new Promise((resolve, reject) => pending.push({ period, isCurrent: opts.isCurrent, resolve, reject })),
   };
   // Exercise the extension's message handler without starting VS Code or touching a store.
   const history = { buildHistory: async () => ({ cliCalls: 1, cliSessions: 1, vscodeRequests: 1, vscodeSessions: 1, builtAt: new Date().toISOString() }) };
@@ -198,8 +199,10 @@ test('only the latest details request can render a result or error', async () =>
   const changed = commands.get('message')({ type: 'period', value: 'today' });
   const latest = commands.get('message')({ type: 'refresh' });
   assert.deepEqual(pending.map((query) => query.period), ['month', 'today', 'today']);
+  assert.deepEqual(pending.map(query => query.isCurrent()), [false, false, true]);
   pending[2].reject('Today failed');
   await latest;
+  assert.equal(pending[2].isCurrent(), false);
   assert.match(webview.html, /Today failed/);
   pending[1].resolve({});
   await changed;
@@ -556,4 +559,14 @@ test('a 24-hour pause shows the local expiry date in the lamp and settings', asy
   const expiry = new Date(state.get(key) * 1000).toLocaleString();
   assert.ok(webview.html.includes('paused until ' + expiry));
   assert.ok(items.get('copilotMeter.lamp.stop').tooltip.includes('paused until ' + expiry));
+});
+
+test('a summary failure cancels queued breakdown reads for that panel', async () => {
+  const { commands, pending, webview } = fixture({}, undefined, async () => {
+    throw new Error('Summary unavailable');
+  });
+  await commands.get('copilotMeter.showDetails')();
+  assert.match(webview.html, /Summary unavailable/);
+  assert.equal(pending[0].isCurrent(), false);
+  pending[0].resolve(detailsData());
 });

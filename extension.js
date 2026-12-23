@@ -487,12 +487,14 @@ function activate(context) {
     try {
       const [summary, details] = await Promise.all([
         getSummary(cfg.dbPath, history(), queryOpts()),
-        getDetails(cfg.dbPath, panelPeriod, history(), queryOpts()),
+        getDetails(cfg.dbPath, panelPeriod, history(), { ...queryOpts(), isCurrent: current }),
       ]);
       if (!current()) return;
       p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil(), historyFailed);
     } catch (err) {
       if (!current()) return;
+      // A failed summary also makes the remaining breakdown queries obsolete.
+      renderVersion++;
       p.webview.html = `<body><p>${escapeHtml(err instanceof Error ? err.message : err)}</p></body>`;
     }
   }
