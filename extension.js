@@ -158,6 +158,7 @@ function activate(context) {
   /** @type {import('./history').HistoryStats | null} */
   let historyStats = null;
   let rebuilding = false;
+  let historyFailed = false;
   /** @type {(() => void) | undefined} */
   let stopHistory;
   // Global state spans workspaces. Avoid storing local database paths in its keys.
@@ -181,11 +182,16 @@ function activate(context) {
     try {
       const stats = await buildHistory({ dbPath, copilotDir: path.dirname(dbPath), outPath: historyPath });
       if (cfg.dbPath !== dbPath || !cfg.importHistory) return;
+      historyFailed = false;
       historyStats = stats;
       await refresh();
       if (panel) await renderSafe(panel);
     } catch (err) {
       console.error('Copilot Spend Guard: history rebuild failed', err);
+      if (!disposed && cfg.dbPath === dbPath && cfg.importHistory) {
+        historyFailed = true;
+        if (panel) await renderSafe(panel);
+      }
     } finally {
       rebuilding = false;
       if (cfg.dbPath !== dbPath && cfg.importHistory) void rebuildHistory();
@@ -472,7 +478,7 @@ function activate(context) {
         getDetails(cfg.dbPath, panelPeriod, history(), queryOpts()),
       ]);
       if (!current()) return;
-      p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil());
+      p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil(), historyFailed);
     } catch (err) {
       if (!current()) return;
       p.webview.html = `<body><p>${escapeHtml(err instanceof Error ? err.message : err)}</p></body>`;
@@ -503,6 +509,7 @@ function activate(context) {
       }
       if (cfg.dbPath !== previousStore || cfg.importHistory !== wasImporting) {
         historyStats = null;
+        historyFailed = false;
         if (cfg.importHistory) void rebuildHistory();
       }
       // Priority is fixed at creation, so the item must be recreated to move it.
@@ -547,7 +554,7 @@ const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache
  * @param {import('./history').HistoryStats | null} history
  * @param {number} pausedUntil Epoch seconds until which hard stops are paused.
  */
-function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
+function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFailed = false) {
   const nonce = Math.random().toString(36).slice(2);
   const t = d.totals;
   const total = Number(t.credits || 0);
@@ -678,7 +685,11 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
           v.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxTok(v.daily), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`))}</section>
       </div>`;
 
-  const historyNote = history
+  const historyNote = !cfg.importHistory
+    ? 'History import is disabled.'
+    : historyFailed
+    ? 'History import failed. Older usage may be incomplete. Select Re-import history to retry.'
+    : history
     ? `History: ${int.format(history.cliCalls)} older Copilot CLI calls from ${int.format(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int.format(history.vscodeRequests)} VS Code Chat requests from ${int.format(history.vscodeSessions)} sessions; rebuilt ${escapeHtml(localTime(history.builtAt))}.`
     : 'History of older sessions is being imported…';
 
@@ -780,8 +791,8 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
   ${cfg.showVscodeChat ? `<h2 class="big">VS Code Copilot Chat <span class="muted">(tokens only: VS Code does not record cost)</span></h2>
   ${vscodeHtml}` : ''}
 
-  <p class="muted">Sources: Copilot CLI session store (${escapeHtml(cfg.dbPath)}), Copilot CLI session-state/*/events.jsonl and VS Code chatSessions. ${historyNote}
-    Dollar amounts assume ${escapeHtml(usd(1, cfg))} per AI credit and 10⁹ nano-AIU per credit. <button id="rebuild">Re-import history</button></p>
+  <p class="muted">Sources: Copilot CLI session store (${escapeHtml(cfg.dbPath)})${cfg.importHistory ? ', Copilot CLI session-state/*/events.jsonl and VS Code chatSessions' : ''}. ${historyNote}
+    Dollar amounts assume ${escapeHtml(usd(1, cfg))} per AI credit and 10⁹ nano-AIU per credit. ${cfg.importHistory ? '<button id="rebuild">Re-import history</button>' : ''}</p>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     document.querySelectorAll('button[data-period]').forEach((b) => b.addEventListener('click', () => {
@@ -800,8 +811,9 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     settings.querySelectorAll('[data-pause]').forEach((b) => b.addEventListener('click', () => vscode.postMessage({ type: 'pauseHardStops', minutes: Number(b.dataset.pause) })));
     document.getElementById('openSettings').addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
     document.getElementById('resetSettings').addEventListener('click', () => vscode.postMessage({ type: 'resetSettings' }));
-    document.getElementById('rebuild').addEventListener('click', () => {
-      document.body.style.opacity = '0.6';
+    document.getElementById('rebuild')?.addEventListener('click', (event) => {
+      event.currentTarget.disabled = true;
+      event.currentTarget.textContent = 'Importing…';
       vscode.postMessage({ type: 'rebuild' });
     });
   </script>

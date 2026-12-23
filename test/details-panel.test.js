@@ -63,8 +63,9 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
       new Promise((resolve, reject) => pending.push({ period, resolve, reject })),
   };
   // Exercise the extension's message handler without starting VS Code or touching a store.
+  const history = { buildHistory: async () => ({ cliCalls: 1, cliSessions: 1, vscodeRequests: 1, vscodeSessions: 1, builtAt: new Date().toISOString() }) };
   const modules = new Map(Object.entries({
-    vscode, './usage': usage, './history': {}, './settings': require('../settings'),
+    vscode, './usage': usage, './history': { buildHistory: () => history.buildHistory() }, './settings': require('../settings'),
     fs: { existsSync: (/** @type {string} */ file) => !!summary && file.endsWith('session-store.db') },
     'node:crypto': require('node:crypto'), path: require('node:path'), os: { homedir: () => '/fixture' },
   }));
@@ -78,7 +79,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   const subscriptions = [];
   sandbox.module.exports.activate({ subscriptions, globalStorageUri: { fsPath: '/fixture' }, globalState });
 
-  return { warnings, state, commands, config, pending, webview, timers, subscriptions, items };
+  return { history, warnings, state, commands, config, pending, webview, timers, subscriptions, items };
 }
 
 test('the hard-stop lamp describes the configured action and distinguishes an empty policy', async () => {
@@ -136,12 +137,7 @@ test('long refresh intervals never overflow into a one-millisecond timer', () =>
 async function renderDetails(overrides = {}) {
   const { commands, pending, webview } = fixture();
   const opened = commands.get('copilotMeter.showDetails')();
-  pending[0].resolve({
-    period: 'month', totals: {}, percentiles: {}, vscode: {}, refs: [], files: [],
-    byTokenType: [], byInitiator: [], byEffort: [], byModel: [], byContext: [], byFinish: [],
-    byRepo: [], topSessions: [], topPrompts: [], hourly: [], weekday: [], daily: [], weekly: [], monthly: [],
-    ...overrides,
-  });
+  pending[0].resolve(detailsData(overrides));
   await opened;
   assert.match(webview.html, /<!DOCTYPE html>/);
   return webview.html;
@@ -350,4 +346,43 @@ test('missing context and token counts display a dash while measured zero remain
   assert.ok(html.includes('Tokens in / out</div><div class="v">— / 0</div>'));
   assert.ok(html.includes('Prompt tokens</div><div class="v">—</div>'));
   assert.ok(html.includes('Output tokens</div><div class="v">0</div>'));
+});
+
+/** @param {Record<string, unknown>} [overrides] */
+function detailsData(overrides = {}) {
+  return {
+    period: 'month', totals: {}, percentiles: {}, vscode: {}, refs: [], files: [],
+    byTokenType: [], byInitiator: [], byEffort: [], byModel: [], byContext: [], byFinish: [],
+    byRepo: [], topSessions: [], topPrompts: [], hourly: [], weekday: [], daily: [], weekly: [], monthly: [],
+    ...overrides,
+  };
+}
+
+test('disabled history offers no inactive rebuild button or pending import message', async () => {
+  const html = await renderDetails();
+  assert.doesNotMatch(html, /id="rebuild"|is being imported|session-state\/\*/);
+  assert.match(html, /History import is disabled/);
+});
+
+test('failed history import leaves a retry available and clears the error after success', async () => {
+  const { commands, pending, webview, history } = fixture({ importHistory: true });
+  const opened = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await opened;
+  const succeed = history.buildHistory;
+  history.buildHistory = async () => { throw new Error('private fixture path'); };
+  const retry = async () => {
+    const action = commands.get('message')({ type: 'rebuild' });
+    await new Promise(resolve => setImmediate(resolve));
+    pending.at(-1)?.resolve(detailsData());
+    await action;
+  };
+  await retry();
+  assert.match(webview.html, /History import failed/);
+  assert.match(webview.html, /id="rebuild"/);
+  assert.doesNotMatch(webview.html, /private fixture path|is being imported/);
+  history.buildHistory = succeed;
+  await retry();
+  assert.doesNotMatch(webview.html, /History import failed/);
+  assert.match(webview.html, /rebuilt/);
 });
