@@ -476,3 +476,23 @@ for (const deactivate of [false, true]) {
     assert.equal(runs, deactivate ? 1 : 2);
   });
 }
+
+for (const key of ['showVscodeChat', 'importHistory']) {
+  test(`turning off ${key} clears previously rendered workspace names before the next read`, async () => {
+    const { commands, config, pending, webview } = fixture({ importHistory: true });
+    const first = commands.get('copilotMeter.showDetails')();
+    pending[0].resolve(detailsData({ vscode: {
+      totals: { requests: 1 }, byWorkspace: [{ workspace: 'SampleWorkspace', requests: 1 }],
+      byModel: [], daily: [],
+    } }));
+    await first;
+    assert.match(webview.html, /SampleWorkspace/);
+    config.set(key, false);
+    commands.get('configuration')({ affectsConfiguration: () => true });
+    assert.equal(pending.length, 2);
+    assert.equal(webview.html.includes('SampleWorkspace'), false);
+    pending[1].resolve(detailsData());
+    await new Promise(resolve => setImmediate(resolve));
+    assert.doesNotMatch(webview.html, /SampleWorkspace/);
+  });
+}

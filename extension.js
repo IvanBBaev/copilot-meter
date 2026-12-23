@@ -499,22 +499,21 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
-      const prevPriority = cfg.statusBarPriority;
-      const previousStore = cfg.dbPath;
-      const wasImporting = cfg.importHistory;
-      const promptsVisible = !cfg.hidePrompts;
+      const previous = cfg;
       cfg = readConfig();
-      // Remove the previous view before waiting for the replacement SQLite queries.
-      if (panel && (cfg.dbPath !== previousStore || (promptsVisible && cfg.hidePrompts))) {
+      const changedStore = cfg.dbPath !== previous.dbPath;
+      // Remove hidden data immediately, before the replacement SQLite queries finish.
+      if (panel && (changedStore || (!previous.hidePrompts && cfg.hidePrompts) ||
+          (previous.showVscodeChat && !cfg.showVscodeChat) || (previous.importHistory && !cfg.importHistory))) {
         panel.webview.html = '<body><p role="status">Loading details…</p></body>';
       }
-      if (cfg.dbPath !== previousStore || cfg.importHistory !== wasImporting) {
+      if (changedStore || cfg.importHistory !== previous.importHistory) {
         historyStats = null;
         historyFailed = false;
         if (cfg.importHistory) void rebuildHistory();
       }
       // Priority is fixed at creation, so the item must be recreated to move it.
-      if (cfg.statusBarPriority !== prevPriority) {
+      if (cfg.statusBarPriority !== previous.statusBarPriority) {
         item.dispose();
         item = createItem();
         for (const it of Object.values(lamps)) it.dispose();
