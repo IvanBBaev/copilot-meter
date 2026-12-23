@@ -52,7 +52,11 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
         items.set(id, item);
         return item;
       },
-      createWebviewPanel: () => ({ webview, onDidDispose() {}, dispose() { webview.disposed = true; } }),
+      createWebviewPanel: () => ({
+        webview, reveal() {},
+        onDidDispose(/** @type {Function} */ listener) { commands.set('closePanel', listener); },
+        dispose() { webview.disposed = true; },
+      }),
       onDidChangeWindowState() {},
     },
   };
@@ -569,4 +573,21 @@ test('a summary failure cancels queued breakdown reads for that panel', async ()
   assert.match(webview.html, /Summary unavailable/);
   assert.equal(pending[0].isCurrent(), false);
   pending[0].resolve(detailsData());
+});
+
+test('each new details panel uses the current default while a reveal keeps the selected period', async () => {
+  const { commands, config, pending } = fixture();
+  const open = commands.get('copilotMeter.showDetails');
+  config.set('defaultDetailsPeriod', 'week');
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  const first = open();
+  const changed = commands.get('message')({ type: 'period', value: 'today' });
+  config.set('defaultDetailsPeriod', '30d');
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  const reveal = open();
+  commands.get('closePanel')();
+  const reopened = open();
+  assert.deepEqual(pending.map(read => read.period), ['week', 'today', 'today', 'today', '30d']);
+  for (const read of pending) read.resolve(detailsData());
+  await Promise.all([first, changed, reveal, reopened]);
 });

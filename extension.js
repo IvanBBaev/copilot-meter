@@ -148,7 +148,7 @@ function activate(context) {
   /** @type {vscode.WebviewPanel | undefined} */
   let panel;
   /** @type {Period} */
-  let panelPeriod = cfg.defaultDetailsPeriod;
+  let panelPeriod;
   let renderVersion = 0;
   /** @type {Promise<void> | undefined} */
   let refreshing;
@@ -432,6 +432,7 @@ function activate(context) {
     if (panel) {
       panel.reveal();
     } else {
+      panelPeriod = cfg.defaultDetailsPeriod;
       panel = vscode.window.createWebviewPanel('copilotMeter.details', 'Copilot Spend Guard', vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: false });
       panel.onDidDispose(() => { panel = undefined; });
       panel.webview.onDidReceiveMessage(async (msg) => {
