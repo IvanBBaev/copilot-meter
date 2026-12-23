@@ -31,7 +31,7 @@ test('Windows: the dialog is a WScript.Shell popup; text travels in environment 
   assert.match(call.env.SPEND_GUARD_TEXT, /First button \(Yes\): Allow \$0\.50 more today\nSecond button \(No, default\): Stop$/);
   assert.equal(call.env.SPEND_GUARD_TIMEOUT, '60');
   assert.equal(call.env.SPEND_GUARD_FLAGS, '4404');
-  assert.match(String(h.stateFile('allow-day')), /\|550\.00\n$/);
+  assert.match(String(h.stateFile('allow-day')), /\|550\|100:50\n$/);
 });
 
 test('Windows: No and a timed-out popup both stop', () => {

@@ -8,7 +8,7 @@ dates are those of the first commit.
 ## [Unreleased]
 
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
-Copilot CLI hook**. The hook is now version 6, and most changes to alerts and hard stops need it.
+Copilot CLI hook**. The hook is now version 7, and most changes to alerts and hard stops need it.
 
 ### Platforms and requirements
 
@@ -41,6 +41,14 @@ Copilot CLI hook**. The hook is now version 6, and most changes to alerts and ha
 - While VS Code is closed a call over the limit is refused at once. The refusal names a terminal command that
   turns hard stops off.
 - After **Stop** the session stays blocked until you send it a new prompt.
+- Limits, budget levels and percentages use the exact amounts and are never reached by rounding up.
+- A changed limit counts at once. A lift given for another limit or another `hardStopRepeatUsd` ends, and so do
+  all lifts when `hardStopAskToContinue` is turned off. After an answer that allows, other sessions no longer
+  wait for a stored refusal to expire.
+- Calls count by their own time: one stored late does not hide the latest effort, and one dated in the future
+  counts when its time comes.
+- A new `billingCycleStartDay` starts a new cycle for warnings and lifts. After the update a budget level that
+  was already announced can be announced once more, and a lifted monthly limit is asked about again.
 - Tool calls of sub-agents, nested ones included, count toward the session that started them.
 - The daily and monthly limits also count Copilot CLI sessions that exist only as logs.
 - With several VS Code windows, the dialog moves to another window when the one showing it is closed. It can

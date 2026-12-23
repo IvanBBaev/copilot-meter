@@ -31,14 +31,14 @@ test('settings validate and clamp every value', () => {
 
 test('periods: billing cycle starting on the 15th', () => {
   const p = periods(new Date(2026, 2, 5, 10, 0, 0), 15); // 5 March
-  assert.equal(p.cycleKey, '2026-02');
+  assert.equal(p.cycleKey, '2026-02-15');
   assert.equal(p.monthStart, new Date(2026, 1, 15).toISOString().slice(0, 19));
   assert.equal(p.dayStart, new Date(2026, 2, 5).toISOString().slice(0, 19));
   assert.equal(p.today, '2026-03-05');
   assert.equal(p.daysInMonth, 28);
   assert.equal(p.dayOfCycle, 19);
   const q = periods(new Date(2026, 11, 22, 23, 59), 1);
-  assert.equal(q.cycleKey, '2026-12');
+  assert.equal(q.cycleKey, '2026-12-01');
   assert.equal(q.dayOfCycle, 22);
   assert.equal(q.daysInMonth, 31);
 });
@@ -150,18 +150,18 @@ test('postToolUse is throttled per session; a sub-agent\'s agentStop shares the 
 
 test('threshold popups fire once per level, with the summary', async () => {
   const h = hookHome();
-  h.addUsage(SESSION, 1000); // 53% of 1,900
+  h.addUsage(SESSION, 1000); // 52.6% of 1,900
   h.config({ MAX_EFFORT_NOTICE: 0 });
   h.run('agentStop', { sessionId: SESSION });
   const text = await eventually(() => h.uiCalls(), /50% of monthly AI credits used/);
   assert.match(text, /Copilot: 50% of monthly AI credits used/);
-  assert.match(text, /Month:   1,000 \/ 1,900 credits \(\$10\.00\) — 53%/);
+  assert.match(text, /Month:   1,000 \/ 1,900 credits \(\$10\.00\) — 52%/);
   assert.match(text, /Session: 1,000 credits \(\$10\.00\), 1 calls, effort high/);
   assert.match(h.log(), /month 50% reached: 1000\.00 credits/);
   h.run('agentStop', { sessionId: SESSION });
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(h.calls().length, 1, 'no second popup for the same level');
-  h.addUsage(SESSION, 500); // 79%
+  h.addUsage(SESSION, 500); // 78.9%
   h.run('agentStop', { sessionId: SESSION });
   assert.match(await eventually(() => h.uiCalls(), /75%/), /Copilot: 75% of monthly AI credits used/);
 });
@@ -185,9 +185,9 @@ test('report prints the summary, including hard-stop settings and a pause', () =
   h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 10, HARD_STOP_PAUSED_UNTIL: Math.floor(Date.now() / 1000) + 3600 });
   const r = h.run('report');
   assert.equal(r.status, 0);
-  assert.match(r.stdout, /^Today:   5 credits \(\$0\.05\) — 6% of daily budget 90, 1 calls$/m);
+  assert.match(r.stdout, /^Today:   5 credits \(\$0\.05\) — 5% of daily budget 90\.4762, 1 calls$/m);
   assert.doesNotMatch(r.stdout, /Forecast/, 'only the extension and the command line forecast');
-  assert.match(r.stdout, /^Hard stops: paused until \d\d:\d\d$/m);
+  assert.match(r.stdout, /^Hard stops: paused until \d{4}-\d\d-\d\d \d\d:\d\d$/m);
 });
 
 test('popup shows the summary as an alert', async () => {

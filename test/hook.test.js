@@ -192,7 +192,7 @@ test('nested sub-agents, 2 and 3 deep: the session limit, a held Stop and Allow 
   h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
   h.expireCache();
   assert.equal(h.run('preToolUse', agentCall(2), { STUB_ANSWER: ALLOW }).stdout, '');
-  assert.equal(h.stateFile(`allow-session-${SESSION}`), '550.00\n');
+  assert.equal(h.stateFile(`allow-session-${SESSION}`), '550|100:50\n');
   assert.equal(h.run('preToolUse', agentCall(3), { STUB_ANSWER: STOP }).stdout, '', 'the Allow counts at every depth');
   assert.equal(h.dialogs(), 2);
   h.addUsage(SESSION, 60, { agent: CHAIN[2] });
@@ -211,7 +211,9 @@ test('nested sub-agents: max effort is the agent\'s own, and allowed for the ses
   assert.match(reasonOf(h.run('preToolUse', agentCall(3))), /reasoning effort max/);
   fs.writeFileSync(path.join(h.state, `allow-effort-${SESSION}`), '1\n');
   h.expireCache();
-  assert.equal(h.run('preToolUse', agentCall(3)).stdout, '');
+  assert.match(reasonOf(h.run('preToolUse', agentCall(3))), /reasoning effort max/, 'no lift while asking is off');
+  h.config({ HARD_STOP: 1, HARD_STOP_MAX_EFFORT: 1 });
+  assert.equal(h.run('preToolUse', agentCall(3), { STUB_ANSWER: STOP }).stdout, '');
 });
 
 test('nested sub-agents: a tool call before subagentStart, and after an ancestor has ended', (impl) => {
@@ -352,9 +354,10 @@ test('SEC-8 / UX-2: Allow lifts only the reached limit, by the configured step',
   const r = h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW });
   assert.equal(r.stdout, '', 'allowed');
   assert.match(h.uiCalls(), /Allow \$0\.50 more today/);
-  const [day, next] = String(h.stateFile('allow-day')).trim().split('|');
+  const [day, next, terms] = String(h.stateFile('allow-day')).trim().split('|');
   assert.match(day, /^\d{4}-\d{2}-\d{2}$/);
-  assert.equal(next, '550.00');
+  assert.equal(next, '550');
+  assert.equal(terms, '100:50', 'the limit and the step it was given for');
 
   // The day override does not lift the max-effort block: the next check asks about effort.
   h.expireCache();
@@ -383,7 +386,7 @@ test('a step of 0 allows for the rest of the period', (impl) => {
   h.config({ HARD_STOP: 1, HARD_STOP_MONTH: 100, HARD_STOP_REPEAT_CREDITS: 0 });
   h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW });
   assert.match(h.uiCalls(), /Allow for the rest of this month/);
-  assert.match(String(h.stateFile('allow-month')), /^\d{4}-\d{2}\|999999999999\n$/);
+  assert.match(String(h.stateFile('allow-month')), /^\d{4}-\d{2}-\d{2}\|999999999999\|[0-9.]+:0\n$/);
 });
 
 test('A session override does not apply to another session', (impl) => {
@@ -941,7 +944,7 @@ test('VS Code question: contents, and Allow for this session lifts the limit by 
   const r = await run.done;
   assert.deepEqual([r.status, r.stdout], [0, '']);
   assert.equal(h.stateFile('allow-session-all'), null);
-  assert.equal(h.stateFile(`allow-session-${SESSION}`), '550.00\n');
+  assert.equal(h.stateFile(`allow-session-${SESSION}`), '550|100:50\n');
   assertClean(h);
 });
 
@@ -1353,7 +1356,7 @@ test('chat: the question in VS Code works, with Stop and Allow kept per chat ses
   [q] = await questions(h);
   answer(h, q.id, { id: q.id, answer: 'allow-all' });
   assert.equal((await run.done).stdout, '');
-  assert.match(String(h.stateFile('allow-day')), /\|550\.00\n$/);
+  assert.match(String(h.stateFile('allow-day')), /\|550\|100:50\n$/);
   assertClean(h);
 });
 
@@ -1453,7 +1456,7 @@ async function answered(/** @type {ReturnType<typeof hookHome>} */ h, /** @type 
   return { q, ...(await run.done) };
 }
 const today = () => localDay(new Date());
-const month = () => today().slice(0, 7);
+const month = () => `${today().slice(0, 7)}-01`; // the first day of the billing cycle
 
 test('VS Code question: "this session" lifts the day or month limit for the asking session only', async (impl) => {
   for (const [limit, file, key, label] of [['DAY', 'allow-day', today(), 'Allow $0.50 more today'], ['MONTH', 'allow-month', month(), 'Allow $0.50 more this month']]) {
@@ -1462,7 +1465,7 @@ test('VS Code question: "this session" lifts the day or month limit for the aski
     assert.equal(r.q.allow, label);
     assert.equal(r.q.both, true);
     assert.deepEqual([r.status, r.stdout], [0, '']);
-    assert.equal(h.stateFile(`${file}-${SESSION}`), `${key}|550.00\n`);
+    assert.equal(h.stateFile(`${file}-${SESSION}`), `${key}|550|100:50\n`);
     assert.equal(h.stateFile(file), null);
     assert.match(h.log(), /allowed \((day|month), session [^)]*\): Allow .* \(this session\)/);
     h.expireCache();
@@ -1476,13 +1479,13 @@ test('VS Code question: "this session" lifts the day or month limit for the aski
     h.expireCache();
     alive(h);
     assert.equal((await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow-all')).stdout, '');
-    assert.equal(h.stateFile(file), `${key}|610.00\n`);
+    assert.equal(h.stateFile(file), `${key}|610|100:50\n`);
     h.expireCache();
     assert.equal(h.run('preToolUse', { sessionId: 'sess-other' }).stdout, '');
     // The lift of an ended session goes, the shared one stays.
     h.run('sessionEnd', { sessionId: SESSION });
     assert.equal(h.stateFile(`${file}-${SESSION}`), null);
-    assert.equal(h.stateFile(file), `${key}|610.00\n`);
+    assert.equal(h.stateFile(file), `${key}|610|100:50\n`);
     assertClean(h);
   }
 });
@@ -1492,13 +1495,13 @@ test('VS Code question: "all sessions" raises the session limit of every session
   h.addUsage('sess-other', 540);
   h.addUsage('sess-big', 560);
   assert.equal((await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow-all')).stdout, '');
-  assert.equal(h.stateFile('allow-session-all'), `${today()}|550.00\n`);
+  assert.equal(h.stateFile('allow-session-all'), `${today()}|550|100:50\n`);
   assert.equal(h.stateFile(`allow-session-${SESSION}`), null);
   assert.equal(h.run('preToolUse', { sessionId: 'sess-other' }).stdout, '', 'below the raised limit');
   alive(h);
   assert.equal(decision((await answered(h, h.start('preToolUse', { sessionId: 'sess-big' }), 'stop')).stdout)?.permissionDecision, 'deny', 'above it');
   h.run('sessionEnd', { sessionId: SESSION });
-  assert.equal(h.stateFile('allow-session-all'), `${today()}|550.00\n`, 'outlives the session that allowed it');
+  assert.equal(h.stateFile('allow-session-all'), `${today()}|550|100:50\n`, 'outlives the session that allowed it');
   assertClean(h);
 });
 
@@ -1508,15 +1511,16 @@ test('lifts: only a valid file for this period counts, the most permissive one w
   fs.mkdirSync(h.state, { recursive: true });
   const limits = { SESSION: ['allow-session-all', `allow-session-${SESSION}`], DAY: ['allow-day', `allow-day-${SESSION}`], MONTH: ['allow-month', `allow-month-${SESSION}`] };
   for (const [limit, [shared, own]] of Object.entries(limits)) {
-    h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, [`HARD_STOP_${limit}`]: 100 });
+    h.config({ HARD_STOP: 1, [`HARD_STOP_${limit}`]: 100 });
     const key = limit === 'MONTH' ? month() : today();
     const line = (/** @type {string} */ name, /** @type {string|number} */ v) => (name === `allow-session-${SESSION}` ? `${v}\n` : `${key}|${v}\n`);
     /** @param {Record<string, string>} files */
     const allows = (files) => {
       for (const f of Object.values(limits).flat()) fs.rmSync(path.join(h.state, f), { force: true });
       for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(h.state, f), text);
+      fs.rmSync(path.join(h.state, `stopped-${SESSION}`), { force: true });
       h.expireCache();
-      return h.run('preToolUse', { sessionId: SESSION }).stdout === '';
+      return h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP }).stdout === '';
     };
     assert.equal(allows({}), false, limit);
     for (const name of [shared, own]) {
@@ -1648,4 +1652,268 @@ test('session-end notices: sessions that end together share one notice, each wit
     h.run('sessionEnd', { sessionId: 'two' });
     assert.match(readNotice(h, 'session-end').text, /^Copilot session cost: 200 credits \(\$2\.00\)\. Today/);
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Exact amounts, event times, and decisions that must not outlive the settings behind them
+
+/** Decision of a preToolUse call: 'allow' or 'deny'. */
+const gate = (/** @type {ReturnType<typeof hookHome>} */ h, sid = SESSION, /** @type {Record<string, string>} */ env = { STUB_ANSWER: STOP }) =>
+  decision(h.run('preToolUse', { sessionId: sid }, env).stdout)?.permissionDecision || 'allow';
+const DAY_MS = 86400000;
+
+test('exact amounts: a limit is reached at the full amount, not when rounding gets there', (impl) => {
+  for (const limit of ['SESSION', 'DAY', 'MONTH']) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 0.999999999);
+    h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, [`HARD_STOP_${limit}`]: 1 });
+    assert.equal(gate(h), 'allow', limit);
+    h.addUsage(SESSION, 0.000000001);
+    h.expireCache();
+    assert.equal(gate(h), 'deny', limit);
+  }
+});
+
+test('exact amounts: Allow continues from the exact spend', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 1.000000001);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 1, HARD_STOP_REPEAT_CREDITS: 1 });
+  assert.equal(gate(h, SESSION, { STUB_ANSWER: ALLOW }), 'allow');
+  assert.match(String(h.stateFile(`allow-session-${SESSION}`)), /^2\.000000001\|/);
+});
+
+test('exact amounts: budget levels and percentages never round up, exact ones count', (impl) => {
+  /** @param {number} credits @param {number} budget @param {number} workdays */
+  const reached = (credits, budget, workdays) => {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, credits);
+    h.config({ MONTHLY_BUDGET: budget, WORKDAYS: workdays, POPUPS: 1, MAX_EFFORT_NOTICE: 0 });
+    h.run('agentStop', { sessionId: SESSION });
+    return { log: (h.log().match(/(month|day) \d+% reached/g) || []).join(), report: h.run('report').stdout };
+  };
+  assert.equal(reached(90, 1900, 21).log, '', 'the daily budget is 90.476, not 90');
+  assert.equal(reached(90.48, 1900, 21).log, 'day 100% reached');
+  assert.equal(reached(499.999, 1000, 1).log, '', '49.9999%');
+  assert.equal(reached(500, 1000, 1).log, 'month 50% reached');
+  // 1.07 has no exact binary form: 100% of it must still be 100%.
+  assert.match(reached(1.07, 1.07, 1).report, /100% of daily budget 1\.07, .*\n.* — 100%/);
+  assert.match(reached(1.069999999, 1.07, 1).report, / 99% of daily budget 1\.07, .*\n.* — 99%/);
+  assert.equal(reached(0.535, 1.07, 2).log, 'month 50% reached');
+});
+
+test('small amounts and fractional limits are not shown as 0 or as another number', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 0.05);
+  h.config({ MONTHLY_BUDGET: 1, WORKDAYS: 20 });
+  assert.match(h.run('report').stdout, /^Today: {3}0\.05 credits \(\$0\.00\) — 100% of daily budget 0\.05, 1 calls\nMonth: {3}0\.05 \/ 1 credits \(\$0\.00\) — 5%/);
+  h.addUsage(SESSION, 2);
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 1.5 });
+  assert.match(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecisionReason, /has used 2 AI credits \(\$0\.02\)\. Limit: 1\.5 \(/);
+});
+
+test('a row written late does not replace the latest effort, also when it is read later', (impl) => {
+  const h = hookHome({ impl });
+  const at = (/** @type {number} */ ago) => new Date(Date.now() - ago).toISOString();
+  h.addUsage(SESSION, 1, { effort: 'high', at: at(1000) });
+  h.addUsage(SESSION, 1, { effort: 'max', at: at(60000) });
+  h.config({ HARD_STOP: 1, HARD_STOP_MAX_EFFORT: 1, HARD_STOP_ASK: 0 });
+  assert.equal(gate(h), 'allow');
+  h.addUsage(SESSION, 1, { effort: 'max', at: at(50000) });
+  h.expireCache();
+  assert.equal(gate(h), 'allow');
+  // The same second with and without a fraction: .5 is the later one.
+  const t = Math.floor(Date.now() / 1000) * 1000 - 500;
+  h.addUsage(SESSION, 1, { effort: 'high', at: new Date(t).toISOString() });
+  h.addUsage(SESSION, 1, { effort: 'max', at: new Date(t - 500).toISOString().replace('.000Z', 'Z') });
+  h.expireCache();
+  assert.equal(gate(h), 'allow');
+  h.addUsage(SESSION, 1, { effort: 'max' });
+  h.expireCache();
+  assert.equal(gate(h), 'deny');
+});
+
+test('calls dated in the future count when their time comes, not before', async (impl) => {
+  for (const limit of ['SESSION', 'DAY', 'MONTH']) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 1);
+    h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, [`HARD_STOP_${limit}`]: 100 });
+    assert.equal(gate(h), 'allow');
+    h.addUsage(SESSION, 500, { at: new Date(Date.now() + 40 * DAY_MS).toISOString(), effort: 'max' });
+    h.expireCache();
+    assert.equal(gate(h), 'allow', limit);
+    if (limit !== 'SESSION') continue;
+    h.addUsage(SESSION, 500, { at: new Date(Date.now() + 2500).toISOString() });
+    h.addUsage(SESSION, 1);
+    h.expireCache();
+    assert.equal(gate(h), 'allow');
+    await new Promise((r) => setTimeout(r, 2600));
+    h.expireCache();
+    assert.equal(gate(h), 'deny', 'now it is a past call');
+  }
+});
+
+test('period bounds are compared as times: every timestamp format of SQLite counts', (impl) => {
+  const h = hookHome({ impl });
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  const sql = (/** @type {number} */ ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+  h.addUsage(SESSION, 5, { at: sql(midnight.getTime()) });
+  h.addUsage(SESSION, 7, { at: sql(midnight.getTime() - 1000) });
+  h.addUsage(SESSION, 20, { at: `${new Date(midnight.getTime() + 3600000).toISOString().slice(0, 19)}+01:00` });
+  h.addUsage(SESSION, 40, { at: `${new Date(midnight.getTime() + 3540000).toISOString().slice(0, 19)}+01:00` });
+  assert.match(h.run('report').stdout, /^Today: {3}25 credits .* 2 calls$/m);
+});
+
+test('the store is read at its literal path, whatever characters the home has', (impl) => {
+  const h = hookHome({ impl, prefix: 'home #1?%20 -' });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_MONTH: 100 });
+  assert.equal(gate(h), 'deny');
+  assert.equal(h.stateFile('last-error'), null);
+});
+
+test('another billing day is another cycle: its warning and its lift are its own', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  // Two of these cycles start in the same calendar month.
+  for (const day of [2, 3, 4, 4]) {
+    h.config({ MONTHLY_BUDGET: 1000, WORKDAYS: 1, MAX_EFFORT_NOTICE: 0, CYCLE_START_DAY: day });
+    h.run('agentStop', { sessionId: SESSION });
+  }
+  assert.equal(h.log().match(/month 50% reached/g)?.length, 3);
+  for (const [day, expected] of /** @type {const} */ ([[2, 'allow'], [3, 'deny']])) {
+    h.config({ HARD_STOP: 1, HARD_STOP_MONTH: 100, CYCLE_START_DAY: day });
+    assert.equal(gate(h, SESSION, { STUB_ANSWER: day === 2 ? ALLOW : STOP }), expected);
+  }
+});
+
+test('a changed limit counts at once, not when the cached decision expires', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  for (const [limit, expected] of /** @type {const} */ ([[1000, 'allow'], [100, 'deny'], [1000, 'allow']])) {
+    h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: limit });
+    assert.equal(gate(h), expected, String(limit));
+  }
+});
+
+test('a lift belongs to the limit it was given for, and ends when asking is turned off', (impl) => {
+  /** @type {[string, Record<string, number>[]][]} */
+  const cases = [
+    ['SESSION', [{ HARD_STOP_SESSION: 50 }, { HARD_STOP_REPEAT_CREDITS: 10 }, { HARD_STOP_ASK: 0 }]],
+    ['DAY', [{ HARD_STOP_DAY: 50 }, { HARD_STOP_ASK: 0 }]],
+    ['MONTH', [{ HARD_STOP_MONTH: 50 }]],
+  ];
+  for (const [limit, changes] of cases) {
+    for (const change of changes) {
+      const h = hookHome({ impl });
+      h.addUsage(SESSION, 500);
+      const config = { HARD_STOP: 1, [`HARD_STOP_${limit}`]: 100, HARD_STOP_REPEAT_CREDITS: 50 };
+      h.config(config);
+      assert.equal(gate(h, SESSION, { STUB_ANSWER: ALLOW }), 'allow');
+      h.expireCache();
+      assert.equal(gate(h), 'allow', 'the lift holds');
+      h.config({ ...config, ...change });
+      assert.equal(gate(h), 'deny', `${limit} ${JSON.stringify(change)}`);
+    }
+  }
+});
+
+test('Allow in one session ends the cached denials of the others', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_REPEAT_CREDITS: 50 });
+  assert.equal(gate(h), 'deny');
+  assert.equal(gate(h, 'sess-other', { STUB_ANSWER: ALLOW }), 'allow');
+  assert.equal(gate(h), 'allow', 'without waiting for the cache');
+});
+
+test('a clock set back does not prolong a cached decision or silence checks and errors', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 1000);
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 5000, MAX_EFFORT_NOTICE: 0 });
+  assert.equal(gate(h), 'allow');
+  const cache = path.join(h.state, `hard-${SESSION}`);
+  fs.writeFileSync(cache, fs.readFileSync(cache, 'utf8').replace(/^\d+/, String(nowSec() + 200)));
+  h.addUsage(SESSION, 5000);
+  assert.equal(gate(h), 'deny');
+  const future = `${nowSec() + 3600}\n`;
+  fs.writeFileSync(path.join(h.state, `last-check-${SESSION}`), future);
+  h.run('postToolUse', { sessionId: SESSION });
+  assert.match(h.log(), /month 300% reached/);
+  fs.writeFileSync(path.join(h.state, 'last-error'), future);
+  fs.writeFileSync(h.db, 'garbage');
+  h.run('postToolUse', { sessionId: 'sess-other' });
+  assert.match(h.log(), /error: usage query failed/);
+});
+
+test('session ids that differ in case, or that are names the hook uses itself, share no state', (impl) => {
+  const h = hookHome({ impl });
+  const ids = ['Sample', 'all', 'none', 'day'];
+  for (const id of ['sample', ...ids]) h.addUsage(id, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_REPEAT_CREDITS: 50 });
+  assert.equal(gate(h, 'Sample', { STUB_ANSWER: ALLOW }), 'allow');
+  assert.equal(gate(h, 'Sample'), 'allow');
+  assert.equal(gate(h, 'sample'), 'deny');
+  const line = `${today()}|999999999999\n`;
+  fs.writeFileSync(path.join(h.state, 'allow-session-all'), line);
+  assert.equal(gate(h, 'all'), 'allow');
+  h.run('sessionEnd', { sessionId: 'all' });
+  assert.equal(h.stateFile('allow-session-all'), line, 'the lift for every session is not the state of a session named all');
+  // The cached decision of a session named none is not that of a call without an id.
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_ASK: 0 });
+  fs.writeFileSync(path.join(h.state, 'allow-day-none'), line);
+  gate(h, 'none');
+  assert.equal(decision(h.run('preToolUse', {}).stdout)?.permissionDecision, 'deny');
+});
+
+for (const broken of ['missing', 'unreadable']) {
+  test(`the end of a session drops its state also when the store is ${broken}`, (impl) => {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 500);
+    h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+    assert.equal(gate(h, SESSION, { STUB_ANSWER: ALLOW }), 'allow');
+    assert.notEqual(h.stateFile(`allow-session-${SESSION}`), null);
+    fs.rmSync(h.db);
+    if (broken === 'unreadable') fs.writeFileSync(h.db, 'garbage');
+    h.run('sessionEnd', { sessionId: SESSION });
+    assert.equal(h.stateFile(`allow-session-${SESSION}`), null);
+    assert.equal(h.stateFile(`hard-${SESSION}`), null);
+  });
+}
+
+test('a monthly warning does not lower the daily level already shown', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ MONTHLY_BUDGET: 1000, WORKDAYS: 2, MAX_EFFORT_NOTICE: 0 });
+  fs.mkdirSync(h.state, { recursive: true });
+  const day = path.join(h.state, `day-${today()}`);
+  fs.writeFileSync(day, '300\nbudget 500\n');
+  h.run('agentStop', { sessionId: SESSION });
+  assert.match(h.log(), /month 50% reached/);
+  assert.equal(fs.readFileSync(day, 'utf8'), '300\nbudget 500\n');
+});
+
+test('the report names the date on which a pause ends', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 5);
+  const until = new Date(Date.now() + DAY_MS);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 10, HARD_STOP_PAUSED_UNTIL: Math.floor(until.getTime() / 1000) });
+  const p = (/** @type {number} */ n) => String(n).padStart(2, '0');
+  assert.ok(h.run('report').stdout.endsWith(`Hard stops: paused until ${localDay(until)} ${p(until.getHours())}:${p(until.getMinutes())}`));
+});
+
+test('zero-padded whole numbers in the configuration are decimal', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 1000);
+  h.config({ CYCLE_START_DAY: '010', MAX_EFFORT_NOTICE: 0, THROTTLE_SEC: '0060' });
+  fs.mkdirSync(h.state, { recursive: true });
+  fs.writeFileSync(path.join(h.state, `last-check-${SESSION}`), `${nowSec() - 9}\n`);
+  h.run('postToolUse', { sessionId: SESSION });
+  assert.equal(h.log(), '', 'throttled');
+  h.run('agentStop', { sessionId: SESSION });
+  assert.match(stateName(h, 'month-'), /-10$/);
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 1, HARD_STOP_PAUSED_UNTIL: `0${nowSec() + 600}.0` });
+  assert.equal(gate(h), 'allow');
+  h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 1, HARD_STOP_PAUSED_UNTIL: '00008.0' });
+  assert.equal(gate(h), 'deny');
 });

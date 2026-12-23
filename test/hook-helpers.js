@@ -89,16 +89,17 @@ function assertScratch(home, hookDir, env) {
 const BASH_OK = process.platform !== 'win32' && fs.existsSync('/bin/bash') && fs.existsSync('/usr/bin/sqlite3');
 
 /**
- * @param {{ impl?: 'node'|'bash', platform?: 'darwin'|'win32'|'linux', tools?: string[], format?: 'exec'|'shell' }} [o]
+ * @param {{ impl?: 'node'|'bash', platform?: 'darwin'|'win32'|'linux', tools?: string[], format?: 'exec'|'shell', prefix?: string }} [o]
  *   impl: which implementation runs (default node). platform simulates that platform's UI
  *   commands (test-overrides.json). It defaults to darwin, not to the host, so that the shared
  *   tests see the same dialogs everywhere; hook-platforms.test.js covers the others. tools limits the stub programs that exist (default: all).
+ *   prefix starts the name of the scratch home.
  */
 function hookHome(o = {}) {
   const impl = o.impl || 'node';
   const platform = o.platform || 'darwin';
   if (impl === 'bash' && !BASH_OK) throw new Error('test harness: the bash hook needs /bin/bash and /usr/bin/sqlite3');
-  const home = tempDir();
+  const home = tempDir(o.prefix);
   const db = path.join(home, 'session-store.db');
   const d = new DatabaseSync(db);
   d.exec(USAGE_SCHEMA);

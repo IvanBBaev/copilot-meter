@@ -46,7 +46,7 @@
 
 set -u
 
-HOOK_VERSION=6
+HOOK_VERSION=7
 
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
@@ -211,7 +211,7 @@ EVENT="${1:-report}"
 mkdir -p "$STATE_DIR"
 
 ID_RE='^[A-Za-z0-9-]{1,64}$'
-now=$(date +%s)
+read -r now local_day <<< "$(date '+%s %Y-%m-%d')"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${1//$'\n'/ }" >> "$LOG"; }
 # read_num FILE: prints the file's first line if it is a number, else nothing.
@@ -220,6 +220,22 @@ read_num() {
   [ -r "$1" ] && IFS= read -r v < "$1"
   v="${v%$'\r'}"
   [[ "$v" =~ ^[0-9]{1,15}(\.[0-9]{1,9})?$ ]] && printf '%s' "$v"
+}
+# recent FILE SECONDS: whether the time in FILE is less than SECONDS ago. One in the future (the clock
+# was set back) is not.
+recent() {
+  local v
+  v="$(read_num "$1")"; v="${v%%.*}"
+  [ -n "$v" ] && (( now - 10#$v >= 0 && now - 10#$v < $2 ))
+}
+# state_id ID: sets state_key, the part of a state file's name that stands for the id. The state folder
+# can be on a case-insensitive volume, and all, none, day, month and notified-* are names used here:
+# such an id is written as "." and its bytes in hex. No range in the pattern: a locale can fold its case.
+state_id() {
+  case "$1" in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*|all|none|day|month|notified-*) state_key=".$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n')" ;;
+    *) state_key="$1" ;;
+  esac
 }
 # write_state FILE TEXT: through a temp file and a rename, so a reader never sees half a file.
 write_state() { printf '%s\n' "$2" > "$1.$$.tmp" && mv -f "$1.$$.tmp" "$1"; }
@@ -239,9 +255,7 @@ read_level() {
 write_level() { write_state "$1" "$2"$'\n'"budget $3"; } # FILE LEVEL BUDGET
 # Logs an error at most once a minute (state/last-error is the extension's health signal).
 log_error() {
-  local last
-  last="$(read_num "$STATE_DIR/last-error")"
-  if [ -z "$last" ] || (( now - ${last%%.*} >= 60 )); then
+  if ! recent "$STATE_DIR/last-error" 60; then
     write_state "$STATE_DIR/last-error" "$now"
     log "error: $1"
   fi
@@ -251,8 +265,7 @@ if [ -n "$RUNTIME_GONE" ]; then
   case "$EVENT" in
     report|popup) ;;
     *)
-      last="$(read_num "$STATE_DIR/runtime-missing")"
-      if [ -z "$last" ] || (( now - ${last%%.*} >= 3600 )); then
+      if ! recent "$STATE_DIR/runtime-missing" 3600; then
         write_state "$STATE_DIR/runtime-missing" "$now"
         log "hook runtime not found: $RUNTIME_GONE; the bash hook runs instead (install the hook again)"
       fi
@@ -261,9 +274,8 @@ if [ -n "$RUNTIME_GONE" ]; then
 fi
 if [ -n "$RUNTIME_FAILED" ]; then
   # state/runtime-failed is read by the hook status (each failure); the log line is hourly.
-  last="$(read_num "$STATE_DIR/runtime-failed-logged")"
   write_state "$STATE_DIR/runtime-failed" "$now"
-  if [ -z "$last" ] || (( now - ${last%%.*} >= 3600 )); then
+  if ! recent "$STATE_DIR/runtime-failed-logged" 3600; then
     write_state "$STATE_DIR/runtime-failed-logged" "$now"
     log "hook runtime failed: $RUNTIME_FAILED; the bash hook ran instead"
   fi
@@ -417,6 +429,13 @@ if [ -n "$payload" ] && [ -x "$SQLITE" ]; then
   case "$host" in cli|chat) ;; *) host="" ;; esac
 fi
 
+# The payload's id in file names, and its decision cache: see "policy" below.
+raw_key=none
+[ -n "$raw_id" ] && { state_id "$raw_id"; raw_key="$state_key"; }
+cache="$STATE_DIR/hard-$raw_key"
+# Sets state_key for the session the call belongs to.
+session_file_key() { if [ -n "$session_id" ]; then state_id "$session_id"; else state_key=none; fi; }
+
 # Dialog locks (state/ask-*.lock, see the hard stop below). The owner file holds "<pid> <token>
 # <session>"; the session is missing in locks of earlier versions.
 mtime_of() { if [ "$REAL_OS" = darwin ]; then stat -f %m "$1" 2>/dev/null; else stat -c %Y "$1" 2>/dev/null; fi; }
@@ -483,7 +502,7 @@ case "$EVENT" in
     exit 0
     ;;
   subagentStop)
-    [ -n "$agent_field" ] && rm -f "$STATE_DIR/agent-$agent_field" "$STATE_DIR/hard-$agent_field"
+    [ -n "$agent_field" ] && state_id "$agent_field" && rm -f "$STATE_DIR/agent-$agent_field" "$STATE_DIR/hard-$state_key"
     exit 0
     ;;
   userPromptSubmitted)
@@ -491,9 +510,9 @@ case "$EVENT" in
     # Prompts that sub-agents receive carry an agentId and do not count.
     # A chat without a session id is kept under "none", like its Stop.
     if [ -z "$agent_field" ] && { [ -n "$raw_id" ] || [ "$host" = chat ]; }; then
-      rm -f "$STATE_DIR/stopped-${raw_id:-none}" "$STATE_DIR/hard-${raw_id:-none}"
+      rm -f "$STATE_DIR/stopped-$raw_key" "$cache"
       # So is a dialog whose hook was killed: take_lock must not record it as Stop after this prompt.
-      for name in "$raw_id" day month; do
+      for name in "$raw_key" day month; do
         lock="$STATE_DIR/ask-$name.lock"
         read_owner "$lock"
         [ -n "$raw_id" ] && [ "$owner_sid" = "$raw_id" ] && lock_stale "$lock" && rm -rf "$lock"
@@ -524,7 +543,8 @@ fi
 # sessionEnd: drop the session's state.
 end_session() {
   [ "$EVENT" = sessionEnd ] && [ -n "$session_id" ] && [ -z "$agent_id" ] || return 0
-  local s="$session_id"
+  local s
+  session_file_key; s="$state_key"
   rm -f "$STATE_DIR/max-$s" "$STATE_DIR/hard-$s" "$STATE_DIR/hard-notified-$s" "$STATE_DIR/allow-session-$s" \
     "$STATE_DIR/allow-day-$s" "$STATE_DIR/allow-month-$s" "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
 }
@@ -554,15 +574,15 @@ case "$EVENT" in
     # Nothing to show: no usage query (HOOK-8).
     if { [ "$SYSTEM_ALERTS" = 0 ] || { [ "$POPUPS" = 0 ] && [ "$MAX_EFFORT_NOTICE" = 0 ]; }; } && { [ "$EVENT" != sessionEnd ] || [ "$SESSION_SUMMARY" = 0 ]; }; then
       end_session
-      cleanup "$(date +%Y-%m-%d)"
+      cleanup "$local_day"
       exit 0
     fi
     # postToolUse fires after every tool call, agentStop after every sub-agent: one check per
     # session per throttle interval. The main agent's agentStop (end of a turn) always checks.
     if [ "$EVENT" = postToolUse ] || { [ "$EVENT" = agentStop ] && [ -n "$agent_id" ]; }; then
-      stamp="$STATE_DIR/last-check-${session_id:-none}"
-      last="$(read_num "$stamp")"
-      [ -n "$last" ] && (( now - ${last%%.*} < THROTTLE_SEC )) && exit 0
+      session_file_key
+      stamp="$STATE_DIR/last-check-$state_key"
+      recent "$stamp" "$THROTTLE_SEC" && exit 0
       write_state "$stamp" "$now"
     fi
     ;;
@@ -641,11 +661,10 @@ session_end_notice() {
 # Usage could not be read. Log (at most once a minute), notify once an hour while hard stops are on,
 # then allow the call or, with "fail closed", deny it.
 usage_failed() {
-  local what="$1" last text
+  local what="$1" text
   log_error "$what"
   if [ "$EVENT" = preToolUse ]; then
-    last="$(read_num "$STATE_DIR/error-notified")"
-    if [ -z "$last" ] || (( now - ${last%%.*} >= 3600 )); then
+    if ! recent "$STATE_DIR/error-notified" 3600; then
       write_state "$STATE_DIR/error-notified" "$now"
       if [ "$HARD_FAIL_CLOSED" = 1 ]; then
         text="Hard stops block every tool call until usage can be read again. $what"
@@ -661,19 +680,25 @@ usage_failed() {
     exit 0
   fi
   case "$EVENT" in report|popup) echo "$TITLE: $what" >&2; exit 1 ;; esac
+  end_session   # the session is over, whether its cost can be read or not
   exit 0
 }
 
-cache="$STATE_DIR/hard-${raw_id:-none}"
+# The 15-second decision cache for preToolUse: "<until>|<policy>|<reason>". It counts only for the
+# settings and the day it was decided for.
+policy="$local_day,$CYCLE_DAY,$HARD_SESSION,$HARD_DAY,$HARD_MONTH,$HARD_MAX_EFFORT,$HARD_ASK,$HARD_REPEAT,$USD_PER_CREDIT,$SYSTEM_ALERTS"
 if [ "$EVENT" = "preToolUse" ]; then
   # A preToolUse hook that fails denies the call, so every path here must exit 0.
   [ "$HARD_STOP" = "1" ] || exit 0
   (( HARD_PAUSED_UNTIL > now )) && exit 0
   if [ -r "$cache" ]; then
     cached_until=""
+    cached_policy=""
     cached_reason=""
-    IFS='|' read -r cached_until cached_reason < "$cache"
-    if [[ "${cached_until:-}" =~ ^[0-9]{1,15}$ ]] && (( now < cached_until && cached_until - now <= 300 )); then
+    IFS='|' read -r cached_until cached_policy cached_reason < "$cache"
+    # More time left than it was written with: the clock was set back.
+    if [[ "${cached_until:-}" =~ ^[0-9]{1,15}$ ]] && [ "$cached_policy" = "$policy" ] \
+      && (( now < 10#$cached_until && 10#$cached_until - now <= HARD_CACHE_SEC )); then
       [ -n "${cached_reason:-}" ] && emit_deny "$cached_reason"
       exit 0
     fi
@@ -689,7 +714,9 @@ no_store=0
 
 # Credits for this billing month / local day / session, the effort of the latest model call of this
 # agent (sub-agent rows carry agent_id, the main agent's rows have none), and the calendar keys.
-# created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"), so bounds are built the same way.
+# Rows are placed by the time of the call, never by row id: a call can be stored after a later one.
+# julianday reads every format SQLite writes. A call dated in the future does not count yet; one
+# without a readable time counts for its session only, as the oldest.
 # Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
 # A sub-agent id with no map file is looked up once among recent rows by agent_id and remembered.
 # Ids only ever hold [A-Za-z0-9-] (validated above); every other value is a number built here.
@@ -700,8 +727,9 @@ run_usage_query() {
   if [ -n "$raw_id" ] && [ -z "$agent_id" ]; then lookup=1; fi
   sql="
     WITH b AS (
-      SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
-             strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
+      SELECT julianday('now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
+             julianday('now', 'localtime', 'start of day', 'utc') AS d,
+             julianday('now') AS n
     ),
     mx AS (SELECT COALESCE(MAX(id), 0) AS id FROM assistant_usage_events),
     s AS (
@@ -714,28 +742,29 @@ run_usage_query() {
                                         ORDER BY id DESC LIMIT 1), '$raw_id')
         ELSE '$raw_id' END AS id
     ),
-    a AS (SELECT CASE WHEN '$agent_id' <> '' THEN '$agent_id' WHEN s.id <> '$raw_id' THEN '$raw_id' ELSE '' END AS id FROM s)
+    a AS (SELECT CASE WHEN '$agent_id' <> '' THEN '$agent_id' WHEN s.id <> '$raw_id' THEN '$raw_id' ELSE '' END AS id FROM s),
+    own AS (SELECT id, agent_id, total_nano_aiu, reasoning_effort, COALESCE(julianday(created_at), 0) AS t
+            FROM assistant_usage_events WHERE session_id = (SELECT id FROM s))
     SELECT
-      printf('%.2f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9),
-      printf('%.2f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
-      printf('%.2f', COALESCE((SELECT SUM(total_nano_aiu) FROM assistant_usage_events WHERE session_id = (SELECT id FROM s)), 0) / 1e9),
-      (SELECT COUNT(*) FROM assistant_usage_events WHERE session_id = (SELECT id FROM s)),
-      COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0),
-      COALESCE((SELECT NULLIF(reasoning_effort, '') FROM assistant_usage_events
-                WHERE session_id = (SELECT id FROM s)
+      printf('%.9f', COALESCE(SUM(e.nano), 0) / 1e9),
+      printf('%.9f', COALESCE(SUM(CASE WHEN e.t >= b.d THEN e.nano END), 0) / 1e9),
+      printf('%.9f', COALESCE((SELECT SUM(total_nano_aiu) FROM own WHERE t <= (SELECT n FROM b)), 0) / 1e9),
+      (SELECT COUNT(*) FROM own WHERE t <= (SELECT n FROM b)),
+      COALESCE(SUM(CASE WHEN e.t >= b.d THEN 1 ELSE 0 END), 0),
+      COALESCE((SELECT NULLIF(reasoning_effort, '') FROM own
+                WHERE t <= (SELECT n FROM b)
                   AND (CASE WHEN (SELECT id FROM a) = '' THEN agent_id IS NULL ELSE agent_id = (SELECT id FROM a) END)
-                ORDER BY id DESC LIMIT 1), '-'),
+                ORDER BY t DESC, id DESC LIMIT 1), '-'),
       COALESCE(NULLIF((SELECT id FROM s), ''), '-'),
-      strftime('%Y-%m', 'now', 'localtime', '-$shift_days days'),
+      date('now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days'),
       date('now', 'localtime'),
       CAST(strftime('%d', 'now', 'localtime') AS INTEGER),
       CAST(strftime('%d', 'now', 'localtime', '-$shift_days days', 'start of month', '+1 month', '-1 day') AS INTEGER),
-      strftime('%H:%M', $HARD_PAUSED_UNTIL, 'unixepoch', 'localtime'),
+      strftime('%Y-%m-%dT%H:%M', $HARD_PAUSED_UNTIL, 'unixepoch', 'localtime'),
       (SELECT id FROM mx),
-      date('now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days'),
       COALESCE(date('$CHAT_DATE') = '$CHAT_DATE', 0)
-    FROM assistant_usage_events e, b
-    WHERE e.created_at >= b.m;"
+    FROM (SELECT total_nano_aiu AS nano, julianday(created_at) AS t FROM assistant_usage_events) e, b
+    WHERE e.t BETWEEN b.m AND b.n;"
   if [ "$no_store" = 1 ]; then
     "$SQLITE" -safe -batch -noheader -separator ' ' :memory: "CREATE TABLE assistant_usage_events
       (id INTEGER, session_id TEXT, agent_id TEXT, total_nano_aiu INTEGER, reasoning_effort TEXT, created_at TEXT); $sql" 2>"$errf"
@@ -748,8 +777,8 @@ read_usage() {
   out="$(run_usage_query)"
   [ -s "$errf" ] && err="$(head -c 300 "$errf" | tr '\n' ' ')"
   rm -f "$errf"
-  month_cr="" day_cr="" sess_cr="" sess_calls="" day_calls="" effort="" resolved="" cycle_key="" today="" dom="" dim="" paused_hm="" max_id="" cycle_first="" chat_real=""
-  read -r month_cr day_cr sess_cr sess_calls day_calls effort resolved cycle_key today dom dim paused_hm max_id cycle_first chat_real <<< "$out"
+  month_cr="" day_cr="" sess_cr="" sess_calls="" day_calls="" effort="" resolved="" cycle_key="" today="" dom="" dim="" paused_at="" max_id="" chat_real=""
+  read -r month_cr day_cr sess_cr sess_calls day_calls effort resolved cycle_key today dom dim paused_at max_id chat_real <<< "$out"
   num_re='^[0-9]+(\.[0-9]+)?$'
   if ! [[ "${month_cr:-}" =~ $num_re && "${day_cr:-}" =~ $num_re && "${sess_cr:-}" =~ $num_re && "${today:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ \
         && "${dom:-}" =~ ^[0-9]{1,2}$ && "${dim:-}" =~ ^[0-9]{1,2}$ && "${max_id:-}" =~ ^[0-9]{1,19}$ ]]; then
@@ -757,9 +786,9 @@ read_usage() {
   fi
   # Copilot Chat credits: the day's only when written today, the month's only when written in this
   # billing cycle and not in the future.
-  if [ "$chat_real" = 1 ] && ! [[ "$CHAT_DATE" < "$cycle_first" || "$CHAT_DATE" > "$today" ]]; then
-    month_cr="$(LC_ALL=C awk -v a="$month_cr" -v b="$CHAT_MONTH" 'BEGIN { printf "%.2f", a + b }')"
-    [ "$CHAT_DATE" = "$today" ] && day_cr="$(LC_ALL=C awk -v a="$day_cr" -v b="$CHAT_DAY" 'BEGIN { printf "%.2f", a + b }')"
+  if [ "$chat_real" = 1 ] && ! [[ "$CHAT_DATE" < "$cycle_key" || "$CHAT_DATE" > "$today" ]]; then
+    month_cr="$(LC_ALL=C awk -v a="$month_cr" -v b="$CHAT_MONTH" 'BEGIN { printf "%.9f", a + b }')"
+    [ "$CHAT_DATE" = "$today" ] && day_cr="$(LC_ALL=C awk -v a="$day_cr" -v b="$CHAT_DAY" 'BEGIN { printf "%.9f", a + b }')"
   fi
   return 0
 }
@@ -861,39 +890,48 @@ group() {
 }
 usd()  { printf '$%s' "$(group "$(LC_ALL=C awk -v c="$1" -v r="$USD_PER_CREDIT" 'BEGIN { printf "%.2f", c * r }')")"; }
 num()  { group "$(fixed "$1" 0)"; }
+# plain NUMBER [DECIMALS]: without trailing zeros, exponent or separators.
+plain() { LC_ALL=C awk -v x="$1" "BEGIN { s = sprintf(\"%.${2:-9}f\", x); sub(/[.]?0+\$/, \"\", s); printf \"%s\", s }"; }
+# A budget or limit as text: exact to four decimals, below 1 to nine.
+amount() { if below "$1" 1; then plain "$1"; else group "$(plain "$1" 4)"; fi; }
+# Spent credits as text: whole, but less than one credit is not shown as 0 or 1.
+spent_text() { if below "$1" 1; then plain "$1"; else num "$1"; fi; }
 reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
 below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
 
 if [ "$EVENT" = "preToolUse" ]; then
   sid="${session_id:-none}"
-  stopped="$STATE_DIR/stopped-$sid"
+  session_file_key; key="$state_key"   # sid in file names
+  stopped="$STATE_DIR/stopped-$key"
 
   # Overrides from "Allow more", each scoped to the limit it lifted:
-  #   allow-session-<sid>  <credits>               session limit, while the session is below <credits>
-  #   allow-session-all    <YYYY-MM-DD>|<credits>  the same for every session, that day
-  #   allow-day            <YYYY-MM-DD>|<credits>  daily limit, that day, all sessions
-  #   allow-day-<sid>      <YYYY-MM-DD>|<credits>  daily limit, that day, that session
-  #   allow-month          <cycle>|<credits>       monthly limit, that billing month, all sessions
-  #   allow-month-<sid>    <cycle>|<credits>       monthly limit, that billing month, that session
-  #   allow-effort-<sid>   1                       max-effort block, that session
-  # Any valid one lifts its limit, so of several the most permissive counts.
-  lift() { # file name, expected key, credits used
-    local v="" k=""
+  #   allow-session-<sid>  <credits>|<terms>               session limit, while the session is below <credits>
+  #   allow-session-all    <YYYY-MM-DD>|<credits>|<terms>  the same for every session, that day
+  #   allow-day            <YYYY-MM-DD>|<credits>|<terms>  daily limit, that day, all sessions
+  #   allow-day-<sid>      <YYYY-MM-DD>|<credits>|<terms>  daily limit, that day, that session
+  #   allow-month          <cycle>|<credits>|<terms>       monthly limit, that billing cycle, all sessions
+  #   allow-month-<sid>    <cycle>|<credits>|<terms>       monthly limit, that billing cycle, that session
+  #   allow-effort-<sid>   1                               max-effort block, that session
+  # <cycle> is the date the cycle starts. <terms>, "<limit>:<repeat>", are the settings the answer was
+  # given for: after a change of either the user is asked again. Lifts of earlier versions have none and
+  # count until their period ends. Any valid one lifts its limit, so of several the most permissive counts.
+  # With asking off every limit blocks, also one lifted before.
+  terms() { printf '%s:%s' "$(plain "$1")" "$(plain "$HARD_REPEAT")"; }
+  lift() { # file name, period ("" when the file has none), credits used, limit
+    local k="" v="" t=""
     [ -r "$STATE_DIR/$1" ] || return 1
-    { IFS='|' read -r k v < "$STATE_DIR/$1"; } 2>/dev/null
-    v="${v%$'\r'}"
-    [ "$k" = "$2" ] && [[ "$v" =~ $num_re ]] && below "$3" "$v"
+    if [ -n "$2" ]; then { IFS='|' read -r k v t < "$STATE_DIR/$1"; } 2>/dev/null
+    else { IFS='|' read -r v t < "$STATE_DIR/$1"; } 2>/dev/null; fi
+    v="${v%$'\r'}"; t="${t%$'\r'}"
+    [ "$k" = "$2" ] && [[ "$v" =~ ^[0-9]{1,15}(\.[0-9]{1,9})?$ ]] && below "$3" "$v" && { [ -z "$t" ] || [ "$t" = "$(terms "$4")" ]; }
   }
   allowed() { # scope
-    local v=""
+    [ "$HARD_ASK" = 1 ] || return 1
     case "$1" in
-      session)
-        v="$(read_num "$STATE_DIR/allow-session-$sid")"
-        { [ -n "$v" ] && below "$sess_cr" "$v"; } || lift allow-session-all "$today" "$sess_cr"
-        ;;
-      effort)  [ -e "$STATE_DIR/allow-effort-$sid" ] ;;
-      day)     lift allow-day "$today" "$day_cr" || { [ -n "$session_id" ] && lift "allow-day-$sid" "$today" "$day_cr"; } ;;
-      month)   lift allow-month "$cycle_key" "$month_cr" || { [ -n "$session_id" ] && lift "allow-month-$sid" "$cycle_key" "$month_cr"; } ;;
+      session) lift "allow-session-$key" "" "$sess_cr" "$HARD_SESSION" || lift allow-session-all "$today" "$sess_cr" "$HARD_SESSION" ;;
+      effort)  [ -e "$STATE_DIR/allow-effort-$key" ] ;;
+      day)     lift allow-day "$today" "$day_cr" "$HARD_DAY" || { [ -n "$session_id" ] && lift "allow-day-$key" "$today" "$day_cr" "$HARD_DAY"; } ;;
+      month)   lift allow-month "$cycle_key" "$month_cr" "$HARD_MONTH" || { [ -n "$session_id" ] && lift "allow-month-$key" "$cycle_key" "$month_cr" "$HARD_MONTH"; } ;;
       *) return 1 ;;
     esac
   }
@@ -901,11 +939,11 @@ if [ "$EVENT" = "preToolUse" ]; then
   # Every limit is checked on its own, so lifting one never hides another.
   scope=""; reason=""
   if [ -n "$session_id" ] && reached "$sess_cr" "$HARD_SESSION" && ! allowed session; then
-    scope=session; reason="This session has used $(num "$sess_cr") AI credits ($(usd "$sess_cr")). Limit: $(num "$HARD_SESSION") ($(usd "$HARD_SESSION"))."
+    scope=session; reason="This session has used $(spent_text "$sess_cr") AI credits ($(usd "$sess_cr")). Limit: $(amount "$HARD_SESSION") ($(usd "$HARD_SESSION"))."
   elif reached "$day_cr" "$HARD_DAY" && ! allowed day; then
-    scope=day; reason="Today's usage is $(num "$day_cr") AI credits ($(usd "$day_cr")). Limit: $(num "$HARD_DAY") ($(usd "$HARD_DAY"))."
+    scope=day; reason="Today's usage is $(spent_text "$day_cr") AI credits ($(usd "$day_cr")). Limit: $(amount "$HARD_DAY") ($(usd "$HARD_DAY"))."
   elif reached "$month_cr" "$HARD_MONTH" && ! allowed month; then
-    scope=month; reason="This month's usage is $(num "$month_cr") AI credits ($(usd "$month_cr")). Limit: $(num "$HARD_MONTH") ($(usd "$HARD_MONTH"))."
+    scope=month; reason="This month's usage is $(spent_text "$month_cr") AI credits ($(usd "$month_cr")). Limit: $(amount "$HARD_MONTH") ($(usd "$HARD_MONTH"))."
   elif [ "$HARD_MAX_EFFORT" = "1" ] && [ "$effort" = "max" ] && ! allowed effort; then
     scope=effort; reason="This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model."
   fi
@@ -924,14 +962,14 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
 
   if [ -z "$reason" ]; then
-    write_state "$cache" "$(( now + HARD_CACHE_SEC ))|"
+    write_state "$cache" "$(( now + HARD_CACHE_SEC ))|$policy|"
     exit 0
   fi
 
   spent="Session $(usd "$sess_cr") · today $(usd "$day_cr") · month $(usd "$month_cr")."
   [ "$chat" = 1 ] && spent="Today $(usd "$day_cr") · month $(usd "$month_cr")."
   deny() { # model-facing text, seconds the denial is reused without querying again
-    write_state "$cache" "$(( $(date +%s) + $2 ))|$1"
+    write_state "$cache" "$(( $(date +%s) + $2 ))|$policy|$1"
     emit_deny "$1"
     exit 0
   }
@@ -1053,7 +1091,7 @@ if [ "$EVENT" = "preToolUse" ]; then
 
   # Blocks without an answer from the user: nothing is recorded as their choice.
   block_unasked() { # why (may be empty, else ends with a space), seconds the denial is reused
-    local marker="$STATE_DIR/hard-notified-$sid"
+    local marker="$STATE_DIR/hard-notified-$key"
     if [ ! -e "$marker" ]; then
       : > "$marker"
       log "hard stop: $reason"
@@ -1081,7 +1119,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   # it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_SEC, is taken
   # over: a pid alone is not enough, because after a crash the system may give the same pid to an
   # unrelated process. Same format as token-alert.js, so either one honours the other's lock.
-  case "$scope" in session|effort) lock="$STATE_DIR/ask-$sid.lock" ;; *) lock="$STATE_DIR/ask-$scope.lock" ;; esac
+  case "$scope" in session|effort) lock="$STATE_DIR/ask-$key.lock" ;; *) lock="$STATE_DIR/ask-$scope.lock" ;; esac
   owner_file="$lock/owner"
   token="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
   [ -n "$token" ] || token="$$$RANDOM$RANDOM"
@@ -1100,7 +1138,8 @@ if [ "$EVENT" = "preToolUse" ]; then
       # records it.
       read_owner "$lock.stale.$$"
       if [ -n "$owner_sid" ] && [ "$owner_sid" != none ] && ! pid_alive "$owner_pid"; then
-        echo unanswered > "$STATE_DIR/stopped-$owner_sid"
+        state_id "$owner_sid"
+        echo unanswered > "$STATE_DIR/stopped-$state_key"
         log "hard stop: the hook that asked in session $owner_sid was ended before an answer; recorded as Stop"
       fi
       rm -rf "$lock.stale.$$"
@@ -1118,7 +1157,7 @@ if [ "$EVENT" = "preToolUse" ]; then
       take_lock && { owned=1; break; }
     done
   fi
-  allow_now() { write_state "$cache" "$(( $(date +%s) + HARD_CACHE_SEC ))|"; exit 0; }
+  allow_now() { write_state "$cache" "$(( $(date +%s) + HARD_CACHE_SEC ))|$policy|"; exit 0; }
   if [ "$owned" != 1 ]; then
     allowed "$scope" && allow_now
     [ -e "$stopped" ] && deny_stopped
@@ -1202,19 +1241,26 @@ if [ "$EVENT" = "preToolUse" ]; then
     allow_now
   fi
   case "$answer" in allow|allow-session|allow-all)
-    threshold() { awk -v a="$1" -v r="$step_cr" -v f="$forever" 'BEGIN { if (f == 1) print "999999999999"; else printf "%.2f", a + r }'; }
+    lifted() { # credits used, limit
+      if [ "$forever" = 1 ]; then printf 999999999999; else plain "$(LC_ALL=C awk -v a="$1" -v r="$step_cr" 'BEGIN { printf "%.9f", a + r }')"; fi
+      printf '|%s' "$(terms "$2")"
+    }
     # The system dialog and "allow" lift the day and month limits for every session.
     own=""; who=""
-    case "$answer" in allow-session) own="-$sid"; who=" (this session)" ;; allow-all) who=" (all sessions)" ;; esac
+    case "$answer" in allow-session) own="-$key"; who=" (this session)" ;; allow-all) who=" (all sessions)" ;; esac
     case "$scope" in
       session)
-        if [ "$answer" = allow-all ]; then write_state "$STATE_DIR/allow-session-all" "$today|$(threshold "$sess_cr")"
-        else write_state "$STATE_DIR/allow-session-$sid" "$(threshold "$sess_cr")"; fi
+        if [ "$answer" = allow-all ]; then write_state "$STATE_DIR/allow-session-all" "$today|$(lifted "$sess_cr" "$HARD_SESSION")"
+        else write_state "$STATE_DIR/allow-session-$key" "$(lifted "$sess_cr" "$HARD_SESSION")"; fi
         ;;
-      day)     write_state "$STATE_DIR/allow-day$own" "$today|$(threshold "$day_cr")" ;;
-      month)   write_state "$STATE_DIR/allow-month$own" "$cycle_key|$(threshold "$month_cr")" ;;
-      effort)  write_state "$STATE_DIR/allow-effort-$sid" 1 ;;
+      day)     write_state "$STATE_DIR/allow-day$own" "$today|$(lifted "$day_cr" "$HARD_DAY")" ;;
+      month)   write_state "$STATE_DIR/allow-month$own" "$cycle_key|$(lifted "$month_cr" "$HARD_MONTH")" ;;
+      effort)  write_state "$STATE_DIR/allow-effort-$key" 1 ;;
     esac
+    # Denials cached for other sessions and sub-agents are decided again.
+    for f in "$STATE_DIR"/hard-*; do
+      case "${f##*/}" in hard-notified-*) ;; *) rm -f "$f" ;; esac
+    done
     log "hard stop: allowed ($scope, session $sid): $button$who"
     allow_now
     ;;
@@ -1237,25 +1283,29 @@ if [ "$EVENT" = "preToolUse" ]; then
   deny_stopped
 fi
 
-pct() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.0f", (b > 0 ? a * 100 / b : 0) }'; }
-day_budget=$(awk -v m="$MONTHLY_BUDGET" -v w="$WORKDAYS" 'BEGIN { printf "%.0f", m / w }')
-month_pct=$(pct "$month_cr" "$MONTHLY_BUDGET")
-day_pct=$(pct "$day_cr" "$day_budget")
+# percent USED BUDGET PARTS: whole percent of BUDGET / PARTS, rounded down: 100 means that the budget is
+# used up. In whole nano-credits, so that no rounding of the amounts can reach a level early.
+percent() {
+  awk -v a="$1" -v b="$2" -v p="$3" 'BEGIN { d = int(b * 1e9 + 0.5); printf "%.0f", (d > 0 ? int(int(a * 1e9 + 0.5) * p * 100 / d) : 0) }'
+}
+day_budget="$(plain "$(LC_ALL=C awk -v m="$MONTHLY_BUDGET" -v w="$WORKDAYS" 'BEGIN { printf "%.9f", m / w }')")"
+month_pct=$(percent "$month_cr" "$MONTHLY_BUDGET" 1)
+day_pct=$(percent "$day_cr" "$MONTHLY_BUDGET" "$WORKDAYS")
 
 summary() {
   printf 'Today:   %s credits (%s) — %s%% of daily budget %s, %s calls\n' \
-    "$(num "$day_cr")" "$(usd "$day_cr")" "$day_pct" "$day_budget" "$(num "$day_calls")"
+    "$(spent_text "$day_cr")" "$(usd "$day_cr")" "$day_pct" "$(amount "$day_budget")" "$(num "$day_calls")"
   printf 'Month:   %s / %s credits (%s) — %s%%\n' \
-    "$(num "$month_cr")" "$(num "$MONTHLY_BUDGET")" "$(usd "$month_cr")" "$month_pct"
+    "$(spent_text "$month_cr")" "$(amount "$MONTHLY_BUDGET")" "$(usd "$month_cr")" "$month_pct"
   if [ -n "$session_id" ] && [ "$chat" = 0 ]; then
     printf 'Session: %s credits (%s), %s calls, effort %s\n' \
-      "$(num "$sess_cr")" "$(usd "$sess_cr")" "$sess_calls" "$effort"
+      "$(spent_text "$sess_cr")" "$(usd "$sess_cr")" "$sess_calls" "$effort"
   fi
   if [ "$HARD_STOP" = "1" ]; then
     if (( HARD_PAUSED_UNTIL > now )); then
-      printf 'Hard stops: paused until %s\n' "$paused_hm"
+      printf 'Hard stops: paused until %s\n' "${paused_at/T/ }"
     else
-      printf 'Hard stops: session %s · day %s · month %s credits (0 = off)\n' "$HARD_SESSION" "$HARD_DAY" "$HARD_MONTH"
+      printf 'Hard stops: session %s · day %s · month %s credits (0 = off)\n' "$(plain "$HARD_SESSION")" "$(plain "$HARD_DAY")" "$(plain "$HARD_MONTH")"
     fi
   fi
 }
@@ -1291,25 +1341,26 @@ d_prev="$(read_level "$day_key" "$day_budget")"
 if [ "$SYSTEM_ALERTS" = 0 ]; then
   :
 elif (( m_level > m_prev )); then
-  write_level "$month_key" "$m_level" "$MONTHLY_BUDGET"
-  write_level "$day_key" "$d_level" "$day_budget"   # one popup covers both
-  log "month ${m_level}% reached: ${month_cr} credits"
+  write_level "$month_key" "$m_level" "$(plain "$MONTHLY_BUDGET")"
+  (( d_level > d_prev )) && write_level "$day_key" "$d_level" "$day_budget"   # one popup covers both
+  log "month ${m_level}% reached: $(fixed "$month_cr" 2) credits"
   [ "$POPUPS" = "1" ] && popup "Copilot: ${m_level}% of monthly AI credits used" "$(summary)" 0
 elif (( d_level > d_prev )); then
   write_level "$day_key" "$d_level" "$day_budget"
-  log "day ${d_level}% reached: ${day_cr} credits"
+  log "day ${d_level}% reached: $(fixed "$day_cr" 2) credits"
   [ "$POPUPS" = "1" ] && popup "Copilot: ${d_level}% of today's budget used" "$(summary)" 0
 fi
 
 # Max reasoning effort was the main cost driver; remind once per session.
-if [ "$SYSTEM_ALERTS" = 1 ] && [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max" ] && [ ! -e "$STATE_DIR/max-$session_id" ]; then
-  : > "$STATE_DIR/max-$session_id"
+session_file_key
+if [ "$SYSTEM_ALERTS" = 1 ] && [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max" ] && [ ! -e "$STATE_DIR/max-$state_key" ]; then
+  : > "$STATE_DIR/max-$state_key"
   notify "Copilot: reasoning effort is MAX" "This session runs on max effort, the most expensive setting. Consider High or Auto."
 fi
 
 if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ] && [ "$chat" = 0 ] && [ "$SESSION_SUMMARY" = "1" ]; then
-  s_cost="$(num "$sess_cr") credits ($(usd "$sess_cr"))"
-  s_text="Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
+  s_cost="$(spent_text "$sess_cr") credits ($(usd "$sess_cr"))"
+  s_text="Today $(spent_text "$day_cr") cr ($(usd "$day_cr")) · Month $(spent_text "$month_cr")/$(amount "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
   if [ "$SYSTEM_ALERTS" = 1 ]; then notify "Copilot session cost: $s_cost" "$s_text"; else session_end_notice "$s_cost" "$s_text"; fi
 fi
 end_session

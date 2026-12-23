@@ -54,10 +54,17 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = 6;
+const HOOK_VERSION = 7;
 
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
+/**
+ * The part of a state file's name that stands for a session or agent id. The state folder can be on a
+ * case-insensitive volume, and all, none, day, month and notified-* are names used here: such an id is
+ * written as "." and its bytes in hex. The same function is in hook-state.js.
+ */
+const stateId = (/** @type {string} */ id) =>
+  (/[A-Z]|^(all|none|day|month)$|^notified-/.test(id) ? `.${Buffer.from(id).toString('hex')}` : id);
 const HARD_CACHE_SEC = 15; // preToolUse runs before every tool call
 const HOOK_BUDGET_SEC = 110; // preToolUse timeoutSec in token-alert.json is 120
 const CHAT_STOP_SEC = 300; // how long a Stop holds in a chat whose prompts the hook never sees (see stopHeld)
@@ -190,11 +197,22 @@ const grouped = (/** @type {number} */ x, /** @type {number} */ digits) => {
 };
 /** Whole number with thousands separators. */
 const num = (/** @type {number} */ n) => grouped(n, 0);
-/** printf("%.0f"), as a number. */
-const round0 = (/** @type {number} */ n) => Number(cFixed(n, 0));
 /** Credits as US dollars. */
 const usdOf = (/** @type {number} */ credits, /** @type {number} */ rate) => `$${grouped(credits * rate, 2)}`;
-const round2 = (/** @type {number} */ n) => Number(cFixed(n, 2));
+/** Credits to the nano-credit the store counts in: amounts are never rounded further before a comparison. */
+const round9 = (/** @type {number} */ n) => Number(cFixed(n, 9));
+/** `n` with at most `digits` decimals and no trailing zeros, exponent or separators. */
+const plain = (/** @type {number} */ n, /** @type {4|9} */ digits = 9) => cFixed(n, digits).replace(/\.?0+$/, '');
+/** A budget or limit as text: exact to four decimals, below 1 to nine. */
+const amount = (/** @type {number} */ n) => {
+  const [i, f] = plain(n, n < 1 ? 9 : 4).split('.');
+  return f === undefined ? num(Number(i)) : `${num(Number(i))}.${f}`;
+};
+/** Spent credits as text: whole, but less than one credit is not shown as 0 or 1. */
+const spentText = (/** @type {number} */ n) => (n < 1 ? amount(n) : num(n));
+/** Whole percent of `budget` / `parts`, rounded down: 100 means that the budget is used up. */
+const percent = (/** @type {number} */ used, /** @type {number} */ budget, parts = 1) =>
+  (budget > 0 ? Math.floor((Math.round(used * 1e9) * parts * 100) / Math.round(budget * 1e9)) : 0);
 const pad = (/** @type {number} */ n) => String(n).padStart(2, '0');
 const localDate = (/** @type {Date} */ d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 /** UTC bound in the session store's created_at format (ISO-8601 without the fraction). */
@@ -217,9 +235,9 @@ function periods(now, cycleDay) {
   return {
     monthStart: isoBound(cycleStart),
     dayStart: isoBound(dayStart),
-    cycleKey: `${shifted.getFullYear()}-${pad(shifted.getMonth() + 1)}`,
+    // The date the cycle starts: after a change of the billing day another cycle can start in the same month.
+    cycleKey: localDate(cycleStart),
     today: localDate(now),
-    cycleFirstDay: localDate(cycleStart),
     dayOfCycle,
     daysInMonth,
   };
@@ -229,14 +247,14 @@ function periods(now, cycleDay) {
  * The Copilot Chat credits that count now: the day's only when they were written today, the
  * month's only when they were written in this billing cycle and not in the future.
  * @param {Pick<Settings, 'chatMonth'|'chatDay'|'chatDate'>} cfg
- * @param {{ today: string, cycleFirstDay: string }} p
+ * @param {{ today: string, cycleKey: string }} p
  */
 function chatCredits(cfg, p) {
   const m = /^([0-9]{4})([0-9]{2})([0-9]{2})$/.exec(cfg.chatDate);
   if (!m) return { month: 0, day: 0 };
   const date = `${m[1]}-${m[2]}-${m[3]}`;
   const real = localDate(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) === date;
-  const inCycle = real && date >= p.cycleFirstDay && date <= p.today;
+  const inCycle = real && date >= p.cycleKey && date <= p.today;
   return { month: inCycle ? cfg.chatMonth : 0, day: real && date === p.today ? cfg.chatDay : 0 };
 }
 
@@ -598,7 +616,7 @@ function readLevel(file, budget) {
   return Math.floor(readNum(file) || 0);
 }
 /** @param {string} file @param {number} level @param {number} budget */
-const writeLevel = (file, level, budget) => writeAtomic(file, `${level}\nbudget ${budget}\n`);
+const writeLevel = (file, level, budget) => writeAtomic(file, `${level}\nbudget ${plain(budget)}\n`);
 
 /**
  * Who holds a dialog lock: "<pid> <token> <session>" in its owner file. The session is '' in locks
@@ -669,6 +687,9 @@ function readStdin() {
 // ---------------------------------------------------------------------------------------------
 // Session store
 
+/** The earlier of two times, either of which can be missing. @param {number|null} a @param {number|null} b */
+const earliest = (a, b) => (a === null || (b !== null && b < a) ? b : a);
+
 /** Loads node:sqlite without its experimental-feature warning on stderr. */
 function loadSqlite() {
   const emit = process.emitWarning;
@@ -685,6 +706,11 @@ function loadSqlite() {
  * running sums live in the state dir, and only newer rows are read (a rowid range). The month and
  * day are scanned in full only when their bounds change; session numbers come from the
  * (session_id, id) index.
+ *
+ * Rows are placed by the time of the call (julianday reads every format SQLite writes), never by row
+ * id: a call can be stored after a later one. A call dated in the future does not count yet; `next` in
+ * a cache is the time of the first one left out, and `at` the time the cache was written: when the
+ * clock is past `next`, or before `at`, the numbers are read again in full.
  */
 class Store {
   /** @param {string} dbPath @param {string} stateDir */
@@ -716,6 +742,15 @@ class Store {
     return Number(this.q('SELECT COALESCE(MAX(id), 0) AS m FROM assistant_usage_events').get().m);
   }
 
+  /** Now as SQLite's julianday('now') gives it. */
+  julianNow() {
+    return (Date.now() + 210866760000000) / 86400000;
+  }
+  /** Whether a cache still counts every call up to `now` and none after it. @param {any} c @param {number} now @param {number} maxId */
+  current(c, now, maxId) {
+    return !!c && c.v === 2 && Number.isSafeInteger(c.lastId) && c.lastId <= maxId && c.at <= now && (c.next === null || c.next > now);
+  }
+
   /**
    * @param {number} maxId
    * @param {{ monthStart: string, dayStart: string }} p
@@ -724,22 +759,23 @@ class Store {
   totals(maxId, p) {
     const file = path.join(this.stateDir, 'totals.json');
     const c = readJson(file);
-    const SUMS = `SELECT TOTAL(CASE WHEN created_at >= :m THEN total_nano_aiu END) AS month,
-                         TOTAL(CASE WHEN created_at >= :d THEN total_nano_aiu END) AS day,
-                         COALESCE(SUM(CASE WHEN created_at >= :d THEN 1 ELSE 0 END), 0) AS dayCalls
-                  FROM assistant_usage_events`;
+    const now = this.julianNow();
     const valid =
-      c && c.v === 1 && c.monthStart === p.monthStart && c.dayStart === p.dayStart &&
-      Number.isSafeInteger(c.lastId) && c.lastId <= maxId && [c.month, c.day, c.dayCalls].every(Number.isFinite);
-    let t;
+      this.current(c, now, maxId) && c.monthStart === p.monthStart && c.dayStart === p.dayStart && [c.month, c.day, c.dayCalls].every(Number.isFinite);
     if (valid && c.lastId === maxId) return c;
-    if (valid) {
-      const r = this.q(`${SUMS} WHERE id > :last AND id <= :max`).get({ m: p.monthStart, d: p.dayStart, last: c.lastId, max: maxId });
-      t = { ...c, lastId: maxId, month: c.month + r.month, day: c.day + r.day, dayCalls: c.dayCalls + Number(r.dayCalls) };
-    } else {
-      const r = this.q(`${SUMS} WHERE created_at >= :m AND id <= :max`).get({ m: p.monthStart, d: p.dayStart, max: maxId });
-      t = { v: 1, monthStart: p.monthStart, dayStart: p.dayStart, lastId: maxId, month: r.month, day: r.day, dayCalls: Number(r.dayCalls) };
-    }
+    const r = this.q(
+      `SELECT TOTAL(CASE WHEN t <= :now THEN n END) AS month,
+              TOTAL(CASE WHEN t <= :now AND t >= julianday(:d) THEN n END) AS day,
+              COUNT(CASE WHEN t <= :now AND t >= julianday(:d) THEN 1 END) AS dayCalls,
+              MIN(CASE WHEN t > :now THEN t END) AS next
+       FROM (SELECT id, total_nano_aiu AS n, julianday(created_at) AS t FROM assistant_usage_events)
+       WHERE id > :last AND id <= :max AND t >= julianday(:m)`,
+    ).get({ m: p.monthStart, d: p.dayStart, now, last: valid ? c.lastId : -1, max: maxId });
+    const old = valid ? c : { month: 0, day: 0, dayCalls: 0, next: null };
+    const t = {
+      v: 2, monthStart: p.monthStart, dayStart: p.dayStart, lastId: maxId, at: now, next: earliest(old.next, r.next),
+      month: old.month + r.month, day: old.day + r.day, dayCalls: old.dayCalls + Number(r.dayCalls),
+    };
     writeAtomic(file, JSON.stringify(t));
     return t;
   }
@@ -780,40 +816,53 @@ class Store {
 
   /**
    * Credits, calls and the effort of the latest call of one agent of a session (agent '' is the
-   * main agent, whose rows have no agent_id).
+   * main agent, whose rows have no agent_id). `efforts` holds [time, effort] by agent. A call without
+   * a readable time counts for the session, as its oldest.
    * @param {string} sid @param {string} agent @param {number} maxId
    */
   session(sid, agent, maxId) {
-    const file = path.join(this.stateDir, `sess-${sid}.json`);
+    const file = path.join(this.stateDir, `sess-${stateId(sid)}.json`);
     let c = readJson(file);
     let dirty = false;
-    if (!c || c.v !== 1 || !Number.isSafeInteger(c.lastId) || c.lastId > maxId || !Number.isFinite(c.credits) || typeof c.efforts !== 'object' || !c.efforts) {
-      const r = this.q('SELECT TOTAL(total_nano_aiu) AS n, COUNT(*) AS k FROM assistant_usage_events WHERE session_id = ? AND id <= ?').get(sid, maxId);
-      c = { v: 1, lastId: maxId, credits: r.n, calls: Number(r.k), efforts: {} };
+    const now = this.julianNow();
+    const T = 'COALESCE(julianday(created_at), 0)';
+    if (!this.current(c, now, maxId) || !Number.isFinite(c.credits) || typeof c.efforts !== 'object' || !c.efforts) {
+      const r = this.q(
+        `SELECT TOTAL(CASE WHEN t <= :now THEN n END) AS n, COUNT(CASE WHEN t <= :now THEN 1 END) AS k, MIN(CASE WHEN t > :now THEN t END) AS next
+         FROM (SELECT total_nano_aiu AS n, ${T} AS t FROM assistant_usage_events WHERE session_id = :sid AND id <= :max)`,
+      ).get({ now, sid, max: maxId });
+      c = { v: 2, lastId: maxId, at: now, next: r.next, credits: r.n, calls: Number(r.k), efforts: {} };
       dirty = true;
     } else if (c.lastId < maxId) {
-      const rows = this.q('SELECT agent_id AS a, total_nano_aiu AS n, reasoning_effort AS e FROM assistant_usage_events WHERE session_id = ? AND id > ? AND id <= ? ORDER BY id').all(sid, c.lastId, maxId);
+      const rows = this.q(`SELECT agent_id AS a, total_nano_aiu AS n, reasoning_effort AS e, ${T} AS t FROM assistant_usage_events WHERE session_id = ? AND id > ? AND id <= ? ORDER BY id`).all(sid, c.lastId, maxId);
       for (const row of rows) {
+        if (row.t > now) {
+          c.next = earliest(c.next, row.t);
+          continue;
+        }
         c.credits += Number(row.n) || 0;
         c.calls += 1;
         const key = typeof row.a === 'string' ? row.a : '';
+        // An agent without an entry is looked up below when it asks.
+        if (!Object.prototype.hasOwnProperty.call(c.efforts, key) || row.t < c.efforts[key][0]) continue;
         delete c.efforts[key];
-        c.efforts[key] = typeof row.e === 'string' && row.e ? row.e : '-';
+        c.efforts[key] = [row.t, typeof row.e === 'string' && row.e ? row.e : '-'];
       }
       c.lastId = maxId;
+      c.at = now;
       dirty = true;
     }
     if (!Object.prototype.hasOwnProperty.call(c.efforts, agent)) {
       const r = this.q(
-        'SELECT NULLIF(reasoning_effort, \'\') AS e FROM assistant_usage_events WHERE session_id = ? AND agent_id IS ? AND id <= ? ORDER BY id DESC LIMIT 1',
-      ).get(sid, agent === '' ? null : agent, c.lastId);
-      c.efforts[agent] = r && typeof r.e === 'string' ? r.e : '-';
+        `SELECT reasoning_effort AS e, ${T} AS t FROM assistant_usage_events WHERE session_id = ? AND agent_id IS ? AND id <= ? AND ${T} <= ? ORDER BY t DESC, id DESC LIMIT 1`,
+      ).get(sid, agent === '' ? null : agent, c.lastId, now);
+      c.efforts[agent] = r ? [r.t, typeof r.e === 'string' && r.e ? r.e : '-'] : [0, '-'];
       dirty = true;
     }
     const keys = Object.keys(c.efforts);
     for (let i = 0; i < keys.length - 200; i++) delete c.efforts[keys[i]];
     if (dirty) writeAtomic(file, JSON.stringify(c));
-    const effort = c.efforts[agent];
+    const effort = c.efforts[agent][1];
     return { credits: c.credits, calls: c.calls, effort: /^[a-z-]{1,16}$/.test(effort) ? effort : '-' };
   }
 }
@@ -878,11 +927,15 @@ class Hook {
   log(msg) {
     appendLog(this.logFile, msg);
   }
+  /** Whether the time in `file` is less than `seconds` ago. One in the future (the clock was set back) is not. @param {string} file @param {number} seconds */
+  recent(file, seconds) {
+    const age = this.now - Math.floor(readNum(file) ?? -Infinity);
+    return age >= 0 && age < seconds;
+  }
   /** Logs an error at most once a minute. @param {string} msg */
   logError(msg) {
     const f = path.join(this.state, 'last-error');
-    const last = readNum(f);
-    if (last === null || this.now - Math.floor(last) >= 60) {
+    if (!this.recent(f, 60)) {
       writeAtomic(f, `${this.now}\n`);
       this.log(`error: ${msg}`);
     }
@@ -999,16 +1052,16 @@ class Hook {
         else if (agent && raw && agent !== raw) writeAtomic(path.join(state, `agent-${agent}`), `${raw}\n`);
         return true;
       case 'subagentStop':
-        if (agent) rm(path.join(state, `agent-${agent}`), path.join(state, `hard-${agent}`));
+        if (agent) rm(path.join(state, `agent-${agent}`), path.join(state, `hard-${stateId(agent)}`));
         return true;
       case 'userPromptSubmitted':
         // The user is back at the keyboard: a Stop chosen earlier in this session is answered.
         // Prompts that sub-agents receive carry an agentId and do not count.
         // A chat without a session id is kept under 'none', like its Stop.
         if (!agent && (raw || this.host === 'chat')) {
-          rm(path.join(state, `stopped-${raw || 'none'}`), path.join(state, `hard-${raw || 'none'}`));
+          rm(path.join(state, `stopped-${raw ? stateId(raw) : 'none'}`), this.cacheFile());
           // So is a dialog whose hook was killed: takeLock must not record it as Stop after this prompt.
-          for (const name of [raw, 'day', 'month']) {
+          for (const name of [stateId(raw), 'day', 'month']) {
             const lock = path.join(state, `ask-${name}.lock`);
             if (raw && lockOwner(lock)?.sid === raw && lockStale(lock)) rm(lock);
           }
@@ -1142,8 +1195,7 @@ class Hook {
     if (this.event === 'preToolUse') {
       if (!this.cfg.hardStop) return;
       const f = path.join(this.state, 'error-notified');
-      const last = readNum(f);
-      if (last === null || this.now - Math.floor(last) >= 3600) {
+      if (!this.recent(f, 3600)) {
         writeAtomic(f, `${this.now}\n`);
         const title = `${TITLE} cannot read usage`;
         const text = this.cfg.failClosed ? `Hard stops block every tool call until usage can be read again. ${what}` : `Hard stops are not enforced. ${what}`;
@@ -1174,7 +1226,7 @@ class Hook {
   /** The Copilot CLI totals plus the Copilot Chat credits. @param {number} month @param {number} day @param {ReturnType<typeof periods>} p */
   withChat(month, day, p) {
     const chat = chatCredits(this.cfg, p);
-    return { month: round2(round2(month / 1e9) + chat.month), day: round2(round2(day / 1e9) + chat.day) };
+    return { month: round9(round9(month / 1e9) + chat.month), day: round9(round9(day / 1e9) + chat.day) };
   }
 
   /**
@@ -1208,7 +1260,7 @@ class Hook {
       const t = store.totals(maxId, p);
       if (this.agentId) this.confirmSession(store, maxId);
       // A sub-agent id with no map file is looked up once among recent rows and remembered.
-      if (this.raw && !this.agentId && !exists(path.join(this.state, `sess-${this.raw}.json`)) && !store.hasSession(this.raw)) {
+      if (this.raw && !this.agentId && !exists(path.join(this.state, `sess-${stateId(this.raw)}.json`)) && !store.hasSession(this.raw)) {
         const parent = store.sessionOfAgent(this.raw, maxId);
         if (ID_RE.test(parent) && parent !== this.raw) {
           this.sessionId = parent;
@@ -1227,7 +1279,7 @@ class Hook {
       return {
         ...this.withChat(t.month, t.day, p),
         dayCalls: t.dayCalls,
-        sess: round2(sess.credits / 1e9),
+        sess: round9(sess.credits / 1e9),
         sessCalls: sess.calls,
         effort: sess.effort,
         ...p,
@@ -1269,39 +1321,53 @@ class Hook {
         this.cleanup(localDate(this.nowDate));
         return;
       }
-      const sid = this.sessionId || 'none';
       // postToolUse fires after every tool call, agentStop after every sub-agent: one check per
       // session per throttle interval. The main agent's agentStop (end of a turn) always checks.
       if (event === 'postToolUse' || (event === 'agentStop' && this.agentId)) {
-        const stamp = path.join(this.state, `last-check-${sid}`);
-        const last = readNum(stamp);
-        if (last !== null && this.now - Math.floor(last) < cfg.throttleSec) return;
+        const stamp = path.join(this.state, `last-check-${this.sessionKey()}`);
+        if (this.recent(stamp, cfg.throttleSec)) return;
         writeAtomic(stamp, `${this.now}\n`);
       }
     }
 
     const u = this.query();
-    if (!u) return;
-    this.warnings(u);
+    if (u) this.warnings(u);
+    else this.endSession(); // the session is over, whether its cost can be read or not
   }
 
-  /** The 15-second decision cache for preToolUse, keyed by the payload id. */
+  /** The session in the name of a state file. */
+  sessionKey() {
+    return this.sessionId ? stateId(this.sessionId) : 'none';
+  }
+  /**
+   * The 15-second decision cache for preToolUse, keyed by the payload id: "<until>|<policy>|<reason>".
+   * It counts only for the settings and the day it was decided for.
+   */
   cacheFile() {
-    return path.join(this.state, `hard-${this.raw || 'none'}`);
+    return path.join(this.state, `hard-${this.raw ? stateId(this.raw) : 'none'}`);
+  }
+  policy() {
+    const c = this.cfg;
+    return [localDate(this.nowDate), c.cycleDay, c.hardSession, c.hardDay, c.hardMonth, +c.hardMaxEffort, +c.ask, c.repeat, c.usdPerCredit, +c.systemAlerts].join(',');
   }
   readCache() {
-    const text = readText(this.cacheFile()).split('\n')[0];
-    const bar = text.indexOf('|');
-    if (bar < 0) return null;
-    const until = text.slice(0, bar);
-    if (!/^[0-9]{1,15}$/.test(until)) return null;
-    const u = Number(until);
-    if (!(this.now < u && u - this.now <= 300)) return null;
-    return { reason: text.slice(bar + 1) };
+    const [until, policy, ...reason] = readText(this.cacheFile()).split('\n')[0].split('|');
+    if (!/^[0-9]{1,15}$/.test(until) || policy !== this.policy()) return null;
+    const left = Number(until) - this.now;
+    // More than it was written with: the clock was set back.
+    return left > 0 && left <= HARD_CACHE_SEC ? { reason: reason.join('|') } : null;
   }
   /** @param {string} reason @param {number} seconds */
   writeCache(reason, seconds) {
-    writeAtomic(this.cacheFile(), `${Math.floor(Date.now() / 1000) + seconds}|${reason.replace(/[\r\n]+/g, ' ')}\n`);
+    writeAtomic(this.cacheFile(), `${Math.floor(Date.now() / 1000) + seconds}|${this.policy()}|${reason.replace(/[\r\n]+/g, ' ')}\n`);
+  }
+  /** After an Allow: denials cached for other sessions and sub-agents are decided again. */
+  dropCaches() {
+    try {
+      for (const n of fs.readdirSync(this.state)) if (n.startsWith('hard-') && !n.startsWith('hard-notified-')) rm(path.join(this.state, n));
+    } catch {
+      // they expire on their own
+    }
   }
 
   /**
@@ -1431,30 +1497,35 @@ class Hook {
   async hardStop(u) {
     const { cfg, state } = this;
     const sid = this.sessionId || 'none';
-    const stopped = path.join(state, `stopped-${sid}`);
+    const key = this.sessionKey(); // sid in file names
+    const stopped = path.join(state, `stopped-${key}`);
     const reached = (/** @type {number} */ a, /** @type {number} */ b) => b > 0 && a >= b;
 
     // Overrides from "Allow more", each scoped to the limit it lifted:
-    //   allow-session-<sid>  <credits>               session limit, while the session is below <credits>
-    //   allow-session-all    <YYYY-MM-DD>|<credits>  the same for every session, that day
-    //   allow-day            <YYYY-MM-DD>|<credits>  daily limit, that day, all sessions
-    //   allow-day-<sid>      <YYYY-MM-DD>|<credits>  daily limit, that day, that session
-    //   allow-month          <cycle>|<credits>       monthly limit, that billing month, all sessions
-    //   allow-month-<sid>    <cycle>|<credits>       monthly limit, that billing month, that session
-    //   allow-effort-<sid>   1                       max-effort block, that session
-    // Any valid one lifts its limit, so of several the most permissive counts.
-    const lift = (/** @type {string} */ name, /** @type {string} */ key, /** @type {number} */ used) => {
-      const [k, v] = readText(path.join(state, name)).split('\n')[0].replace(/\r$/, '').split('|');
-      return k === key && NUM_RE.test(v || '') && used < Number(v);
+    //   allow-session-<sid>  <credits>|<terms>               session limit, while the session is below <credits>
+    //   allow-session-all    <YYYY-MM-DD>|<credits>|<terms>  the same for every session, that day
+    //   allow-day            <YYYY-MM-DD>|<credits>|<terms>  daily limit, that day, all sessions
+    //   allow-day-<sid>      <YYYY-MM-DD>|<credits>|<terms>  daily limit, that day, that session
+    //   allow-month          <cycle>|<credits>|<terms>       monthly limit, that billing cycle, all sessions
+    //   allow-month-<sid>    <cycle>|<credits>|<terms>       monthly limit, that billing cycle, that session
+    //   allow-effort-<sid>   1                               max-effort block, that session
+    // <cycle> is the date the cycle starts. <terms>, "<limit>:<repeat>", are the settings the answer was
+    // given for: after a change of either the user is asked again. Lifts of earlier versions have none and
+    // count until their period ends. Any valid one lifts its limit, so of several the most permissive counts.
+    // With asking off every limit blocks, also one lifted before.
+    const terms = (/** @type {number} */ limit) => `${plain(limit)}:${plain(cfg.repeat)}`;
+    const lift = (/** @type {string} */ name, /** @type {string[]} */ period, /** @type {number} */ used, /** @type {number} */ limit) => {
+      const f = readText(path.join(state, name)).split('\n')[0].replace(/\r$/, '').split('|');
+      if (period.length && f.shift() !== period[0]) return false;
+      const [v, t] = f;
+      return NUM_RE.test(v) && used < Number(v) && (!t || t === terms(limit));
     };
     const allowed = (/** @type {string} */ scope) => {
-      if (scope === 'session') {
-        const v = readNum(path.join(state, `allow-session-${sid}`));
-        return (v !== null && u.sess < v) || lift('allow-session-all', u.today, u.sess);
-      }
-      if (scope === 'effort') return exists(path.join(state, `allow-effort-${sid}`));
-      if (scope === 'day') return lift('allow-day', u.today, u.day) || (!!this.sessionId && lift(`allow-day-${sid}`, u.today, u.day));
-      if (scope === 'month') return lift('allow-month', u.cycleKey, u.month) || (!!this.sessionId && lift(`allow-month-${sid}`, u.cycleKey, u.month));
+      if (!cfg.ask) return false;
+      if (scope === 'session') return lift(`allow-session-${key}`, [], u.sess, cfg.hardSession) || lift('allow-session-all', [u.today], u.sess, cfg.hardSession);
+      if (scope === 'effort') return exists(path.join(state, `allow-effort-${key}`));
+      if (scope === 'day') return lift('allow-day', [u.today], u.day, cfg.hardDay) || (!!this.sessionId && lift(`allow-day-${key}`, [u.today], u.day, cfg.hardDay));
+      if (scope === 'month') return lift('allow-month', [u.cycleKey], u.month, cfg.hardMonth) || (!!this.sessionId && lift(`allow-month-${key}`, [u.cycleKey], u.month, cfg.hardMonth));
       return false;
     };
 
@@ -1463,13 +1534,13 @@ class Hook {
     let reason = '';
     if (this.sessionId && reached(u.sess, cfg.hardSession) && !allowed('session')) {
       scope = 'session';
-      reason = `This session has used ${num(u.sess)} AI credits (${this.usd(u.sess)}). Limit: ${num(cfg.hardSession)} (${this.usd(cfg.hardSession)}).`;
+      reason = `This session has used ${spentText(u.sess)} AI credits (${this.usd(u.sess)}). Limit: ${amount(cfg.hardSession)} (${this.usd(cfg.hardSession)}).`;
     } else if (reached(u.day, cfg.hardDay) && !allowed('day')) {
       scope = 'day';
-      reason = `Today's usage is ${num(u.day)} AI credits (${this.usd(u.day)}). Limit: ${num(cfg.hardDay)} (${this.usd(cfg.hardDay)}).`;
+      reason = `Today's usage is ${spentText(u.day)} AI credits (${this.usd(u.day)}). Limit: ${amount(cfg.hardDay)} (${this.usd(cfg.hardDay)}).`;
     } else if (reached(u.month, cfg.hardMonth) && !allowed('month')) {
       scope = 'month';
-      reason = `This month's usage is ${num(u.month)} AI credits (${this.usd(u.month)}). Limit: ${num(cfg.hardMonth)} (${this.usd(cfg.hardMonth)}).`;
+      reason = `This month's usage is ${spentText(u.month)} AI credits (${this.usd(u.month)}). Limit: ${amount(cfg.hardMonth)} (${this.usd(cfg.hardMonth)}).`;
     } else if (cfg.hardMaxEffort && u.effort === 'max' && !allowed('effort')) {
       scope = 'effort';
       reason = 'This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model.';
@@ -1534,7 +1605,7 @@ class Hook {
 
     // Blocks without an answer from the user: nothing is recorded as their choice.
     const blockUnasked = (why = '', seconds = HARD_CACHE_SEC) => {
-      const marker = path.join(state, `hard-notified-${sid}`);
+      const marker = path.join(state, `hard-notified-${key}`);
       if (!exists(marker)) {
         touch(marker);
         this.log(`hard stop: ${reason}`);
@@ -1554,7 +1625,7 @@ class Hook {
     // while it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_MS, is
     // taken over: a pid alone is not enough, because after a crash the system may give the same
     // pid to an unrelated process.
-    const lock = path.join(state, scope === 'session' || scope === 'effort' ? `ask-${sid}.lock` : `ask-${scope}.lock`);
+    const lock = path.join(state, scope === 'session' || scope === 'effort' ? `ask-${key}.lock` : `ask-${scope}.lock`);
     const ownerFile = path.join(lock, 'owner');
     const token = crypto.randomBytes(8).toString('hex');
     const claim = () => {
@@ -1581,7 +1652,7 @@ class Hook {
         // the open question counts as Stop for its session, as onSignal below records it.
         const dead = lockOwner(stale);
         if (dead && dead.sid && dead.sid !== 'none' && !pidAlive(dead.pid)) {
-          touch(path.join(state, `stopped-${dead.sid}`), UNANSWERED);
+          touch(path.join(state, `stopped-${stateId(dead.sid)}`), UNANSWERED);
           this.log(`hard stop: the hook that asked in session ${dead.sid} was ended before an answer; recorded as Stop`);
         }
         rm(stale);
@@ -1699,14 +1770,15 @@ class Hook {
         return allowNow();
       }
       if (answer === 'allow' || answer === 'allow-session' || answer === 'allow-all') {
-        const threshold = (/** @type {number} */ a) => (forever ? '999999999999' : cFixed(a + stepCr, 2));
+        const lifted = (/** @type {number} */ used, /** @type {number} */ limit) => `${forever ? '999999999999' : plain(used + stepCr)}|${terms(limit)}\n`;
         // The system dialog and "allow" lift the day and month limits for every session.
-        const own = answer === 'allow-session' ? `-${sid}` : '';
-        if (scope === 'session' && answer === 'allow-all') writeAtomic(path.join(state, 'allow-session-all'), `${u.today}|${threshold(u.sess)}\n`);
-        else if (scope === 'session') writeAtomic(path.join(state, `allow-session-${sid}`), `${threshold(u.sess)}\n`);
-        else if (scope === 'day') writeAtomic(path.join(state, `allow-day${own}`), `${u.today}|${threshold(u.day)}\n`);
-        else if (scope === 'month') writeAtomic(path.join(state, `allow-month${own}`), `${u.cycleKey}|${threshold(u.month)}\n`);
-        else writeAtomic(path.join(state, `allow-effort-${sid}`), '1\n');
+        const own = answer === 'allow-session' ? `-${key}` : '';
+        if (scope === 'session' && answer === 'allow-all') writeAtomic(path.join(state, 'allow-session-all'), `${u.today}|${lifted(u.sess, cfg.hardSession)}`);
+        else if (scope === 'session') writeAtomic(path.join(state, `allow-session-${key}`), lifted(u.sess, cfg.hardSession));
+        else if (scope === 'day') writeAtomic(path.join(state, `allow-day${own}`), `${u.today}|${lifted(u.day, cfg.hardDay)}`);
+        else if (scope === 'month') writeAtomic(path.join(state, `allow-month${own}`), `${u.cycleKey}|${lifted(u.month, cfg.hardMonth)}`);
+        else writeAtomic(path.join(state, `allow-effort-${key}`), '1\n');
+        this.dropCaches();
         this.log(`hard stop: allowed (${scope}, session ${sid}): ${button}${answer === 'allow' ? '' : answer === 'allow-all' ? ' (all sessions)' : ' (this session)'}`);
         return allowNow();
       }
@@ -1741,19 +1813,17 @@ class Hook {
   /** @param {NonNullable<ReturnType<Hook['query']>>} u */
   summary(u) {
     const { cfg } = this;
-    const dayBudget = round0(cfg.monthlyBudget / cfg.workdays);
-    const pct = (/** @type {number} */ a, /** @type {number} */ b) => (b > 0 ? round0((a * 100) / b) : 0);
     const lines = [
-      `Today:   ${num(u.day)} credits (${this.usd(u.day)}) — ${pct(u.day, dayBudget)}% of daily budget ${dayBudget}, ${num(u.dayCalls)} calls`,
-      `Month:   ${num(u.month)} / ${num(cfg.monthlyBudget)} credits (${this.usd(u.month)}) — ${pct(u.month, cfg.monthlyBudget)}%`,
+      `Today:   ${spentText(u.day)} credits (${this.usd(u.day)}) — ${percent(u.day, cfg.monthlyBudget, cfg.workdays)}% of daily budget ${amount(cfg.monthlyBudget / cfg.workdays)}, ${num(u.dayCalls)} calls`,
+      `Month:   ${spentText(u.month)} / ${amount(cfg.monthlyBudget)} credits (${this.usd(u.month)}) — ${percent(u.month, cfg.monthlyBudget)}%`,
     ];
-    if (this.sessionId && !this.chat) lines.push(`Session: ${num(u.sess)} credits (${this.usd(u.sess)}), ${u.sessCalls} calls, effort ${u.effort}`);
+    if (this.sessionId && !this.chat) lines.push(`Session: ${spentText(u.sess)} credits (${this.usd(u.sess)}), ${u.sessCalls} calls, effort ${u.effort}`);
     if (cfg.hardStop) {
       if (cfg.pausedUntil > this.now) {
         const d = new Date(cfg.pausedUntil * 1000);
-        lines.push(`Hard stops: paused until ${pad(d.getHours())}:${pad(d.getMinutes())}`);
+        lines.push(`Hard stops: paused until ${localDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`);
       } else {
-        lines.push(`Hard stops: session ${cfg.hardSession} · day ${cfg.hardDay} · month ${cfg.hardMonth} credits (0 = off)`);
+        lines.push(`Hard stops: session ${plain(cfg.hardSession)} · day ${plain(cfg.hardDay)} · month ${plain(cfg.hardMonth)} credits (0 = off)`);
       }
     }
     return lines.join('\n');
@@ -1771,9 +1841,9 @@ class Hook {
       else writeOut(1, `${this.summary(u)}\n`);
       return;
     }
-    const dayBudget = round0(cfg.monthlyBudget / cfg.workdays);
-    const monthPct = round0((u.month * 100) / cfg.monthlyBudget);
-    const dayPct = dayBudget > 0 ? round0((u.day * 100) / dayBudget) : 0;
+    const dayBudget = round9(cfg.monthlyBudget / cfg.workdays);
+    const monthPct = percent(u.month, cfg.monthlyBudget);
+    const dayPct = percent(u.day, cfg.monthlyBudget, cfg.workdays);
     const highest = (/** @type {number} */ p, /** @type {number[]} */ levels) => levels.reduce((hit, l) => (p >= l ? l : hit), 0);
     const monthKey = path.join(state, `month-${u.cycleKey}`);
     const dayKey = path.join(state, `day-${u.today}`);
@@ -1787,7 +1857,7 @@ class Hook {
       // nothing to show or record
     } else if (mLevel > mPrev) {
       writeLevel(monthKey, mLevel, cfg.monthlyBudget);
-      writeLevel(dayKey, dLevel, dayBudget); // one popup covers both
+      if (dLevel > dPrev) writeLevel(dayKey, dLevel, dayBudget); // one popup covers both
       this.log(`month ${mLevel}% reached: ${u.month.toFixed(2)} credits`);
       if (cfg.popups) this.popup(`Copilot: ${mLevel}% of monthly AI credits used`, this.summary(u));
     } else if (dLevel > dPrev) {
@@ -1797,14 +1867,14 @@ class Hook {
     }
 
     // Max reasoning effort was the main cost driver; remind once per session.
-    if (cfg.systemAlerts && cfg.maxEffortNotice && this.sessionId && u.effort === 'max' && !exists(path.join(state, `max-${this.sessionId}`))) {
-      touch(path.join(state, `max-${this.sessionId}`));
+    if (cfg.systemAlerts && cfg.maxEffortNotice && this.sessionId && u.effort === 'max' && !exists(path.join(state, `max-${this.sessionKey()}`))) {
+      touch(path.join(state, `max-${this.sessionKey()}`));
       this.notify('Copilot: reasoning effort is MAX', 'This session runs on max effort, the most expensive setting. Consider High or Auto.');
     }
 
     if (event === 'sessionEnd' && this.sessionId && !this.chat && cfg.sessionSummary) {
-      const cost = `${num(u.sess)} credits (${this.usd(u.sess)})`;
-      const text = `Today ${num(u.day)} cr (${this.usd(u.day)}) · Month ${num(u.month)}/${num(cfg.monthlyBudget)} (${this.usd(u.month)})`;
+      const cost = `${spentText(u.sess)} credits (${this.usd(u.sess)})`;
+      const text = `Today ${spentText(u.day)} cr (${this.usd(u.day)}) · Month ${spentText(u.month)}/${amount(cfg.monthlyBudget)} (${this.usd(u.month)})`;
       if (cfg.systemAlerts) this.notify(`Copilot session cost: ${cost}`, text);
       else this.sessionEndNotice(cost, text);
     }
@@ -1815,7 +1885,7 @@ class Hook {
   /** sessionEnd: drop the session's state. */
   endSession() {
     if (this.event !== 'sessionEnd' || !this.sessionId || this.agentId) return;
-    const s = this.sessionId;
+    const s = this.sessionKey();
     const f = (/** @type {string} */ n) => path.join(this.state, n);
     rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-day-${s}`), f(`allow-month-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
   }

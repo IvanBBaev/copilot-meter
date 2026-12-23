@@ -12,13 +12,13 @@ const SESSION = 'sess-parent-1';
 const ALLOW = 'button returned:Allow, gave up:false';
 const STOP = 'button returned:Stop, gave up:false';
 
-test('cycleKey follows the hook: YYYY-MM of the month the billing cycle started in', () => {
-  assert.equal(cycleKey(1, new Date(2026, 11, 1)), '2026-12');
-  assert.equal(cycleKey(15, new Date(2026, 11, 22)), '2026-12');
-  assert.equal(cycleKey(15, new Date(2026, 11, 14)), '2026-11');
-  assert.equal(cycleKey(15, new Date(2026, 0, 3)), '2025-12');
-  assert.equal(cycleKey(28, new Date(2026, 2, 1)), '2026-02');
-  assert.equal(cycleKey(0, new Date(2026, 5, 1)), '2026-06', 'out-of-range start day is clamped like the hook');
+test('cycleKey follows the hook: the date the billing cycle started', () => {
+  assert.equal(cycleKey(1, new Date(2026, 11, 1)), '2026-12-01');
+  assert.equal(cycleKey(15, new Date(2026, 11, 22)), '2026-12-15');
+  assert.equal(cycleKey(15, new Date(2026, 11, 14)), '2026-11-15');
+  assert.equal(cycleKey(15, new Date(2026, 0, 3)), '2025-12-15');
+  assert.equal(cycleKey(28, new Date(2026, 2, 1)), '2026-02-28');
+  assert.equal(cycleKey(0, new Date(2026, 5, 1)), '2026-06-01', 'out-of-range start day is clamped like the hook');
   assert.equal(localDay(new Date(2026, 0, 5, 23, 59)), '2026-01-05');
 });
 
@@ -34,7 +34,7 @@ test('readOverrides reads valid files and scopes them to the session, day and cy
   fs.writeFileSync(path.join(dir, `allow-effort-${SESSION}`), '1\n');
   fs.writeFileSync(path.join(dir, `stopped-${SESSION}`), '');
   fs.writeFileSync(path.join(dir, 'allow-day'), '2026-12-22|120.50\n');
-  fs.writeFileSync(path.join(dir, 'allow-month'), '2026-12|999999999999\n');
+  fs.writeFileSync(path.join(dir, 'allow-month'), '2026-12-01|999999999999\n');
   assert.deepEqual(readOverrides(dir, SESSION, { now, cycleStartDay: 1 }), { ...noOverrides(), session: 550, day: 120.5, month: 999999999999, effort: true, stopped: true });
   // Another session sees only the shared overrides.
   assert.deepEqual(readOverrides(dir, 'sess-other', { now, cycleStartDay: 1 }), { ...noOverrides(), day: 120.5, month: 999999999999 });
@@ -52,7 +52,7 @@ test('readOverrides: of a lift for the session and one for all, the higher count
   put('allow-session-all', '2026-12-22|700.00');
   put(`allow-day-${SESSION}`, '2026-12-22|300.00');
   put('allow-day', '2026-12-22|200.00');
-  put(`allow-month-${SESSION}`, '2026-12|900.00');
+  put(`allow-month-${SESSION}`, '2026-12-01|900.00');
   assert.deepEqual(readOverrides(dir, SESSION, { now }), { ...noOverrides(), session: 700, sessionAll: true, day: 300, dayOnlyHere: true, month: 900, monthOnlyHere: true });
   assert.deepEqual(readOverrides(dir, 'sess-other', { now }), { ...noOverrides(), session: 700, sessionAll: true, day: 200 });
   assert.deepEqual(readOverrides(dir, '', { now }), { ...noOverrides(), day: 200 });
@@ -60,7 +60,7 @@ test('readOverrides: of a lift for the session and one for all, the higher count
   assert.deepEqual(readOverrides(dir, SESSION, { now: new Date(2026, 11, 23) }), { ...noOverrides(), session: 550, month: 900, monthOnlyHere: true });
   put('allow-day', '2026-12-22|300.00');
   put('allow-session-all', '2026-12-22|1e9');
-  put(`allow-month-${SESSION}`, '2026-11|900.00');
+  put(`allow-month-${SESSION}`, '2026-11-01|900.00');
   assert.deepEqual(readOverrides(dir, SESSION, { now }), { ...noOverrides(), session: 550, day: 300 });
 });
 
@@ -69,7 +69,7 @@ test('readOverrides ignores malformed content, unsafe ids, directories and symli
   const now = new Date(2026, 11, 22);
   fs.writeFileSync(path.join(dir, `allow-session-${SESSION}`), '$(touch /tmp/x)\n');
   fs.writeFileSync(path.join(dir, 'allow-day'), '2026-12-22|1e9\n');
-  fs.writeFileSync(path.join(dir, 'allow-month'), '2026-12\n');
+  fs.writeFileSync(path.join(dir, 'allow-month'), '2026-12-01\n');
   fs.mkdirSync(path.join(dir, `stopped-${SESSION}`));
   fs.writeFileSync(path.join(dir, 'target'), '1\n');
   fs.symlinkSync(path.join(dir, 'target'), path.join(dir, `allow-effort-${SESSION}`));
@@ -81,6 +81,25 @@ test('readOverrides ignores malformed content, unsafe ids, directories and symli
   // Oversized files are not read.
   fs.writeFileSync(path.join(dir, 'allow-day'), `2026-12-22|1${'0'.repeat(400)}\n`);
   assert.equal(readOverrides(dir, SESSION, { now }).day, null);
+});
+
+test('readOverrides: a lift counts only for the settings it was given for, and only while asking is on', () => {
+  const hook = tempDir();
+  const dir = path.join(hook, 'state');
+  fs.mkdirSync(dir);
+  const now = new Date(2026, 11, 22, 10);
+  fs.writeFileSync(path.join(dir, `allow-session-${SESSION}`), '550|100:50\n');
+  fs.writeFileSync(path.join(dir, 'allow-day'), '2026-12-22|600|0.5:50\n');
+  fs.writeFileSync(path.join(dir, `stopped-${SESSION}`), '');
+  const read = (/** @type {string} */ config) => {
+    fs.writeFileSync(path.join(hook, 'config.env'), config.split(' ').map((l) => `TOKEN_ALERT_HARD_STOP_${l}`).join('\n'));
+    const o = readOverrides(dir, SESSION, { now });
+    return [o.session, o.day, o.stopped];
+  };
+  assert.deepEqual(read('SESSION=100 DAY=0.50 REPEAT_CREDITS=50.0 ASK=1'), [550, 600, true]);
+  assert.deepEqual(read('SESSION=101 DAY=0.5 REPEAT_CREDITS=50 ASK=1'), [null, 600, true]);
+  assert.deepEqual(read('SESSION=100 DAY=0.5 REPEAT_CREDITS=51 ASK=1'), [null, null, true]);
+  assert.deepEqual(read('SESSION=100 DAY=0.5 REPEAT_CREDITS=50 ASK=0'), [null, null, true]);
 });
 
 for (const impl of /** @type {const} */ (['node', 'bash'])) {
@@ -104,5 +123,15 @@ for (const impl of /** @type {const} */ (['node', 'bash'])) {
     assert.equal(readOverrides(s.state, SESSION).stopped, true);
     s.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
     assert.equal(readOverrides(s.state, SESSION).stopped, false, 'a new prompt releases the Stop');
+
+    // Ids that need another file name than themselves.
+    for (const id of ['Sample-1', 'all', 'notified-x']) {
+      const u = hookHome({ impl });
+      u.addUsage(id, 500);
+      u.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_REPEAT_CREDITS: 50 });
+      u.run('preToolUse', { sessionId: id }, { STUB_ANSWER: ALLOW });
+      assert.equal(readOverrides(u.state, id).session, 550, id);
+      assert.equal(readOverrides(u.state, id.toLowerCase() === id ? 'other' : id.toLowerCase()).session, null, id);
+    }
   });
 }

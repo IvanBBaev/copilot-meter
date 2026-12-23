@@ -925,7 +925,7 @@ const bashOnly = { skip: BASH_OK ? false : 'the bash hook needs /bin/bash and /u
 
 test('both hook scripts declare the same version', () => {
   assert.equal(lifecycle.scriptVersion(BUNDLED_BASH_SCRIPT), BUNDLED_VERSION);
-  assert.equal(BUNDLED_VERSION, 6);
+  assert.equal(BUNDLED_VERSION, 7);
 });
 
 test('install --node: both scripts, a recorded runtime, status ok with impl and nodePath', { skip: !unix && 'POSIX layout' }, () => {
@@ -942,7 +942,7 @@ test('install --node: both scripts, a recorded runtime, status ok with impl and 
   assert.equal(s.state, 'ok', s.reason);
   assert.equal(s.impl, 'node');
   assert.equal(s.nodePath, process.execPath);
-  assert.match(s.reason, /version 6, Node\.js/);
+  assert.match(s.reason, /version 7, Node\.js/);
 });
 
 test('the registered command runs the Node.js hook; SIGTERM reaches it through token-alert.sh', { skip: !unix && 'POSIX signals' }, async () => {
