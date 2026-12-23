@@ -264,3 +264,18 @@ test('a future throttle marker cannot silence new budget warnings', options, (t)
   hook.run('postToolUse');
   assert.match(fs.readFileSync(hook.log, 'utf8'), /month 50% reached/);
 });
+
+test('the hook recognizes exact fractional thresholds without rounding up earlier spend', options, (t) => {
+  const exact = fixture(t, 1070000000, '1.07', '1').run('report');
+  assert.match(exact, /Today: .*100% of daily budget 1\.07,/);
+  assert.match(exact, /Month: .*100%/);
+  const below = fixture(t, 1069999999, '1.07', '1').run('report');
+  assert.match(below, /Today: .*99% of daily budget/);
+  assert.match(below, /Month: .*99%/);
+  const hook = fixture(t, 535000000, '1.07', '2');
+  const half = hook.run('report');
+  hook.run('postToolUse');
+  assert.match(fs.readFileSync(hook.log, 'utf8'), /month 50% reached/);
+  assert.match(half, /Today: .*100% of daily budget/);
+  assert.match(half, /Month: .*50%/);
+});

@@ -276,8 +276,12 @@ read -r day_budget month_pct day_pct < <(
       budget = sprintf("%.4f", m / w)
       sub(/0+$/, "", budget)
       sub(/[.]$/, "", budget)
-      per_percent = m * 1e9 / 100
-      print budget, int(month / per_percent), int(day * w / per_percent)
+      # Match the extension: recover whole nano-credits when representable,
+      # then divide last so exact thresholds such as 1.07 do not fall short.
+      nano = m * 1e9
+      nearest = int(nano + 0.5)
+      if (nearest / 1e9 == m) nano = nearest
+      print budget, int(month * 100 / nano), int(day * w * 100 / nano)
     }'
 )
 
