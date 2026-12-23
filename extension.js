@@ -75,7 +75,7 @@ function tokens(n) {
 
 /** @param {number} ms */
 function duration(ms) {
-  ms = Number(ms || 0);
+  if (!Number.isFinite(ms) || ms < 0) return '—';
   if (ms < 1000) return `${int.format(ms)} ms`;
   if (ms < 60000) return `${dec1.format(ms / 1000)} s`;
   if (ms < 3600000) return `${dec1.format(ms / 60000)} min`;
@@ -581,7 +581,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     ['Most expensive sessions', table(['Session', 'Folder', '#Prompts', '#Calls', '#Files', '#Max context', 'Effort', '#Cost', 'Last call'],
       d.topSessions.map((r) => `<tr><td class="wrap" title="${escapeHtml(r.id)}">${cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : escapeHtml((r.summary || r.id).slice(0, 110))}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.prompts)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${int.format(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${escapeHtml(r.effort || '—')}</td><td class="n">${$(r.credits)}</td><td>${escapeHtml(localTime(r.lastAt))}</td></tr>`))],
     ['Most expensive prompts', table(['Prompt', 'Folder', '#Calls', 'Ran for', '#Cost'],
-      d.topPrompts.map((r) => `<tr><td class="wrap" title="${escapeHtml(`${r.sid} · turn ${r.turn}`)}">${cfg.hidePrompts ? `<span class="muted">(hidden · turn ${r.turn})</span>` : escapeHtml(r.prompt || `(turn ${r.turn})`)}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.calls)}</td><td>${duration(new Date(r.lastAt).getTime() - new Date(r.firstAt).getTime())}</td><td class="n">${$(r.credits)}</td></tr>`))],
+      d.topPrompts.map((r) => `<tr><td class="wrap" title="${escapeHtml(`${r.sid} · turn ${r.turn}`)}">${cfg.hidePrompts ? `<span class="muted">(hidden · turn ${r.turn})</span>` : escapeHtml(r.prompt || `(turn ${r.turn})`)}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.calls)}</td><td>${duration(Date.parse(r.lastAt) - Date.parse(r.firstAt))}</td><td class="n">${$(r.credits)}</td></tr>`))],
     ['Hour of day', table(['Hour', '#Calls', '#Cost', ''],
       d.hourly.map((r) => `<tr><td>${String(r.hour).padStart(2, '0')}:00</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.hourly), `${String(r.hour).padStart(2, '0')}:00 · ${usd(r.credits, cfg)}`)}</tr>`))],
     ['Day of week', table(['Day', '#Days', '#Calls', '#Cost', '#Avg per day', ''],

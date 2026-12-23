@@ -81,6 +81,19 @@ test('period cost and both premium request sections retain fractional amounts', 
   }
 });
 
+test('missing timing samples stay distinct from measured zero durations', async () => {
+  const html = await renderDetails({
+    totals: { avgDurationMs: null, avgTtftMs: 0 },
+    percentiles: { durationP50: null, durationP95: null, ttftP95: 0 },
+    topPrompts: [{ prompt: 'Undated prompt', calls: 1, firstAt: null, lastAt: null }],
+    vscode: { totals: { requests: 1, avgElapsedMs: null }, byModel: [], byWorkspace: [], daily: [] },
+  });
+  assert.ok(html.includes('Latency</div><div class="v">—</div><div class="s">p50 — · p95 —'));
+  assert.ok(html.includes('Time to first token</div><div class="v">0 ms</div>'));
+  assert.ok(html.includes('Avg response time</div><div class="v">—</div>'));
+  assert.ok(html.includes('Undated prompt</td><td></td><td class="n">1</td><td>—</td>'));
+});
+
 test('numeric controls require explicit values and accept their defaults', async () => {
   const html = await renderDetails();
   for (const def of require('../settings').SETTINGS.filter((item) => item.type === 'number')) {
