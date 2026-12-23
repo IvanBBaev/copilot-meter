@@ -15,9 +15,10 @@ const options = { skip: process.platform !== 'darwin' };
  * @param {number} nanoCredits
  * @param {string} monthly
  * @param {string} workdays
+ * @param {string} [prefix]
  */
-function fixture(t, nanoCredits, monthly, workdays) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-meter-test-'));
+function fixture(t, nanoCredits, monthly, workdays, prefix = 'copilot-meter-test-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hook = path.join(dir, 'token-alert.sh');
   fs.copyFileSync(path.join(__dirname, '../hook/token-alert.sh'), hook);
@@ -157,4 +158,9 @@ test('a future call in the same session cannot trigger its hard stop', options, 
   `]);
   assert.equal(hook.checkStop('SESSION'), '');
   assert.match(hook.run('report', JSON.stringify({ sessionId: 'sample' })), /Session: .*1 calls,/);
+});
+
+test('hard stops read the literal store path when COPILOT_HOME contains URI delimiters', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1', 'copilot #1?%20-');
+  assert.equal(JSON.parse(hook.checkStop('MONTH')).permissionDecision, 'deny');
 });

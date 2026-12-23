@@ -94,7 +94,7 @@ fi
 shift_days=$(( CYCLE_DAY - 1 ))
 # Keep nano-credit precision through hard-stop comparisons and round only for display.
 read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano cycle_key effort < <(
-  sqlite3 -separator ' ' -readonly "file:$DB?mode=ro" "
+  sqlite3 -separator ' ' -readonly "$DB" "
     WITH b AS (
       SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
              strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
