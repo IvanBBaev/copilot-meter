@@ -142,9 +142,13 @@ for (const kind of ['uncaughtException', 'unhandledRejection']) {
 nodeTest('preToolUse: SIGTERM outside the dialog exits 0 with no decision', async () => {
   const h = hookHome({ impl: 'node' });
   h.addUsage(SESSION, 5);
-  const run = startNode(h, 'preToolUse');
+  // Tells when the hook listens for the signal: how long Node.js takes to start varies.
+  const ready = path.join(h.home, 'ready');
+  const preload = path.join(h.home, 'ready.js');
+  fs.writeFileSync(preload, `const { on } = process; process.on = function (e, f) { const r = on.call(this, e, f); if (e === 'SIGTERM') require('fs').writeFileSync(${JSON.stringify(ready)}, ''); return r; };\n`);
+  const run = startNode(h, 'preToolUse', preload);
   // Still reading stdin: the signal is handled once the read returns.
-  await new Promise((r) => setTimeout(r, 300));
+  await waitFor(() => fs.existsSync(ready), 'the hook to start');
   run.child.kill('SIGTERM');
   run.child.stdin.end(JSON.stringify({ sessionId: SESSION }));
   const r = await run.done;
