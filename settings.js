@@ -17,6 +17,7 @@
  * @property {string} description
  * @property {number} [min]
  * @property {number} [max]
+ * @property {boolean} [integer]
  * @property {number} [step]
  * @property {Array<{ value: string, label: string }>} [options] For enums.
  */
@@ -35,7 +36,7 @@ const SETTINGS = [
   { key: 'monthlyBudget', group: 'Budget', type: 'number', default: 1900, min: 1, step: 100, label: 'Monthly budget (AI credits)', description: 'AI credits included per user per month.' },
   { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0, step: 0.001, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD.' },
   { key: 'workdays', group: 'Budget', type: 'number', default: 21, min: 1, max: 31, step: 1, label: 'Working days per month', description: 'Used to derive the daily budget from the monthly budget.' },
-  { key: 'billingCycleStartDay', group: 'Budget', type: 'number', default: 1, min: 1, max: 28, step: 1, label: 'Billing cycle starts on day', description: 'Day of the month on which the billing month starts. "This month" and the forecast follow it.' },
+  { key: 'billingCycleStartDay', group: 'Budget', type: 'number', integer: true, default: 1, min: 1, max: 28, step: 1, label: 'Billing cycle starts on day', description: 'Day of the month on which the billing month starts. "This month" and the forecast follow it.' },
 
   // Status bar
   { key: 'statusBarPeriod', group: 'Status bar', type: 'enum', default: 'month', options: PERIOD_OPTIONS, label: 'Main amount', description: 'Which total the status bar shows.' },
@@ -95,6 +96,7 @@ function validateSetting(key, value) {
     case 'number': {
       const n = Number(value);
       if (value === '' || value === null || !Number.isFinite(n)) return { ok: false };
+      if (def.integer && !Number.isInteger(n)) return { ok: false };
       if (def.min !== undefined && n < def.min) return { ok: false };
       if (def.max !== undefined && n > def.max) return { ok: false };
       return { ok: true, value: n };
@@ -116,6 +118,7 @@ function contributedProperties() {
   for (const s of SETTINGS) {
     /** @type {Record<string, any>} */
     const p = { type: s.type === 'enum' ? 'string' : s.type, default: s.default, description: s.description };
+    if (s.integer) p.type = 'integer';
     if (s.type === 'enum' && s.options) {
       p.enum = s.options.map((o) => o.value);
       p.enumItemLabels = s.options.map((o) => o.label);

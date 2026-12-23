@@ -189,3 +189,12 @@ test('daily stops include SQLite timestamps at local midnight', options, (t) => 
   `]);
   assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
 });
+
+test('zero-padded billing days use decimal calendar dates', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  const root = path.dirname(hook.dbPath);
+  fs.writeFileSync(path.join(root, 'config.env'), 'TOKEN_ALERT_CYCLE_START_DAY=010\n');
+  hook.run('postToolUse');
+  const marker = fs.readdirSync(path.join(root, 'state')).find((file) => file.startsWith('month-'));
+  assert.match(marker ?? '', /-10$/);
+});

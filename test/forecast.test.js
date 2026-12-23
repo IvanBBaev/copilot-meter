@@ -50,3 +50,10 @@ test('live status excludes future, invalid and expired call times', () => {
   assert.equal(isLiveCall('2026-12-23T11:58:00Z', now), false);
   assert.equal(isLiveCall('invalid', now), false);
 });
+
+test('billing cycle settings only accept whole calendar days', () => {
+  const { contributedProperties, validateSetting } = require('../settings');
+  assert.equal(validateSetting('billingCycleStartDay', 12.5).ok, false);
+  assert.deepEqual(validateSetting('billingCycleStartDay', '28'), { ok: true, value: 28 });
+  assert.equal(contributedProperties()['copilotMeter.billingCycleStartDay'].type, 'integer');
+});

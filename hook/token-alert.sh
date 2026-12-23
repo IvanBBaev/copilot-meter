@@ -62,7 +62,12 @@ if [ ! -t 0 ]; then payload="$(cat)"; fi
 session_id="$(printf '%s' "$payload" | jq -r '.sessionId // .session_id // empty' 2>/dev/null)"
 # Interpolated into SQL below, so accept only UUID-like ids.
 [[ "$session_id" =~ ^[A-Za-z0-9-]{1,64}$ ]] || session_id=""
-[[ "$CYCLE_DAY" =~ ^[0-9]+$ ]] && (( CYCLE_DAY >= 1 && CYCLE_DAY <= 28 )) || CYCLE_DAY=1
+# Strip leading zeros before Bash arithmetic can interpret a day as octal.
+if [[ "$CYCLE_DAY" =~ ^0*([1-9]|1[0-9]|2[0-8])([.]0+)?$ ]]; then
+  CYCLE_DAY="${BASH_REMATCH[1]}"
+else
+  CYCLE_DAY=1
+fi
 
 [ -r "$DB" ] || exit 0
 

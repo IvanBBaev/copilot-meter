@@ -107,7 +107,7 @@
           "maximum": 31
         },
         "copilotMeter.billingCycleStartDay": {
-          "type": "number",
+          "type": "integer",
           "default": 1,
           "description": "Day of the month on which the billing month starts. \"This month\" and the forecast follow it.",
           "minimum": 1,

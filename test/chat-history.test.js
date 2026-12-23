@@ -527,3 +527,20 @@ test('invalid archived CLI measurements do not skew totals or discard recorded s
   assert.equal(percentiles.contextP95, 100);
   assert.equal(percentiles.durationP50, 200);
 });
+
+test('CLI reports fall back to day one for invalid billing days', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  fs.renameSync(f.dbPath, path.join(root, 'session-store.db'));
+  const config = path.join(root, 'hooks', 'token-alert');
+  fs.mkdirSync(config, { recursive: true });
+  for (const [raw, expected] of [['12.5', 1], ['29', 1], ['010', 10]]) {
+    fs.writeFileSync(path.join(config, 'config.env'), 'TOKEN_ALERT_CYCLE_START_DAY=' + raw + '\n');
+    const result = execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report', '--json'], {
+      env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
+    });
+    assert.equal(JSON.parse(result).budget.cycleStartDay, expected);
+  }
+});

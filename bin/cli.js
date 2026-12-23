@@ -15,6 +15,8 @@ const os = require('os');
 const path = require('path');
 const { getSummary, computeStatus } = require('../usage');
 
+const { validateSetting } = require('../settings');
+
 const ROOT = path.join(__dirname, '..');
 const COPILOT_DIR = process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot');
 const HOOKS_DIR = path.join(COPILOT_DIR, 'hooks');
@@ -76,11 +78,12 @@ function readBudget() {
   } catch {
     // No config.env: defaults.
   }
+  const day = validateSetting('billingCycleStartDay', env.TOKEN_ALERT_CYCLE_START_DAY);
   return {
     monthlyBudget: env.TOKEN_ALERT_MONTHLY_BUDGET || 1900,
     usdPerCredit: env.TOKEN_ALERT_USD_PER_CREDIT ?? 0.01,
     workdays: env.TOKEN_ALERT_WORKDAYS || 21,
-    cycleStartDay: env.TOKEN_ALERT_CYCLE_START_DAY || 1,
+    cycleStartDay: day.ok ? day.value : 1,
   };
 }
 
