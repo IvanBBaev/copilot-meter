@@ -40,3 +40,13 @@ test('a cycle starting in February respects leap years', () => {
   assert.equal(forecast('2028-03-01T12:00:00', 3, { cycleStartDay: 28 }), 29);
   assert.equal(forecast('2027-03-01T12:00:00', 2, { cycleStartDay: 28 }), 28);
 });
+
+test('live status excludes future, invalid and expired call times', () => {
+  const { isLiveCall } = require('../usage');
+  const now = Date.parse('2026-12-23T12:00:00Z');
+  assert.equal(isLiveCall('2026-12-23T12:00:00.001Z', now), false);
+  assert.equal(isLiveCall('2026-12-23T12:00:00Z', now), true);
+  assert.equal(isLiveCall('2026-12-23T11:58:00.001Z', now), true);
+  assert.equal(isLiveCall('2026-12-23T11:58:00Z', now), false);
+  assert.equal(isLiveCall('invalid', now), false);
+});

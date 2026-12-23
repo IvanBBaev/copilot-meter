@@ -5,12 +5,9 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS } = require('./usage');
+const { getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
-
-// A session counts as live while its latest model call is this recent.
-const LIVE_WINDOW_MS = 2 * 60 * 1000;
 
 /** @typedef {import('./usage').Period} Period */
 
@@ -270,7 +267,7 @@ function activate(context) {
       if (source !== cfg) return;
       const status = computeStatus(summary, cfg);
       const last = summary.lastSession;
-      const live = !!last && Date.now() - new Date(last.lastAt).getTime() < LIVE_WINDOW_MS;
+      const live = !!last && isLiveCall(last.lastAt);
 
       /** @type {Record<string, number>} */
       const byPeriod = {

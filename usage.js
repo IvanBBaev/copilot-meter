@@ -495,4 +495,13 @@ function insights(d) {
   return out;
 }
 
-module.exports = { runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+// A session counts as live while its latest model call is this recent.
+const LIVE_WINDOW_MS = 2 * 60 * 1000;
+
+/** @param {string} lastAt */
+function isLiveCall(lastAt, now = Date.now()) {
+  const age = now - Date.parse(lastAt);
+  return age >= 0 && age < LIVE_WINDOW_MS;
+}
+
+module.exports = { isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
