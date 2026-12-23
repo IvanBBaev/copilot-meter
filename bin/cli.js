@@ -13,7 +13,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { formatCredits, getSummary, computeStatus } = require('../usage');
+const { formatBudgetPercent, formatSpentCredits, formatCredits, getSummary, computeStatus } = require('../usage');
 
 const { validateSetting } = require('../settings');
 
@@ -110,9 +110,9 @@ async function report(asJson) {
     return;
   }
   console.log(`Last hour   ${usd(summary.hourCredits).padStart(12)}  ${formatCredits(summary.hourCredits)} credits`);
-  console.log(`Today       ${usd(summary.dayCredits).padStart(12)}  ${formatCredits(summary.dayCredits)} credits · ${n(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`);
+  console.log(`Today       ${usd(summary.dayCredits).padStart(12)}  ${formatSpentCredits(summary.dayCredits)} credits · ${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`);
   console.log(`Last 7 days ${usd(summary.weekCredits).padStart(12)}  ${formatCredits(summary.weekCredits)} credits`);
-  console.log(`This month  ${usd(summary.monthCredits).padStart(12)}  ${formatCredits(summary.monthCredits)} / ${formatCredits(budget.monthlyBudget)} credits · ${n(status.monthPct)}%`);
+  console.log(`This month  ${usd(summary.monthCredits).padStart(12)}  ${formatSpentCredits(summary.monthCredits)} / ${formatCredits(budget.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`);
   console.log(`Forecast    ${usd(status.forecastCredits).padStart(12)}  at the current pace`);
   const last = summary.lastSession;
   if (last) {

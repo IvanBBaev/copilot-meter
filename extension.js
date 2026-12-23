@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { createHash } = require('node:crypto');
-const { formatCredits, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
+const { formatBudgetPercent, formatSpentCredits, formatCredits, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
 
@@ -262,7 +262,7 @@ function activate(context) {
     const last = live ? summary.lastSession : null;
 
     setLamp(lamps.budget, 'spend-guard-dollar', LAMP_COLORS[status.level === 'error' ? 'error' : status.level === 'warning' ? 'warning' : 'ok'],
-      `Budget: ${int.format(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${int.format(status.dayPct)}% of today's share`);
+      `Budget: ${formatBudgetPercent(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${formatBudgetPercent(status.dayPct)}% of today's share`);
 
     const costly = [];
     if (last && last.effort === 'max') costly.push('reasoning effort is max, the most expensive setting');
@@ -369,9 +369,9 @@ function activate(context) {
     md.appendMarkdown(`**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${formatCredits(cfg.monthlyBudget)} credits/month\n\n`);
     md.appendMarkdown('| | Cost | Credits | |\n|---|---:|---:|---|\n');
     md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${formatCredits(summary.hourCredits)} | burn rate per hour |\n`);
-    md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${formatCredits(summary.dayCredits)} | ${int.format(status.dayPct)}% of ${formatCredits(status.dayBudget)}/day |\n`);
+    md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${formatSpentCredits(summary.dayCredits)} | ${formatBudgetPercent(status.dayPct)}% of ${formatCredits(status.dayBudget)}/day |\n`);
     md.appendMarkdown(`| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${formatCredits(summary.weekCredits)} | |\n`);
-    md.appendMarkdown(`| This month | ${usd(summary.monthCredits, cfg)} | ${formatCredits(summary.monthCredits)} | ${int.format(status.monthPct)}% of ${formatCredits(cfg.monthlyBudget)} |\n`);
+    md.appendMarkdown(`| This month | ${usd(summary.monthCredits, cfg)} | ${formatSpentCredits(summary.monthCredits)} | ${formatBudgetPercent(status.monthPct)}% of ${formatCredits(cfg.monthlyBudget)} |\n`);
     if (status.overBudgetCredits > 0) {
       md.appendMarkdown(`| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${formatCredits(status.overBudgetCredits)} | above your included share |\n`);
     } else {
@@ -611,8 +611,8 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   // Always-on budget row, independent of the selected period.
   const budgetTiles = [
     tile('Last hour', $(summary.hourCredits), 'burn rate per hour'),
-    tile('Today', $(summary.dayCredits), `${int.format(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
-    tile('This month', $(summary.monthCredits), `${formatCredits(summary.monthCredits)} / ${formatCredits(cfg.monthlyBudget)} credits · ${int.format(status.monthPct)}%`, levelCls),
+    tile('Today', $(summary.dayCredits), `${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
+    tile('This month', $(summary.monthCredits), `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(cfg.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`, levelCls),
     status.overBudgetCredits > 0
       ? tile('Over budget', $(status.overBudgetCredits), 'above your included share of the pooled credits', 'bad')
       : tile('Remaining', $(cfg.monthlyBudget - summary.monthCredits), `${formatCredits(cfg.monthlyBudget - summary.monthCredits)} credits left this month`),

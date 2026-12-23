@@ -411,3 +411,17 @@ test('each chart scale is computed once per table even for long histories', asyn
   assert.ok(costReads < daily.length * 10, String(costReads));
   assert.ok(tokenReads < chatDays.length * 10, String(tokenReads));
 });
+
+test('budget labels never announce the next whole percentage before it is reached', async () => {
+  const { items, commands, pending, webview } = fixture({ monthlyBudget: 100, workdays: 20 },
+    { monthCredits: 74.99, dayCredits: 4.999 });
+  const opened = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await opened;
+  assert.match(items.get('copilotMeter.lamp.budget').tooltip, /74% of the month.*99% of today/);
+  const tip = items.get('copilotMeter.cost').tooltip.value;
+  assert.match(tip, /99% of 5\/day/);
+  assert.match(tip, /74% of 100/);
+  assert.ok(webview.html.includes('99% of the 5-credit daily budget'));
+  assert.ok(webview.html.includes('74.99 / 100 credits · 74%'));
+});

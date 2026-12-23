@@ -557,4 +557,17 @@ function formatCredits(amount) {
   return (Math.abs(amount) < 1 ? smallCredits : credits).format(amount);
 }
 
-module.exports = { formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+// The hook reports completed whole percentages. Rounding up can imply a
+// budget warning or stop before the corresponding threshold has been met.
+const wholePercent = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+/** @param {number} percent */
+function formatBudgetPercent(percent) {
+  return wholePercent.format(Math.floor(percent));
+}
+
+/** @param {number} amount Actual spend, measured in nano-credits. */
+function formatSpentCredits(amount) {
+  return smallCredits.format(amount);
+}
+
+module.exports = { formatBudgetPercent, formatSpentCredits, formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };

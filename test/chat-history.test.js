@@ -856,3 +856,21 @@ test('unattributed calls contribute spend without inventing a session or prompt'
   assert.equal(details.topSessions[0].id, 'known');
   assert.equal(details.topPrompts[0].sid, 'known');
 });
+
+test('CLI budget progress matches hook percentages immediately below a threshold', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    VALUES (1, 'sample', datetime('now'), 4999999999);
+  `]);
+  fs.renameSync(f.dbPath, path.join(root, 'session-store.db'));
+  const result = execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report'], {
+    env: { ...process.env, COPILOT_HOME: root, TOKEN_ALERT_MONTHLY_BUDGET: '100', TOKEN_ALERT_WORKDAYS: '20' },
+    encoding: 'utf8',
+  });
+  assert.match(result, /Today .*4\.999999999 credits · 99% of the 5-credit daily budget/);
+  assert.match(result, /This month .*4%/);
+});
