@@ -346,9 +346,12 @@ async function importVscodeChat(vscodeUserDir) {
       };
       const previous = id && seen.get(id);
       if (previous) {
-        // Fill missing measurements without overwriting journal values, including zero.
-        previous.prompt_tokens ??= promptTokens;
-        previous.output_tokens ??= outputTokens;
+        // A retry can reuse a request ID on a different model. Only fill
+        // missing token counts when the model identities do not conflict.
+        if (previous.model == null || row.model == null || previous.model === row.model) {
+          previous.prompt_tokens ??= promptTokens;
+          previous.output_tokens ??= outputTokens;
+        }
         previous.model ??= row.model;
         // Do not attribute timing or pricing to a retry on another model.
         if (previous.model === row.model) {

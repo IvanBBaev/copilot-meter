@@ -1107,3 +1107,27 @@ test('a source error after streaming CLI usage preserves the previous history', 
   assert.deepEqual(fs.readFileSync(f.outPath), previous);
   assert.deepEqual(fs.readdirSync(root), before);
 });
+
+test('a chat retry cannot inherit token counts measured on another model', async (t) => {
+  const f = fixture(t);
+  const snapshot = { sessionId: 'one', requests: ['a', 'b', 'c', 'd'].map(requestId => ({
+    requestId, result: { metadata: { promptTokens: 100, outputTokens: 200,
+      resolvedModel: requestId === 'd' ? undefined : 'original' } },
+  })) };
+  const journal = { sessionId: 'one', requests: [
+    { requestId: 'a', result: { metadata: { resolvedModel: 'retry', outputTokens: 0 } } },
+    { requestId: 'b', result: { metadata: { resolvedModel: 'retry', promptTokens: 5 } } },
+    { requestId: 'c', result: { metadata: { resolvedModel: 'original', outputTokens: 3 } } },
+    { requestId: 'd', result: { metadata: { resolvedModel: 'known', outputTokens: 4 } } },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  assert.equal((await f.rebuild()).vscodeRequests, 4);
+  const rows = await runQuery(f.outPath, 'SELECT model, prompt_tokens, output_tokens FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows, [
+    { model: 'retry', prompt_tokens: null, output_tokens: 0 },
+    { model: 'retry', prompt_tokens: 5, output_tokens: null },
+    { model: 'original', prompt_tokens: 100, output_tokens: 3 },
+    { model: 'known', prompt_tokens: 100, output_tokens: 4 },
+  ]);
+});
