@@ -308,3 +308,16 @@ test('DATA-8: repeated events and repeated imports give the same rows', async ()
   await buildHistory(o);
   assert.deepEqual(dump(), first);
 });
+
+test('SEC-10: history.db keeps no more text than the views show, and only its owner can read it', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 'sess-p', [{ type: 'user.message', timestamp: '2026-12-01T09:59:00.000Z', data: { content: 'p'.repeat(1000) } }, usage]);
+  const o = opts(dir);
+  const chats = path.join(o.vscodeUserDir, 'workspaceStorage', 'w', 'chatSessions');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, 's.json'), JSON.stringify({ sessionId: 'v1', customTitle: 'SECRET TITLE', requests: [{ requestId: 'r1', timestamp: 1766400000000, result: { metadata: { promptTokens: 3 } } }] }));
+  await buildHistory(o);
+  assert.equal(query(o.outPath, 'SELECT length(user_message) AS n FROM extra_turns')[0].n, 300);
+  assert.deepEqual(query(o.outPath, 'SELECT session_id AS id, title FROM vscode_requests'), [{ id: 'v1', title: null }]);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(o.outPath).mode & 0o777, 0o600);
+});

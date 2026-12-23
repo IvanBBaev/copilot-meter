@@ -20,6 +20,9 @@ const crypto = require('crypto');
 const db = require('./db');
 const paths = require('./paths');
 
+/** The session view shows this much of a prompt (analytics.js); nothing shows more, so no more is stored. */
+const PROMPT_CHARS = 300;
+
 const SCHEMA = `
 CREATE TABLE extra_usage (
   session_id TEXT, turn_index INTEGER, model TEXT,
@@ -227,7 +230,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             turn += 1;
             const text = typeof d.content === 'string' ? d.content : '';
             if (!firstPrompt && text) firstPrompt = text;
-            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: isoOrNull(ev.timestamp) }));
+            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, PROMPT_CHARS), timestamp: isoOrNull(ev.timestamp) }));
             break;
           }
           case 'session.usage_record': {
@@ -450,7 +453,6 @@ async function importVscodeChat(vscodeUserDir, out) {
           elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
           agent: m.agentId || null,
           workspace,
-          title: state.customTitle || null,
           credits,
         }));
         counted += 1;
@@ -477,6 +479,8 @@ async function importVscodeChat(vscodeUserDir, out) {
 function writeDatabase(file, rows, finalRow) {
   const conn = db.openWritable(file);
   try {
+    // It holds prompt text, and home folders are readable by other users on some systems.
+    fs.chmodSync(file, 0o600);
     conn.exec('PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;');
     conn.exec(SCHEMA);
     /** @type {Map<string, any>} */
