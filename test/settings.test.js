@@ -36,6 +36,8 @@ test('QA-12: validateSetting is strict about types and whole numbers', () => {
   assert.equal(validateSetting('includedCredits', true).ok, false);
   assert.equal(validateSetting('monthlyBudgetUsd', [20]).ok, false);
   assert.equal(validateSetting('hardStopSessionUsd', ' ').ok, false);
+  assert.deepEqual(['.25', '2e-3', '5.', '+1'].map((v) => validateSetting('hardStopSessionUsd', v)), [0.25, 0.002, 5, 1].map((value) => ({ ok: true, value })));
+  for (const v of ['', '.', '1e', '0x10', '1,5', '5 usd', 'NaN', '1e999']) assert.equal(validateSetting('hardStopSessionUsd', v).ok, false, v);
   assert.equal(validateSetting('billingCycleStartDay', 15.5).ok, false);
   assert.equal(validateSetting('hookThrottleSeconds', 7.5).ok, false);
   assert.equal(validateSetting('refreshSeconds', 1e12).ok, false);

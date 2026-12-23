@@ -44,12 +44,13 @@ function amount(v) {
 const isSet = (key, v) => v !== undefined && validateSetting(key, v).ok;
 
 /**
- * USD to AI credits; 0 when no price is set (a dollar limit cannot be converted).
+ * USD to AI credits; 0 when no price is set (a dollar limit cannot be converted). A positive amount
+ * never becomes 0, which would mean "no limit" or "no repeat".
  * @param {number} usd
  * @param {number} usdPerCredit
  */
 function usdToCredits(usd, usdPerCredit) {
-  return usdPerCredit > 0 ? round6(usd / usdPerCredit) : 0;
+  return usd > 0 && usdPerCredit > 0 ? Math.max(1e-6, round6(usd / usdPerCredit)) : 0;
 }
 
 /**

@@ -19,6 +19,17 @@ test('4.2: the defaults keep the 0.5.x budget: 1,900 credits, no limits', () => 
   assert.equal(v.hardStopMonthlyCredits, 0);
 });
 
+test('a small or fractional amount in dollars is not rounded to another one, and never to 0', () => {
+  const repeat = (/** @type {number} */ usd, /** @type {number} */ price) => /REPEAT_CREDITS=(.*)/.exec(hookConfigText(values({ hardStopRepeatUsd: usd, usdPerCredit: price }), 0))?.[1];
+  assert.equal(repeat(0.004, 0.01), '0.4');
+  assert.equal(repeat(0.015, 0.01), '1.5');
+  assert.equal(repeat(1.07, 0.01), '107', 'no binary noise');
+  assert.equal(repeat(0.0000001, 1), '0.000001');
+  assert.equal(repeat(0, 0.01), '0', 'the rest of the period');
+  const v = deriveConfig(values({ usdPerCredit: 1000, hardStopDailyUsd: 0.0001 }), new Set(['hardStopDailyUsd']), {});
+  assert.equal(v.hardStopDailyCredits, 0.000001, 'a tiny limit is not "off"');
+});
+
 test('4.2: budget and limits in dollars become credits at the price per credit', () => {
   const v = deriveConfig(values({ monthlyBudgetUsd: 50, hardStopSessionUsd: 0.07, hardStopDailyUsd: 20, hardStopMonthlyUsd: 300 }), new Set(['monthlyBudgetUsd', 'hardStopSessionUsd', 'hardStopDailyUsd', 'hardStopMonthlyUsd']), {});
   assert.equal(v.monthlyBudget, 5000);

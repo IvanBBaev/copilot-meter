@@ -130,7 +130,8 @@ function validateSetting(key, value) {
       return typeof value === 'boolean' ? { ok: true, value } : { ok: false };
     case 'number': {
       // A number, or a numeric string from the form; never a boolean, array or blank string.
-      if (typeof value !== 'number' && !(typeof value === 'string' && /^\s*-?\d+(\.\d+)?\s*$/.test(value))) return { ok: false };
+      // Every form of a decimal number that a number field gives is read: .25, 2e-3.
+      if (typeof value !== 'number' && !(typeof value === 'string' && /^\s*[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?\s*$/i.test(value))) return { ok: false };
       const n = Number(value);
       if (!Number.isFinite(n)) return { ok: false };
       if (def.integer && !Number.isInteger(n)) return { ok: false };
