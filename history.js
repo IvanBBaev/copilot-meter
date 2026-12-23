@@ -134,7 +134,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             api_endpoint: u.apiEndpoint,
             reasoning_effort: u.reasoningEffort || effort,
             finish_reason: u.finishReason,
-            content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
+            content_filter_triggered: [true, 1, 'true', '1'].includes(u.contentFilterTriggered) ? 1 : 0,
             token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
             agent_id: d.agentId || null,
             created_at: eventTimestamp(ev.timestamp),

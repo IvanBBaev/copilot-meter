@@ -295,7 +295,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.output_tokens) ${timedOutput} * 1000.0 / SUM(${generationMs}) ${timedOutput} AS outputTokensPerSec,
         COALESCE(SUM(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END), 0) AS premiumRequests,
         COALESCE(SUM(CASE WHEN e.initiator = 'compaction' THEN 1 END), 0) AS compactions,
-        COALESCE(SUM(e.content_filter_triggered), 0) AS contentFilterHits,
+        COUNT(CASE WHEN e.content_filter_triggered IN (1, '1', 'true') THEN 1 END) AS contentFilterHits,
         ${timeRange('e.created_at')}
       FROM ${E}`),
     q(`WITH ${P},

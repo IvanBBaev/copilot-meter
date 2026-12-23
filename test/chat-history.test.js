@@ -874,3 +874,27 @@ test('CLI budget progress matches hook percentages immediately below a threshold
   assert.match(result, /Today .*4\.999999999 credits · 99% of the 5-credit daily budget/);
   assert.match(result, /This month .*4%/);
 });
+
+test('content-filter totals count only affirmative flags in archived and live calls', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.dbPath), 'session-state', 'archived');
+  fs.mkdirSync(dir, { recursive: true });
+  const events = [true, 1, 'true', '1', false, 0, 'false', '0', 2, -1, null, {}, 'unknown'].map(contentFilterTriggered => ({
+    type: 'session.usage_record', timestamp: new Date().toISOString(),
+    data: { usage: { contentFilterTriggered } },
+  }));
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n'));
+  await f.rebuild();
+  f.createStore();
+  const totals = async () => (await getDetails(f.dbPath, 'all', f.outPath)).totals;
+  assert.equal((await totals()).contentFilterHits, 4);
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events (session_id, created_at, content_filter_triggered)
+    VALUES ('live', datetime('now'), 1), ('live', datetime('now'), 0),
+      ('live', datetime('now'), 7), ('live', datetime('now'), -1),
+      ('live', datetime('now'), 'true'), ('live', datetime('now'), 'false');
+  `]);
+  const combined = await totals();
+  assert.equal(combined.calls, events.length + 6);
+  assert.equal(combined.contentFilterHits, 6);
+});
