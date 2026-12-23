@@ -98,6 +98,7 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
 ### Command line
 
 - New: `hook-status`, `doctor` and `watch`.
+- `doctor` notes when Copilot CLI's session store has a newer schema version than the last one tested.
 - `report` takes `--period`, `--by` and `--since`. `report --json` leaves out the session summary and the
   working directory unless you add `--verbose`.
 - `install-hook` takes `--runtime`, `--bash` and `--shell`, and tests the hook after installing it.

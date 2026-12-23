@@ -18,6 +18,9 @@ const { readHookConfig, budgetFrom, clip } = require('./cli-report');
 /** @typedef {'ok' | 'warn' | 'fail' | 'info'} CheckLevel */
 /** @typedef {{ name: string, level: CheckLevel, detail: string }} Check */
 
+/** The newest schema version of the Copilot store this code was tested with. A newer one still works while checkSchema passes. */
+const TESTED_SCHEMA = 11;
+
 /** @type {Record<string, string>} */
 const PLATFORMS = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' };
 
@@ -80,7 +83,8 @@ function storeChecks(db) {
     if (tables.has('schema_version')) {
       try {
         const v = conn.prepare('SELECT MAX(version) AS v FROM schema_version').get()?.v;
-        checks.push({ name: 'Schema version', level: v == null ? 'warn' : 'ok', detail: v == null ? 'schema_version is empty' : String(v) });
+        if (v > TESTED_SCHEMA) checks.push({ name: 'Schema version', level: 'info', detail: `${v}, newer than ${TESTED_SCHEMA}, the last one tested; the usage table check below says whether it can be read` });
+        else checks.push({ name: 'Schema version', level: v == null ? 'warn' : 'ok', detail: v == null ? 'schema_version is empty' : String(v) });
       } catch (err) {
         checks.push({ name: 'Schema version', level: 'warn', detail: reason(err) });
       }
