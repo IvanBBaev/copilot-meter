@@ -563,3 +563,30 @@ test('CLI reports retain fractional daily budgets and spend', async (t) => {
   });
   assert.match(result, /Today .*0\.05 credits · 100% of the 0\.05-credit daily budget/);
 });
+
+test('invalid token breakdown rows cannot reduce spend or invent token types', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const valid = { tokenType: 'output', tokenCount: 6, costPerBatch: 2.5, batchSize: 3 };
+  const rows = [
+    valid,
+    { ...valid, tokenCount: -2 },
+    { ...valid, tokenCount: true },
+    { ...valid, tokenCount: 1.5 },
+    { ...valid, costPerBatch: -1 },
+    { ...valid, batchSize: 0 },
+    { ...valid, batchSize: '4bad' },
+    { ...valid, costPerBatch: Number.MAX_VALUE },
+    { ...valid, tokenCount: 1e17 },
+  ];
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, total_nano_aiu, token_details_json) VALUES
+      (1, 'sample', 5, '${JSON.stringify(rows)}'),
+      (2, 'sample', 7, '${JSON.stringify({ unrelated: { ...valid, tokenType: 'input' } })}');
+  ` });
+  const details = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(details.totals.calls, 2);
+  assert.equal(details.totals.credits, 12e-9);
+  assert.deepEqual(details.byTokenType, [{ tokenType: 'output', tokens: 6, credits: 5e-9 }]);
+});

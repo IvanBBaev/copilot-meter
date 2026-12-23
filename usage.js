@@ -299,12 +299,22 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         (SELECT AVG(i) FROM (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i
           LIMIT (SELECT 2 - COUNT(i) % 2 FROM f) OFFSET (SELECT (COUNT(i) - 1) / 2 FROM f))) AS contextP50,
         (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT (95 * COUNT(i) - 1) / 100 FROM f)) AS contextP95`),
-    q(`WITH ${P} SELECT json_extract(j.value, '$.tokenType') AS tokenType,
-        SUM(json_extract(j.value, '$.tokenCount')) AS tokens,
-        SUM(1.0 * json_extract(j.value, '$.tokenCount') * json_extract(j.value, '$.costPerBatch') / json_extract(j.value, '$.batchSize')) ${CR} AS credits
-      FROM ev e JOIN p CROSS JOIN json_each(CASE WHEN json_valid(e.token_details_json) THEN e.token_details_json END) j
-      WHERE ${callFilter} AND j.type = 'object'
-        AND json_type(j.value, '$.tokenType') = 'text' AND json_extract(j.value, '$.tokenType') <> ''
+    q(`WITH ${P}, parts AS (
+        SELECT json_extract(j.value, '$.tokenType') AS tokenType,
+          json_extract(j.value, '$.tokenCount') AS amount,
+          json_extract(j.value, '$.costPerBatch') AS price,
+          json_extract(j.value, '$.batchSize') AS batch
+        FROM ev e JOIN p CROSS JOIN json_each(CASE WHEN json_valid(e.token_details_json) THEN e.token_details_json END) j
+        -- Array keys are integers. Check JSON types before SQLite coerces booleans or text.
+        WHERE ${callFilter} AND typeof(j.key) = 'integer' AND j.type = 'object'
+          AND json_type(j.value, '$.tokenType') = 'text'
+          AND json_type(j.value, '$.tokenCount') IN ('integer', 'real')
+          AND json_type(j.value, '$.costPerBatch') IN ('integer', 'real')
+          AND json_type(j.value, '$.batchSize') IN ('integer', 'real'))
+      SELECT tokenType, SUM(amount) AS tokens, SUM(1.0 * amount * price / batch) ${CR} AS credits
+      FROM parts WHERE trim(tokenType) <> '' AND amount BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} AND amount = CAST(amount AS INTEGER)
+        AND batch BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER} AND batch = CAST(batch AS INTEGER)
+        AND price >= 0 AND 1.0 * amount * price <= ${Number.MAX_VALUE}
       GROUP BY tokenType ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
