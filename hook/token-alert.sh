@@ -59,9 +59,20 @@ mkdir -p "$STATE_DIR"
 
 payload=""
 if [ ! -t 0 ]; then payload="$(cat)"; fi
-session_id="$(printf '%s' "$payload" | jq -r '.sessionId // .session_id // empty' 2>/dev/null)"
-# Interpolated into SQL below, so accept only UUID-like ids.
-[[ "$session_id" =~ ^[A-Za-z0-9-]{1,64}$ ]] || session_id=""
+# Validate before shell command substitution can strip trailing newlines.
+session_id="$(printf '%s' "$payload" | jq -rs '
+  select(length == 1) | .[0] | (.sessionId // .session_id) | strings |
+  select(test("\\A[A-Za-z0-9-]{1,64}\\z"))
+' 2>/dev/null)"
+# Keep ordinary lowercase IDs compatible. Escape reserved names and case
+# variants so they cannot alias other state on case-insensitive volumes.
+state_id="$session_id"
+case "$session_id" in
+  all|none|notified-*|*[A-Z]*) state_id=".$(printf '%s' "$session_id" | od -v -An -tx1 | tr -d '[:space:]')" ;;
+esac
+cache="$STATE_DIR/hard-$state_id"
+marker="$STATE_DIR/hard-notified-$state_id"
+allow_file="$STATE_DIR/allow-$state_id"
 # Strip leading zeros before Bash arithmetic can interpret a day as octal.
 if [[ "$CYCLE_DAY" =~ ^0*([1-9]|1[0-9]|2[0-8])([.]0+)?$ ]]; then
   CYCLE_DAY="${BASH_REMATCH[1]}"
@@ -77,10 +88,9 @@ if [ "$EVENT" = "preToolUse" ]; then
   # A preToolUse hook that fails denies the call, so every path here must exit 0.
   [ "$HARD_STOP" = "1" ] || exit 0
   (( HARD_PAUSED_UNTIL > now )) && exit 0
-  cache="$STATE_DIR/hard-${session_id:-none}"
   # A cached decision applies only to the same local day and hard-stop settings.
   policy="$local_day:$CYCLE_DAY:$HARD_SESSION:$HARD_DAY:$HARD_MONTH:$HARD_MAX_EFFORT:$HARD_ASK:$HARD_REPEAT:$USD_PER_CREDIT"
-  if [ -r "$cache" ]; then
+  if [ -n "$session_id" ] && [ -r "$cache" ]; then
     IFS='|' read -r cached_at cached_policy cached_ttl cached_reason < "$cache"
     if [[ "$cached_policy" = "$policy" && "$cached_at" =~ ^[0-9]+$ ]] &&
        [[ "$cached_ttl" = "$HARD_CACHE_SEC" || "$cached_ttl" = "$HARD_STOP_HOLD_SEC" ]] &&
@@ -145,9 +155,9 @@ reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
 if [ "$EVENT" = "preToolUse" ]; then
   # Store the actual decision time so clock corrections cannot extend its lifetime.
   cache_decision() {
+    [ -n "$session_id" ] || return 0
     printf '%s|%s|%s|%s\n' "$(date +%s)" "$policy" "$1" "$2" > "$cache"
   }
-  allow_file="$STATE_DIR/allow-${session_id:-none}"
   all_file="$STATE_DIR/allow-all"
 
   reason=""
@@ -163,7 +173,7 @@ if [ "$EVENT" = "preToolUse" ]; then
 
   # "Continue" in the dialog lifts the stop until a further HARD_REPEAT credits are spent:
   # per session (measured on the session's credits) or for all sessions (on the month's credits).
-  if [ -n "$reason" ]; then
+  if [ -n "$reason" ] && [ -n "$session_id" ]; then
     next=$(cat "$allow_file" 2>/dev/null || echo "")
     [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$sess_cr" "$next" && reason=""
   fi
@@ -189,7 +199,6 @@ if [ "$EVENT" = "preToolUse" ]; then
   }
 
   if [ "$HARD_ASK" != "1" ]; then
-    marker="$STATE_DIR/hard-notified-${session_id:-none}"
     if [ ! -e "$marker" ]; then
       touch "$marker"
       logline "hard stop: $reason"
@@ -207,8 +216,10 @@ if [ "$EVENT" = "preToolUse" ]; then
       sleep 1
     done
     # The dialog's answer is in the override files and the cache written by the process that asked.
-    next=$(cat "$allow_file" 2>/dev/null || echo "")
-    [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$sess_cr" "$next" && exit 0
+    if [ -n "$session_id" ]; then
+      next=$(cat "$allow_file" 2>/dev/null || echo "")
+      [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$sess_cr" "$next" && exit 0
+    fi
     if [ -r "$all_file" ]; then
       IFS='|' read -r all_cycle all_next < "$all_file"
       [ "$all_cycle" = "$cycle_key" ] && [[ "$all_next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$month_cr" "$all_next" && exit 0
@@ -223,11 +234,20 @@ if [ "$EVENT" = "preToolUse" ]; then
     again="If you continue, this dialog will not come back for that choice."
   fi
   logline "hard stop asked: $reason $spent"
-  answer=$(osascript -e "display dialog \"$(as_escape "$reason")\" & return & return & \"$(as_escape "$spent")\" & return & return & \"$(as_escape "$again") No answer in $HARD_ASK_TIMEOUT seconds stops Copilot.\" with title \"Copilot Spend Guard: hard stop\" buttons {\"Stop\", \"Continue all sessions\", \"Continue this session\"} default button \"Stop\" with icon caution giving up after $HARD_ASK_TIMEOUT" 2>/dev/null)
+  local_choice="Continue this session"
+  if [ -z "$session_id" ]; then
+    local_choice="Continue this call"
+    again="No session ID is available. Continue this call applies only once."
+  fi
+  answer=$(osascript -e "display dialog \"$(as_escape "$reason")\" & return & return & \"$(as_escape "$spent")\" & return & return & \"$(as_escape "$again") No answer in $HARD_ASK_TIMEOUT seconds stops Copilot.\" with title \"Copilot Spend Guard: hard stop\" buttons {\"Stop\", \"Continue all sessions\", \"$local_choice\"} default button \"Stop\" with icon caution giving up after $HARD_ASK_TIMEOUT" 2>/dev/null)
   # With no repeat step the override never expires: use a threshold no usage will reach.
   step() { awk -v a="$1" -v r="$HARD_REPEAT" 'BEGIN { if (r > 0) printf "%.9f", a + r; else print "999999999999" }'; }
   case "$answer" in
-    *"Continue this session"*)
+    *"$local_choice"*)
+      if [ -z "$session_id" ]; then
+        logline "hard stop: continued one call without a session ID"
+        exit 0
+      fi
       step "$sess_cr" > "$allow_file"
       logline "hard stop: continued session ${session_id:-none} at $sess_cr credits"
       cache_decision "$HARD_CACHE_SEC" ""
@@ -334,15 +354,15 @@ elif (( d_level > d_prev )); then
 fi
 
 # Max reasoning effort was the main cost driver; remind once per session.
-if [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max" ] && [ ! -e "$STATE_DIR/max-$session_id" ]; then
-  touch "$STATE_DIR/max-$session_id"
+if [ "$MAX_EFFORT_NOTICE" = "1" ] && [ -n "$session_id" ] && [ "$effort" = "max" ] && [ ! -e "$STATE_DIR/max-$state_id" ]; then
+  touch "$STATE_DIR/max-$state_id"
   notify "Copilot: reasoning effort is MAX" "This session runs on max effort, the most expensive setting. Consider High or Auto."
 fi
 
 if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ]; then
   [ "$SESSION_SUMMARY" = "1" ] && notify "Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))" \
     "Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
-  rm -f "$STATE_DIR/max-$session_id" "$STATE_DIR/hard-$session_id" "$STATE_DIR/hard-notified-$session_id" "$STATE_DIR/allow-$session_id"
+  rm -f "$STATE_DIR/max-$state_id" "$cache" "$marker" "$allow_file"
 fi
 
 # Keep state small: drop day markers and stale per-session files older than 40 days.

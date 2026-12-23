@@ -84,7 +84,8 @@ effort and the cost of a session when it ends. The extension writes the shared s
 With **Enable hard stops** on, the hook checks limits before every tool call: AI credits per
 session, per day and per billing month, and optionally sessions on max effort. When a limit is
 reached it holds the tool call and shows a dialog: **Stop**, **Continue this session** or
-**Continue all sessions**. No answer within 60 seconds stops. After Continue, the dialog comes
+**Continue all sessions**. If the CLI supplies no usable session ID, **Continue this call**
+allows just the current call. No answer within 60 seconds stops. After Continue, the dialog comes
 back each time another $1,000 (setting) has been spent. With **Ask whether to continue** off, the
 call is blocked without asking. Hard stops can be paused for 1, 4 or 24 hours from the Settings form.
 

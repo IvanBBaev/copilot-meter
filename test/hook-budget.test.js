@@ -32,15 +32,16 @@ function fixture(t, nanoCredits, monthly, workdays, prefix = 'copilot-meter-test
   };
   return {
     /** @param {string} scope */
-    checkStop(scope, resume = false, allSessions = false) {
-      const answer = allSessions ? 'Continue all sessions' : resume ? 'Continue this session' : 'Stop';
+    checkStop(scope, resume = false, allSessions = false, sessionId = 'sample') {
+      const local = sessionId ? 'Continue this session' : 'Continue this call';
+      const answer = allSessions ? 'Continue all sessions' : resume ? local : 'Stop';
       fs.writeFileSync(path.join(dir, 'osascript'), `#!/bin/sh\necho "${answer}"\n`, { mode: 0o755 });
       return execFileSync('bash', [hook, 'preToolUse'], {
         env: {
           ...env, PATH: dir + ':' + env.PATH, TOKEN_ALERT_HARD_STOP: '1', TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: '1',
           [`TOKEN_ALERT_HARD_STOP_${scope}`]: '1',
         },
-        input: JSON.stringify({ sessionId: 'sample' }), encoding: 'utf8',
+        input: JSON.stringify({ sessionId }), encoding: 'utf8',
       });
     },
     sessionOverride: path.join(dir, 'state', 'allow-sample'),
@@ -72,6 +73,35 @@ test('continuing keeps the fractional spend in the next session limit', options,
   const hook = fixture(t, 1000000001, '1', '1');
   assert.equal(hook.checkStop('SESSION', true), '');
   assert.equal(fs.readFileSync(hook.sessionOverride, 'utf8').trim(), '2.000000001');
+});
+
+test('ending a session named all preserves the monthly continuation', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  fs.writeFileSync(path.join(path.dirname(hook.dbPath), 'config.env'), 'TOKEN_ALERT_SESSION_SUMMARY=0\n');
+  assert.equal(hook.checkStop('MONTH', false, true), '');
+  hook.run('sessionEnd', JSON.stringify({ sessionId: 'all' }));
+  assert.equal(hook.checkStop('MONTH', false, false, 'another'), '');
+});
+
+test('a session named none cannot approve calls with missing or malformed IDs', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  assert.equal(hook.checkStop('DAY', true, false, 'none'), '');
+  for (const id of ['', 'bad/id', 'none\n']) {
+    assert.equal(JSON.parse(hook.checkStop('DAY', false, false, id)).permissionDecision, 'deny');
+  }
+});
+
+test('session approvals distinguish IDs that differ only by case', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  assert.equal(hook.checkStop('DAY', true, false, 'Sample'), '');
+  assert.equal(hook.checkStop('DAY', false, false, 'Sample'), '');
+  assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
+});
+
+test('without a session ID a one-call continuation cannot be reused', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  assert.equal(hook.checkStop('DAY', true, false, ''), '');
+  assert.equal(JSON.parse(hook.checkStop('DAY', false, false, '')).permissionDecision, 'deny');
 });
 
 test('the daily budget can be less than one credit', options, (t) => {
