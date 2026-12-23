@@ -322,7 +322,8 @@ test('future live-store rows cannot inflate current periods or hide a recent ses
   execFileSync('sqlite3', [f.dbPath], { input: `
     INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu) VALUES
       (1, 'recent', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1000000000),
-      (2, 'future', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+1 day'), 5000000000);
+      (2, 'recent', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+1 day'), 2000000000),
+      (3, 'future', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+2 days'), 3000000000);
     INSERT INTO turns SELECT session_id, 0, 'prompt', created_at FROM assistant_usage_events;
     INSERT INTO session_files SELECT session_id, 'edit', created_at FROM assistant_usage_events;
     INSERT INTO session_refs SELECT 'issue', created_at FROM assistant_usage_events;
@@ -330,6 +331,8 @@ test('future live-store rows cannot inflate current periods or hide a recent ses
   const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
   assert.equal(summary.hourCredits, 1);
   assert.equal(summary.lastSession?.id, 'recent');
+  assert.equal(summary.lastSession?.calls, 1);
+  assert.equal(summary.lastSession?.credits, 1);
   const current = await getDetails(f.dbPath, 'week', f.outPath);
   assert.equal(current.totals.credits, 1);
   assert.equal(current.totals.prompts, 1);

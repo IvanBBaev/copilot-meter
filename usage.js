@@ -185,8 +185,8 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
       `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
                   FROM assistant_usage_events WHERE julianday(created_at) <= julianday('now') ORDER BY julianday(created_at) DESC, id DESC LIMIT 1)
       SELECT l.session_id AS id, l.created_at AS lastAt, s.summary AS summary, s.cwd AS cwd,
-        (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id) ${CR} AS credits,
-        (SELECT COUNT(*) FROM ev WHERE session_id = l.session_id) AS calls,
+        (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) ${CR} AS credits,
+        (SELECT COUNT(*) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) AS calls,
         l.reasoning_effort AS effort, l.model AS model, l.input_tokens AS contextTokens
       FROM l LEFT JOIN ses s ON s.id = l.session_id`,
       historyPath

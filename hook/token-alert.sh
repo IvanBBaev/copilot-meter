@@ -98,18 +98,22 @@ read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano cycle_k
     WITH b AS (
       SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
              strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
+    ), session_calls AS (
+      SELECT total_nano_aiu, reasoning_effort, created_at, id
+      FROM assistant_usage_events
+      WHERE session_id = '$session_id' AND julianday(created_at) <= julianday('now')
     )
     SELECT
       printf('%.9f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9),
       printf('%.9f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
-      printf('%.9f', COALESCE((SELECT SUM(total_nano_aiu) FROM assistant_usage_events WHERE session_id = '$session_id'), 0) / 1e9),
-      (SELECT COUNT(*) FROM assistant_usage_events WHERE session_id = '$session_id'),
+      printf('%.9f', COALESCE((SELECT SUM(total_nano_aiu) FROM session_calls), 0) / 1e9),
+      (SELECT COUNT(*) FROM session_calls),
       COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(e.total_nano_aiu), 0),
       COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0),
       (SELECT date(m, 'localtime') FROM b),
-      COALESCE((SELECT NULLIF(reasoning_effort, '') FROM assistant_usage_events
-                WHERE session_id = '$session_id' AND julianday(created_at) <= julianday('now') ORDER BY julianday(created_at) DESC, id DESC LIMIT 1), '-')
+      COALESCE((SELECT NULLIF(reasoning_effort, '') FROM session_calls
+                ORDER BY julianday(created_at) DESC, id DESC LIMIT 1), '-')
     FROM assistant_usage_events e, b
     WHERE e.created_at >= b.m AND julianday(e.created_at) <= julianday('now');" 2>/dev/null
 )

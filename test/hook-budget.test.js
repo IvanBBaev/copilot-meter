@@ -149,3 +149,12 @@ test('a future CLI call cannot trigger a premature monthly hard stop', options, 
   `]);
   assert.equal(hook.checkStop('MONTH'), '');
 });
+
+test('a future call in the same session cannot trigger its hard stop', options, (t) => {
+  const hook = fixture(t, 500000000, '1', '1');
+  execFileSync('sqlite3', [hook.dbPath, `
+    INSERT INTO assistant_usage_events VALUES (2, 'sample', datetime('now', '+1 day'), 1000000000, 'low');
+  `]);
+  assert.equal(hook.checkStop('SESSION'), '');
+  assert.match(hook.run('report', JSON.stringify({ sessionId: 'sample' })), /Session: .*1 calls,/);
+});
