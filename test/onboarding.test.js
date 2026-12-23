@@ -52,6 +52,16 @@ test('4.1: shown once, and not to users who configured a budget or hard stops', 
   assert.equal(o.shouldOfferSetup(false, new Set(['statusBarPeriod'])), true, 'unrelated settings do not count');
 });
 
+test('5.4: the setup names a prompt limit it does not ask for, and keeps hard stops on for it', async () => {
+  const cfg = { ...defaultValues(), hardStopEnabled: true, hardStopPromptUsd: 3 };
+  const { ui, seen } = scripted(['preset', 'included', 'on', '0', '0', '0']);
+  const r = await o.runSetup(ui, { cfg, hookFix: '' });
+  assert.ok(r);
+  assert.equal(r.updates.hardStopEnabled, undefined, 'still on');
+  assert.match(r.summary, /Hard stops on \(prompt \$3\.00, session off, day off, month off\)/);
+  assert.ok(seen.some((s) => s.items?.some((/** @type {any} */ i) => i.description === 'prompt $3.00, session off, day off, month off')));
+});
+
 test('4.1: plan preset, own budget, hard stops in dollars and the hook', async () => {
   const { ui, seen } = scripted(['preset', 'custom', '$60', 'on', '5', '20', '60', 'yes']);
   const r = await o.runSetup(ui, { cfg: defaultValues(), hookFix: 'install' });

@@ -280,11 +280,29 @@ test('a session without a recorded price or context shows a dash, not zero', () 
   assert.match(lamps(cfg(), { summary: sum }).live.tooltip, /Live session: — · 7 calls/);
 });
 
+test('5.4: a prompt over its limit shows as reached, lifted or stopped; the store alone does not tell', () => {
+  const on = cfg({ hardStopEnabled: true, hardStopPromptCredits: 30, usdPerCredit: 0.01 });
+  const over = { ...noOverrides(), promptOver: 35 };
+  assert.match(lamps(on).stop.tooltip, /armed/);
+  const red = lamps(on, { overrides: over }).stop;
+  assert.equal(red.color, 'error');
+  assert.equal(red.tooltip, 'Hard stop reached (prompt): Copilot CLI asks before the next tool call');
+  const lifted = lamps(on, { overrides: { ...over, prompt: 55 } }).stop;
+  assert.equal(lifted.color, 'warning');
+  assert.equal(lifted.tooltip, 'Hard stop reached (prompt, allowed until $0.55 for this prompt)');
+  assert.equal(lamps(on, { overrides: { ...over, promptOver: 56, prompt: 55 } }).stop.color, 'error', 'the lift is spent');
+  const stopped = lamps(on, { live: false, overrides: { ...over, stopped: true } }).stop;
+  assert.equal(stopped.color, 'error');
+  assert.equal(stopped.tooltip, 'Hard stop stopped the session (prompt): you chose Stop or did not answer in time, so Copilot CLI blocks tool calls until you send this session a new prompt');
+  assert.match(lamps(cfg({ hardStopEnabled: true, hardStopSessionCredits: 1000 }), { overrides: over }).stop.tooltip, /armed/, 'the limit was turned off meanwhile');
+});
+
 test('hard stops without any limit are not called armed', () => {
-  const none = { hardStopEnabled: true, hardStopSessionCredits: 0, hardStopDailyCredits: 0, hardStopMonthlyCredits: 0, hardStopMaxEffort: false };
+  const none = { hardStopEnabled: true, hardStopPromptCredits: 0, hardStopSessionCredits: 0, hardStopDailyCredits: 0, hardStopMonthlyCredits: 0, hardStopMaxEffort: false };
   const l = lamps(cfg(none)).stop;
   assert.equal(l.color, 'off');
   assert.equal(l.tooltip, 'Hard stops are on, but no limit is set');
   assert.match(lamps(cfg({ ...none, hardStopMaxEffort: true })).stop.tooltip, /armed/);
+  assert.match(lamps(cfg({ ...none, hardStopPromptCredits: 5 })).stop.tooltip, /armed/);
   assert.match(lamps(cfg(none), { problem: { level: 'error', text: 'Not installed.', fix: 'install' } }).stop.tooltip, /not enforced/);
 });

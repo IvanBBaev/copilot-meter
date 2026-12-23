@@ -380,6 +380,11 @@ test('doctor: a failing hook fails and shows the last five errors; bad config.en
   assert.ok(!r.stdout.includes('failed #2'), 'only the last five errors');
   for (let i = 3; i <= 7; i++) assert.ok(r.stdout.includes(`usage query failed #${i}`), `error ${i}`);
   assert.ok(!r.stdout.includes('950 credits'), 'only error lines');
+
+  h.config('TOKEN_ALERT_HARD_STOP=1\n');
+  assert.match(h.run('doctor').stdout, /hard stops are on but no limit is set/);
+  h.config('TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_PROMPT=100\n');
+  assert.match(h.run('doctor').stdout, /\[ok  \] config\.env/, 'a prompt limit is a limit');
 });
 
 /**

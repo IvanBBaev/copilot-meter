@@ -64,6 +64,30 @@ test('readOverrides: of a lift for the session and one for all, the higher count
   assert.deepEqual(readOverrides(dir, SESSION, { now }), { ...noOverrides(), session: 550, day: 300 });
 });
 
+test('5.4: readOverrides: a prompt over its limit and its lift count for that prompt and that limit only', () => {
+  const hook = tempDir();
+  const dir = path.join(hook, 'state');
+  fs.mkdirSync(dir);
+  const put = (/** @type {string} */ name, /** @type {string} */ text) => fs.writeFileSync(path.join(dir, `${name}-${SESSION}`), `${text}\n`);
+  const config = (/** @type {number} */ limit, ask = 1) => fs.writeFileSync(path.join(hook, 'config.env'), `TOKEN_ALERT_HARD_STOP_PROMPT=${limit}\nTOKEN_ALERT_HARD_STOP_REPEAT_CREDITS=50\nTOKEN_ALERT_HARD_STOP_ASK=${ask}\n`);
+  const at = '2026-12-22T10:00:00.000Z';
+  config(100);
+  put('over-prompt', `${at}|150|100:50`);
+  assert.deepEqual(readOverrides(dir, SESSION), noOverrides(), 'no prompt is known');
+  put('prompt', at);
+  assert.deepEqual(readOverrides(dir, SESSION), { ...noOverrides(), promptOver: 150 });
+  put('allow-prompt', `${at}|200|100:50`);
+  assert.deepEqual(readOverrides(dir, SESSION), { ...noOverrides(), promptOver: 150, prompt: 200 });
+  assert.deepEqual(readOverrides(dir, 'sess-other'), noOverrides());
+  config(100, 0);
+  assert.deepEqual(readOverrides(dir, SESSION), { ...noOverrides(), promptOver: 150 }, 'with asking off the prompt is blocked, not lifted');
+  config(400);
+  assert.deepEqual(readOverrides(dir, SESSION), noOverrides(), 'another limit');
+  config(100);
+  put('prompt', '2026-12-22T10:05:00.000Z');
+  assert.deepEqual(readOverrides(dir, SESSION), noOverrides(), 'the next prompt');
+});
+
 test('readOverrides ignores malformed content, unsafe ids, directories and symlinks', () => {
   const dir = tempDir();
   const now = new Date(2026, 11, 22);

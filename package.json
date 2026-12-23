@@ -334,6 +334,14 @@
           "description": "Let the hook block Copilot CLI prompts and tool calls once a limit below is reached. This includes \"Copilot\" sessions in VS Code. Blocking tool calls of Local agent sessions in VS Code is experimental and needs the VS Code setting chat.useHooks. After Stop, the session stays blocked until you send it a new prompt, which asks again, or you raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.",
           "scope": "application"
         },
+        "copilotMeter.hardStopPromptUsd": {
+          "type": "number",
+          "default": 0,
+          "description": "Block further tool calls in a Copilot CLI session once your last prompt, with the sub-agents it started, has cost this many dollars. Your next prompt starts from zero. Applies to \"Copilot\" sessions in VS Code too, but not to Local agent sessions, whose cost per call is not known. The hook receives it in AI credits at the price per credit.",
+          "scope": "application",
+          "minimum": 0,
+          "maximum": 1000000
+        },
         "copilotMeter.hardStopSessionUsd": {
           "type": "number",
           "default": 0,
@@ -361,13 +369,13 @@
         "copilotMeter.hardStopAskToContinue": {
           "type": "boolean",
           "default": true,
-          "description": "When a limit is reached, hold the tool call and ask in a VS Code dialog: Stop, Continue this session or Continue all sessions. Continuing lifts only the limit that was reached; max effort can be allowed for this session only. No answer within 60 seconds counts as Stop. With system notifications on, a system dialog asks instead: Stop or Allow more. When off, the call is blocked without asking.",
+          "description": "When a limit is reached, hold the tool call and ask in a VS Code dialog: Stop, Continue this session or Continue all sessions. Continuing lifts only the limit that was reached; a prompt limit can be lifted for the current prompt only, and max effort for this session only. No answer within 60 seconds counts as Stop. With system notifications on, a system dialog asks instead: Stop or Allow more. When off, the call is blocked without asking.",
           "scope": "application"
         },
         "copilotMeter.hardStopRepeatUsd": {
           "type": "number",
           "default": 20,
-          "description": "How much more can be spent after you choose to continue, before you are asked again. 0 lifts the limit until the session ends or the day or billing month resets.",
+          "description": "How much more can be spent after you choose to continue, before you are asked again. 0 lifts the limit until the prompt or session ends or the day or billing month resets.",
           "scope": "application",
           "minimum": 0,
           "maximum": 100000

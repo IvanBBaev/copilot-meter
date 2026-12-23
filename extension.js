@@ -118,7 +118,7 @@ function hookConfigNeedsRepair(file, cfg, pausedUntil) {
     || (cfg.hardStopFailClosed && !isOn('HARD_STOP_FAIL_CLOSED')) || (cfg.hardStopMaxEffort && !isOn('HARD_STOP_MAX_EFFORT'))) return true;
   const pause = /^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=([0-9]+)$/m.exec(text);
   if (pause && Number(pause[1]) > Math.max(pausedUntil, Date.now() / 1000)) return true;
-  return [['SESSION', cfg.hardStopSessionCredits], ['DAY', cfg.hardStopDailyCredits], ['MONTH', cfg.hardStopMonthlyCredits]].some(([name, limit]) => {
+  return [['PROMPT', cfg.hardStopPromptCredits], ['SESSION', cfg.hardStopSessionCredits], ['DAY', cfg.hardStopDailyCredits], ['MONTH', cfg.hardStopMonthlyCredits]].some(([name, limit]) => {
     const m = new RegExp(`^TOKEN_ALERT_HARD_STOP_${name}=([0-9.]+)$`, 'm').exec(text);
     const inFile = m ? Number(m[1]) : 0;
     return limit > 0 && (!(inFile > 0) || inFile > limit + 1e-6);

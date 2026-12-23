@@ -139,7 +139,7 @@ ends after 5 minutes instead. To get the rest, install PowerShell 7 and then the
 
 1. Reload or close every VS Code window. A window still on 0.5.0 keeps writing its old limits.
 2. **Update the hook** with **Copilot Meter: Install / update Copilot CLI hook**. The current hook is
-   version 8. Until you update it, the old hook keeps its old behaviour and may still show system
+   version 9. Until you update it, the old hook keeps its old behaviour and may still show system
    notifications. The extension offers the update when hard stops are on, and also with hard stops off
    while `hookSystemAlerts` is off. Your settings are kept.
 3. Check your limits. The budget and the hard stops are now set in dollars; the old credit values are
@@ -214,7 +214,7 @@ They use what the system ships: `osascript` on macOS, Windows PowerShell on Wind
 ## Hard stops (off by default)
 
 Turn them on in the setup or with `hardStopEnabled`, and set at least one limit in dollars: per
-session, per day or per billing month. You can also block sessions that run on max reasoning effort.
+prompt, per session, per day or per billing month. The prompt limit is set in the settings only. You can also block sessions that run on max reasoning effort.
 Sub-agents, also those started by other sub-agents, count toward the session that started them. Hard
 stops need the hook.
 
@@ -227,12 +227,20 @@ folder, so you can tell which session is asking:
   while the limit is still reached. Raising the limit, pausing hard stops, or a new day or billing month also lifts it.
 - **Continue this session** lets only this session go on.
 - **Continue all sessions** lets every session go on: today for a session or daily limit, this billing month
-  for the monthly limit.
+  for the monthly limit. It is not offered for the prompt limit and for max effort.
 - **No answer within 60 seconds counts as Stop.**
 
 Continuing lifts **only the limit that was reached**, and you are asked again after another $20 of usage.
-`hardStopRepeatUsd` sets that amount; 0 lifts the limit for the rest of the session, day or month. A block
+`hardStopRepeatUsd` sets that amount; 0 lifts the limit for the rest of the prompt, session, day or month. A block
 for max reasoning effort can be lifted for this session only.
+
+**The prompt limit** (`hardStopPromptUsd`) covers what the session and its sub-agents have cost since the
+last prompt you wrote, so work of an earlier prompt that still runs in the background counts too. It is
+checked before tool calls only. Your next prompt starts from zero, also after **Stop**; slash commands and
+messages Copilot sends itself do not. Continuing lifts it for the current prompt only. It does not
+apply to Local agent sessions in VS Code, whose cost per call is not known. For a prompt sent before the hook was
+installed or updated, the hook takes the start from the usage data; when that does not have it, the limit
+applies from your next prompt.
 
 Some prompts are not held; their tool calls are still checked:
 
@@ -274,7 +282,7 @@ rely on it.
 - It needs the VS Code setting `chat.useHooks`, a preview feature of VS Code, and a trusted workspace. The
   hard-stop lamp warns when either is missing.
 - It stops new prompts and **tool calls**, not an answer that is already being written.
-- Only the daily and monthly limits apply. There is no session limit and no max-effort block.
+- Only the daily and monthly limits apply. There is no prompt limit, no session limit and no max-effort block.
 - VS Code seems to record the cost of a request only when it ends, so one long request can run past a limit
   before the hook knows. The tooltip of the hard-stop lamp says when the chat cost was last read.
 - The hook must be in `~/.copilot/hooks`, not in another `COPILOT_HOME`.
@@ -339,6 +347,7 @@ path.
 | | `hookMaxEffortNotice` | true | With system notifications on: once per session on max effort |
 | | `hookSessionSummary` | false | Show the cost when a Copilot CLI session ends |
 | Hard stops | `hardStopEnabled` | false | Turn hard stops on |
+| | `hardStopPromptUsd` | 0 | Limit per prompt in dollars, sub-agents included (0 = off); not for Local agent sessions |
 | | `hardStopSessionUsd` | 0 | Limit per Copilot CLI session in dollars (0 = off) |
 | | `hardStopDailyUsd` | 0 | Daily limit in dollars, all sessions (0 = off) |
 | | `hardStopMonthlyUsd` | 0 | Billing-month limit in dollars, all sessions (0 = off) |
@@ -369,7 +378,7 @@ file wins.
 | `MONTHLY_BUDGET`, `USD_PER_CREDIT`, `WORKDAYS`, `CYCLE_START_DAY` | Budget in credits, price, working days, first day of the billing month |
 | `SYSTEM_ALERTS`, `POPUPS`, `MAX_EFFORT_NOTICE`, `SESSION_SUMMARY` | Notifications; `SYSTEM_ALERTS=0` leaves all of them and the question to VS Code |
 | `THROTTLE_SEC` | Seconds between budget checks after tool calls |
-| `HARD_STOP`, `HARD_STOP_SESSION`, `HARD_STOP_DAY`, `HARD_STOP_MONTH`, `HARD_STOP_MAX_EFFORT` | Hard stops and their limits |
+| `HARD_STOP`, `HARD_STOP_PROMPT`, `HARD_STOP_SESSION`, `HARD_STOP_DAY`, `HARD_STOP_MONTH`, `HARD_STOP_MAX_EFFORT` | Hard stops and their limits |
 | `HARD_STOP_ASK`, `HARD_STOP_ASK_TIMEOUT`, `HARD_STOP_REPEAT_CREDITS`, `HARD_STOP_FAIL_CLOSED` | The question, its time limit (5-90 seconds), how much continuing adds, and what happens when usage cannot be read |
 
 ## Command line

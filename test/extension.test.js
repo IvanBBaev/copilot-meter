@@ -364,6 +364,13 @@ test('extension wiring', async (t) => {
       await commands['copilotMeter.refresh']();
       assert.equal(day(), '2000', `${looser} is looser than the setting`);
     }
+    await setSettings({ hardStopPromptUsd: 3 });
+    const promptLimit = () => (/^TOKEN_ALERT_HARD_STOP_PROMPT=(.*)$/m.exec(fs.readFileSync(file, 'utf8')) || [])[1];
+    assert.equal(promptLimit(), '300');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^TOKEN_ALERT_HARD_STOP_PROMPT=.*$/m, 'TOKEN_ALERT_HARD_STOP_PROMPT=0'));
+    await commands['copilotMeter.refresh']();
+    assert.equal(promptLimit(), '300', 'the prompt limit is repaired too');
+    await setSettings({ hardStopPromptUsd: undefined });
     put(1500);
     await commands['copilotMeter.refresh']();
     assert.equal(day(), '1500', 'a stricter limit of another editor is left alone');

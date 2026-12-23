@@ -33,8 +33,8 @@
 #
 # Two hosts run this hook. VS Code Chat sends hook_event_name, session_id and tool_name instead of
 # Copilot CLI's sessionId, and reads a decision only from hookSpecificOutput. Its sessions are not in
-# the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the session and
-# max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
+# the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the prompt,
+# session and max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
 # could then not stop), and any other failure allows. So every event exits 0, and only a deny on
 # preToolUse and a block on userPromptSubmitted print anything.
 #
@@ -50,7 +50,7 @@
 
 set -u
 
-HOOK_VERSION=8
+HOOK_VERSION=9
 
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
@@ -189,6 +189,7 @@ awk -v b="$MONTHLY_BUDGET" 'BEGIN { exit !(b > 0) }' || MONTHLY_BUDGET=1900
 
 # Hard stops (all off by default). Limits are in AI credits; 0 disables a limit.
 HARD_STOP="${TOKEN_ALERT_HARD_STOP:-}";                          flag HARD_STOP 0
+HARD_PROMPT="${TOKEN_ALERT_HARD_STOP_PROMPT:-}";                 dec HARD_PROMPT 0
 HARD_SESSION="${TOKEN_ALERT_HARD_STOP_SESSION:-}";               dec HARD_SESSION 0
 HARD_DAY="${TOKEN_ALERT_HARD_STOP_DAY:-}";                       dec HARD_DAY 0
 HARD_MONTH="${TOKEN_ALERT_HARD_STOP_MONTH:-}";                   dec HARD_MONTH 0
@@ -535,6 +536,11 @@ case "$EVENT" in
       done
       # A command is the way out of a limit (/model), and may cost nothing.
       [ "$prompt_kind" = command ] && exit 0
+      # The prompt limit counts from here, also when it is turned on later.
+      if [ -n "$raw_id" ]; then
+        prompt_start="$("$SQLITE" -safe -batch -noheader :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now');" 2>/dev/null)"
+        [ -n "$prompt_start" ] && write_state "$STATE_DIR/prompt-$raw_key" "$prompt_start"
+      fi
     else
       exit 0
     fi
@@ -569,7 +575,7 @@ end_session() {
   local s
   session_file_key; s="$state_key"
   rm -f "$STATE_DIR/max-$s" "$STATE_DIR/hard-$s" "$STATE_DIR/hard-notified-$s" "$STATE_DIR/allow-session-$s" \
-    "$STATE_DIR/allow-day-$s" "$STATE_DIR/allow-month-$s" "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/effort-blocked-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
+    "$STATE_DIR/allow-day-$s" "$STATE_DIR/allow-month-$s" "$STATE_DIR/allow-effort-$s" "$STATE_DIR/allow-prompt-$s" "$STATE_DIR/over-prompt-$s" "$STATE_DIR/prompt-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/effort-blocked-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
 }
 # Questions and answers left by hooks that were killed; two minutes is past any HARD_ASK_TIMEOUT.
 drop_ask_leftovers() {
@@ -581,7 +587,7 @@ cleanup() { # today
   rm -f "$STATE_DIR"/cleaned-* "$STATE_DIR/allow-all" "$STATE_DIR/last-check" "$STATE_DIR/no-dialog"
   : > "$STATE_DIR/cleaned-$1"
   drop_ask_leftovers
-  find "$STATE_DIR" -maxdepth 1 -type f \( -name 'day-*' -o -name 'hard-*' -o -name 'max-*' -o -name 'allow-*' \
+  find "$STATE_DIR" -maxdepth 1 -type f \( -name 'day-*' -o -name 'hard-*' -o -name 'max-*' -o -name 'allow-*' -o -name 'prompt-*' -o -name 'over-prompt-*' \
     -o -name 'month-*' -o -name 'agent-*' -o -name 'unknown-*' -o -name 'stopped-*' -o -name 'effort-blocked-*' -o -name 'sess-*' -o -name 'last-check-*' \
     -o -name '.sqlite-err.*' -o -name '.answer.*' \) -mtime +40 -exec rm -f {} + 2>/dev/null
   find "$STATE_DIR" -maxdepth 1 -type f -name '*.tmp' -mmin +60 -exec rm -f {} + 2>/dev/null
@@ -716,7 +722,7 @@ usage_failed() {
 
 # The 15-second decision cache for preToolUse: "<until>|<policy>|<reason>". It counts only for the
 # settings and the day it was decided for.
-policy="$local_day,$CYCLE_DAY,$HARD_SESSION,$HARD_DAY,$HARD_MONTH,$HARD_MAX_EFFORT,$HARD_ASK,$HARD_REPEAT,$USD_PER_CREDIT,$SYSTEM_ALERTS"
+policy="$local_day,$CYCLE_DAY,$HARD_PROMPT,$HARD_SESSION,$HARD_DAY,$HARD_MONTH,$HARD_MAX_EFFORT,$HARD_ASK,$HARD_REPEAT,$USD_PER_CREDIT,$SYSTEM_ALERTS"
 if [ "$EVENT" = "preToolUse" ]; then
   # A preToolUse hook that fails denies the call, so every path here must exit 0.
   [ "$HARD_STOP" = "1" ] || exit 0
@@ -930,6 +936,7 @@ amount() { if below "$1" 1; then plain "$1"; else group "$(plain "$1" 4)"; fi; }
 # Spent credits as text: whole, but less than one credit is not shown as 0 or 1.
 spent_text() { if below "$1" 1; then plain "$1"; else num "$1"; fi; }
 reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
+above_zero() { awk -v b="$1" 'BEGIN { exit !(b > 0) }'; }
 below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
 
 if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
@@ -939,6 +946,37 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
   session_file_key; key="$state_key"   # sid in file names
   stopped="$STATE_DIR/stopped-$key"
 
+  # What the session, its sub-agents included, has cost since the user's last prompt. That time is in
+  # prompt-<sid>, written above. Without one, for a prompt sent before this version of the hook ran, it
+  # is the latest call that the store marks as started by the user, and is kept in the file. A prompt
+  # costs no more than its session: below the limit there is nothing to look up.
+  prompt_cr=0; prompt_start=""
+  if [ "$at_prompt" = 0 ] && reached "$sess_cr" "$HARD_PROMPT"; then
+    prompt_query() { "$SQLITE" -safe -readonly -batch -noheader -cmd '.timeout 2000' "$DB" "$1" 2>&1; }
+    prompt_time_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
+    { IFS= read -r prompt_start < "$STATE_DIR/prompt-$key"; } 2>/dev/null
+    if ! [[ "$prompt_start" =~ $prompt_time_re ]]; then
+      # In a store without the column, initiator is that of the outer query: no row matches.
+      prompt_start="$(prompt_query "
+        SELECT COALESCE((SELECT strftime('%Y-%m-%dT%H:%M:%fZ', created_at) FROM assistant_usage_events
+          WHERE session_id = '$session_id' AND id <= $max_id AND agent_id IS NULL AND initiator = 'user' AND julianday(created_at) <= julianday('now')
+          ORDER BY julianday(created_at) DESC LIMIT 1), '-') FROM (SELECT '' AS initiator);")" || usage_failed "usage query failed: $prompt_start"
+      if [[ "$prompt_start" =~ $prompt_time_re ]]; then write_state "$STATE_DIR/prompt-$key" "$prompt_start"
+      else
+        prompt_start=""
+        if [ ! -e "$STATE_DIR/unknown-prompt-$key" ]; then
+          : > "$STATE_DIR/unknown-prompt-$key"
+          log "session $session_id: nothing tells when its current prompt began; the prompt limit applies from the next prompt"
+        fi
+      fi
+    fi
+    if [ -n "$prompt_start" ]; then
+      prompt_cr="$(prompt_query "SELECT printf('%.9f', TOTAL(total_nano_aiu) / 1e9) FROM assistant_usage_events WHERE session_id = '$session_id'
+        AND id <= $max_id AND julianday(created_at) BETWEEN julianday('$prompt_start') AND julianday('now');")"
+      [[ "$prompt_cr" =~ $num_re ]] || usage_failed "usage query failed: ${prompt_cr:-no result}"
+    fi
+  fi
+
   # Overrides from "Allow more", each scoped to the limit it lifted:
   #   allow-session-<sid>  <credits>|<terms>               session limit, while the session is below <credits>
   #   allow-session-all    <YYYY-MM-DD>|<credits>|<terms>  the same for every session, that day
@@ -946,8 +984,9 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
   #   allow-day-<sid>      <YYYY-MM-DD>|<credits>|<terms>  daily limit, that day, that session
   #   allow-month          <cycle>|<credits>|<terms>       monthly limit, that billing cycle, all sessions
   #   allow-month-<sid>    <cycle>|<credits>|<terms>       monthly limit, that billing cycle, that session
+  #   allow-prompt-<sid>   <prompt>|<credits>|<terms>      prompt limit, that prompt of that session
   #   allow-effort-<sid>   1                               max-effort block, that session
-  # <cycle> is the date the cycle starts. <terms>, "<limit>:<repeat>", are the settings the answer was
+  # <cycle> is the date the cycle starts, <prompt> the time in prompt-<sid>. <terms>, "<limit>:<repeat>", are the settings the answer was
   # given for: after a change of either the user is asked again. Lifts of earlier versions have none and
   # count until their period ends. Any valid one lifts its limit, so of several the most permissive counts.
   # With asking off every limit blocks, also one lifted before.
@@ -964,6 +1003,7 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
     [ "$HARD_ASK" = 1 ] || return 1
     case "$1" in
       session) lift "allow-session-$key" "" "$sess_cr" "$HARD_SESSION" || lift allow-session-all "$today" "$sess_cr" "$HARD_SESSION" ;;
+      prompt)  lift "allow-prompt-$key" "$prompt_start" "$prompt_cr" "$HARD_PROMPT" ;;
       effort)  [ -e "$STATE_DIR/allow-effort-$key" ] ;;
       day)     lift allow-day "$today" "$day_cr" "$HARD_DAY" || { [ -n "$session_id" ] && lift "allow-day-$key" "$today" "$day_cr" "$HARD_DAY"; } ;;
       month)   lift allow-month "$cycle_key" "$month_cr" "$HARD_MONTH" || { [ -n "$session_id" ] && lift "allow-month-$key" "$cycle_key" "$month_cr" "$HARD_MONTH"; } ;;
@@ -984,6 +1024,10 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
     scope=day; reason="Today's usage is $(spent_text "$day_cr") AI credits ($(usd "$day_cr")). Limit: $(amount "$HARD_DAY") ($(usd "$HARD_DAY"))."
   elif reached "$month_cr" "$HARD_MONTH" && ! allowed month; then
     scope=month; reason="This month's usage is $(spent_text "$month_cr") AI credits ($(usd "$month_cr")). Limit: $(amount "$HARD_MONTH") ($(usd "$HARD_MONTH"))."
+  elif reached "$prompt_cr" "$HARD_PROMPT" && ! allowed prompt; then
+    scope=prompt; reason="The current prompt has used $(spent_text "$prompt_cr") AI credits ($(usd "$prompt_cr")). Limit: $(amount "$HARD_PROMPT") ($(usd "$HARD_PROMPT"))."
+    # For the lamp in VS Code, which does not know what a prompt has cost.
+    write_state "$STATE_DIR/over-prompt-$key" "$prompt_start|$(plain "$prompt_cr")|$(terms "$HARD_PROMPT")"
   elif [ "$HARD_MAX_EFFORT" = "1" ] && [ "$effort" = "max" ] && ! allowed effort && ! effort_seen; then
     scope=effort; who="This session runs"
     [ "$at_prompt" = 1 ] && who="The last call of this session ran"
@@ -992,15 +1036,17 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
   if [ "$chat" = 1 ]; then
     # Once per chat session: which of the limits that are on cannot be checked for it.
     off=""
-    awk -v b="$HARD_SESSION" 'BEGIN { exit !(b > 0) }' && off="session"
-    [ "$HARD_MAX_EFFORT" = 1 ] && off="${off:+$off and }max-effort"
+    above_zero "$HARD_PROMPT" && off="prompt"
+    above_zero "$HARD_SESSION" && off="${off:+$off, }session"
+    [ "$HARD_MAX_EFFORT" = 1 ] && off="${off:+$off, }max-effort"
+    case "$off" in *,*) off="${off%, *} and ${off##*, }" ;; esac
     marker="$STATE_DIR/unknown-${raw_id:-none}"
     if [ -n "$off" ] && [ ! -e "$marker" ]; then
       : > "$marker"
       log "VS Code Chat session ${raw_id:-(no id)}: the $off limit cannot be checked for chat; only the day and month limits apply"
     fi
-  elif [ -z "$session_id" ] && awk -v b="$HARD_SESSION" 'BEGIN { exit !(b > 0) }'; then
-    log_error "$EVENT without a session id: the session limit cannot apply"
+  elif [ -z "$session_id" ] && { above_zero "$HARD_SESSION" || above_zero "$HARD_PROMPT"; }; then
+    log_error "$EVENT without a session id: the session and prompt limits cannot apply"
   fi
 
   # At a prompt nothing is cached: the first tool call sees what the prompt's own calls have cost.
@@ -1047,10 +1093,11 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
     session) button="Allow $more in this session"; scope_text="Allowing applies to this session only." ;;
     day)     button="Allow $more today"; scope_text="Allowing applies to every session, today only." ;;
     month)   button="Allow $more this month"; scope_text="Allowing applies to every session, this billing month only." ;;
+    prompt)  button="Allow $more for this prompt"; scope_text="Allowing applies to the current prompt only." ;;
     effort)  button="Allow max effort in this session"; scope_text="Allowing applies to this session only." ;;
   esac
   if [ "$forever" = 1 ] && [ "$scope" != effort ]; then
-    case "$scope" in session) button="Allow for the rest of this session" ;; day) button="Allow for the rest of today" ;; month) button="Allow for the rest of this month" ;; esac
+    case "$scope" in session) button="Allow for the rest of this session" ;; day) button="Allow for the rest of today" ;; month) button="Allow for the rest of this month" ;; prompt) button="Allow for the rest of this prompt" ;; esac
   fi
 
   # Text of a small regular file written by this user (no symlink), else nothing.
@@ -1130,9 +1177,10 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
   # With system alerts off the question is asked in VS Code instead of a system dialog.
   in_vscode=0
   [ "$HARD_ASK" = 1 ] && [ "$SYSTEM_ALERTS" = 0 ] && in_vscode=1
-  # There the user chooses between this session and all of them. Max effort is lifted per session only.
+  # There the user chooses between this session and all of them. Max effort and the prompt limit are
+  # lifted for one session only.
   both=0
-  [ "$in_vscode" = 1 ] && [ -n "$session_id" ] && [ "$scope" != effort ] && both=1
+  [ "$in_vscode" = 1 ] && [ -n "$session_id" ] && [ "$scope" != effort ] && [ "$scope" != prompt ] && both=1
   ui_tools   # here, not in the subshell below, so the paths it finds stay set
   [ "$HARD_ASK" = 1 ] && program="$(dialog_program)"
   [ "$in_vscode" = 1 ] && program=vscode
@@ -1178,7 +1226,7 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
   # it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_SEC, is taken
   # over: a pid alone is not enough, because after a crash the system may give the same pid to an
   # unrelated process. Same format as token-alert.js, so either one honours the other's lock.
-  case "$scope" in session|effort) lock="$STATE_DIR/ask-$key.lock" ;; *) lock="$STATE_DIR/ask-$scope.lock" ;; esac
+  case "$scope" in day|month) lock="$STATE_DIR/ask-$scope.lock" ;; *) lock="$STATE_DIR/ask-$key.lock" ;; esac
   owner_file="$lock/owner"
   token="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
   [ -n "$token" ] || token="$$$RANDOM$RANDOM"
@@ -1313,6 +1361,7 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
         ;;
       day)     write_state "$STATE_DIR/allow-day$own" "$today|$(lifted "$day_cr" "$HARD_DAY")" ;;
       month)   write_state "$STATE_DIR/allow-month$own" "$cycle_key|$(lifted "$month_cr" "$HARD_MONTH")" ;;
+      prompt)  write_state "$STATE_DIR/allow-prompt-$key" "$prompt_start|$(lifted "$prompt_cr" "$HARD_PROMPT")" ;;
       effort)  write_state "$STATE_DIR/allow-effort-$key" 1 ;;
     esac
     # Denials cached for other sessions and sub-agents are decided again.
@@ -1363,7 +1412,7 @@ summary() {
     if (( HARD_PAUSED_UNTIL > now )); then
       printf 'Hard stops: paused until %s\n' "${paused_at/T/ }"
     else
-      printf 'Hard stops: session %s · day %s · month %s credits (0 = off)\n' "$(plain "$HARD_SESSION")" "$(plain "$HARD_DAY")" "$(plain "$HARD_MONTH")"
+      printf 'Hard stops: prompt %s · session %s · day %s · month %s credits (0 = off)\n' "$(plain "$HARD_PROMPT")" "$(plain "$HARD_SESSION")" "$(plain "$HARD_DAY")" "$(plain "$HARD_MONTH")"
     fi
   fi
 }

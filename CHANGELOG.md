@@ -8,7 +8,7 @@ dates are those of the first commit.
 ## [Unreleased]
 
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
-Copilot CLI hook**. The hook is now version 8, and most changes to alerts and hard stops need it.
+Copilot CLI hook**. The hook is now version 9, and most changes to alerts and hard stops need it.
 
 ### Platforms and requirements
 
@@ -44,6 +44,9 @@ Copilot CLI hook**. The hook is now version 8, and most changes to alerts and ha
   also one that needs no tools. The message says how to go on. Slash commands, and prompts sent while usage
   cannot be read, are let through; their tool calls are still checked. In Local agent sessions in VS Code
   this is experimental.
+- New limit per prompt, `hardStopPromptUsd` (off by default): stops Copilot CLI when the work since the last
+  prompt you wrote has cost this much, sub-agents included. Continuing lifts it for that prompt only, and the next
+  prompt starts from zero. It does not apply to Local agent sessions in VS Code.
 - After **Stop** the session stays blocked until you send it a new prompt, which asks again while the limit is
   still reached. A message Copilot sends itself, such as "background agent finished", no longer ends a Stop.
 - Limits, budget levels and percentages use the exact amounts and are never reached by rounding up.

@@ -607,7 +607,7 @@ test('report: digit grouping, dollars, and printf rounding (an exact tie goes to
   const r = h.run('report');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^Month: {3}123,456 \/ 100,000 credits \(\$15,432\.06\) — 123%$/m);
-  assert.match(r.stdout, /^Hard stops: session 2\.5 · day 0 · month 0 credits \(0 = off\)$/m);
+  assert.match(r.stdout, /^Hard stops: prompt 0 · session 2\.5 · day 0 · month 0 credits \(0 = off\)$/m);
 });
 
 test('HOOK-8: with nothing enabled, postToolUse and agentStop exit before any query', (impl) => {
@@ -2115,4 +2115,145 @@ test('5.1: VS Code\'s Local agent gets the same block', (impl) => {
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   assert.equal(blocked(h.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'hi' }), { STUB_ANSWER: STOP })), `${DAY_REACHED} You chose Stop. Send it again to be asked again.`);
   assert.equal(h.stateFile(`stopped-${CHAT}`), '');
+});
+
+const promptHome = (/** @type {'bash'|'node'} */ impl, /** @type {Record<string, string|number>} */ config = {}) => {
+  const h = hookHome({ impl });
+  h.config({ HARD_STOP: 1, HARD_STOP_PROMPT: 100, HARD_STOP_REPEAT_CREDITS: 50, ...config });
+  return h;
+};
+/** The reason of the next tool call's denial, '' when it is allowed; asked again, not taken from the cache. */
+const promptGate = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {Record<string, string>} */ env = { STUB_ANSWER: STOP }, sid = SESSION) => {
+  h.expireCache();
+  return reasonOf(h.run('preToolUse', { sessionId: sid }, env));
+};
+const agoIso = (/** @type {number} */ sec) => new Date(Date.now() - sec * 1000).toISOString();
+const NOT_MARKED = /nothing tells when its current prompt began; the prompt limit applies from the next prompt/g;
+
+test('5.4: the prompt limit counts from the user\'s last prompt, sub-agents included', (impl) => {
+  const h = promptHome(impl);
+  h.addUsage(SESSION, 900);
+  assert.equal(h.run('userPromptSubmitted', prompt()).stdout, '');
+  assert.equal(promptGate(h), '', 'an earlier prompt does not count');
+  h.addUsage(SESSION, 60);
+  assert.equal(promptGate(h), '');
+  h.addUsage(SESSION, 40, { agent: AGENT });
+  h.addUsage('sess-other', 5000);
+  assert.match(promptGate(h), /^Copilot Spend Guard hard stop: The current prompt has used 100 AI credits \(\$1\.00\)\. Limit: 100 \(\$1\.00\)\. The user chose Stop\./);
+  assert.equal(h.dialogs(), 1);
+  assert.match(promptGate(h), /The user chose Stop/, 'Stop holds');
+  assert.equal(h.dialogs(), 1);
+  // A sub-agent of the session is held by the same limit.
+  h.run('subagentStart', { sessionId: SESSION, agentId: AGENT });
+  assert.match(promptGate(h, { STUB_ANSWER: STOP }, AGENT), /current prompt has used .* The user chose Stop/);
+
+  // The next prompt passes, and starts from zero.
+  assert.equal(h.run('userPromptSubmitted', prompt('try another way')).stdout, '');
+  assert.equal(promptGate(h), '');
+  assert.equal(h.dialogs(), 1);
+});
+
+test('5.4: only a prompt the user wrote starts from zero', (impl) => {
+  const h = promptHome(impl);
+  h.run('userPromptSubmitted', prompt());
+  h.addUsage(SESSION, 150);
+  h.run('userPromptSubmitted', prompt('<system_notification>\nAgent "x" has completed.\n</system_notification>'));
+  h.run('userPromptSubmitted', prompt('/compact'));
+  h.run('userPromptSubmitted', prompt('do this', { agentId: AGENT }));
+  assert.match(promptGate(h), /The current prompt has used 150 AI credits/);
+});
+
+test('5.4: Allow lifts the limit for this prompt by the step; the next prompt has the plain limit', (impl) => {
+  const h = promptHome(impl);
+  h.run('userPromptSubmitted', prompt());
+  h.addUsage(SESSION, 120);
+  assert.equal(promptGate(h, { STUB_ANSWER: ALLOW }), '');
+  const start = (h.stateFile(`prompt-${SESSION}`) || '').trim();
+  assert.match(start, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.equal(h.stateFile(`allow-prompt-${SESSION}`), `${start}|170|100:50\n`);
+  assert.equal(h.stateFile(`over-prompt-${SESSION}`), `${start}|120|100:50\n`);
+  assert.match(h.uiCalls(), /Allow \$0\.50 more for this prompt/);
+  assert.match(h.uiCalls(), /Allowing applies to the current prompt only\./);
+  h.addUsage(SESSION, 49);
+  assert.equal(promptGate(h), '');
+  h.addUsage(SESSION, 1);
+  assert.match(promptGate(h), /has used 170 AI credits/, 'the step is spent');
+  h.run('userPromptSubmitted', prompt());
+  h.addUsage(SESSION, 100);
+  assert.match(promptGate(h), /has used 100 AI credits/, 'the lift was for the earlier prompt');
+});
+
+test('5.4: VS Code asks without "all sessions"', async (impl) => {
+  const h = vscodeHome(impl, { HARD_STOP_SESSION: 0, HARD_STOP_PROMPT: 100, HARD_STOP_REPEAT_CREDITS: 0 });
+  h.run('userPromptSubmitted', prompt());
+  h.addUsage(SESSION, 120);
+  const r = await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow');
+  assert.equal(r.q.allow, 'Allow for the rest of this prompt');
+  assert.equal('both' in r.q, false);
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.match(h.stateFile(`allow-prompt-${SESSION}`) || '', /\|999999999999\|100:0\n$/);
+  h.addUsage(SESSION, 5000);
+  assert.equal(promptGate(h), '');
+  assertClean(h);
+});
+
+test('5.4: without a known prompt the latest call the user started counts, and only that', (impl) => {
+  const h = promptHome(impl);
+  h.addUsage(SESSION, 500, { initiator: 'user', at: agoIso(300) });
+  h.addUsage(SESSION, 70, { initiator: 'agent', at: agoIso(100) });
+  h.addUsage(SESSION, 60, { initiator: 'user', at: agoIso(200) }); // stored late: placed by its time
+  h.addUsage(SESSION, 5, { initiator: 'user', agent: AGENT, at: agoIso(50) });
+  assert.match(promptGate(h), /The current prompt has used 135 AI credits/);
+  assert.equal((h.log().match(NOT_MARKED) || []).length, 0);
+});
+
+test('5.4: when nothing tells where the prompt began, the limit does not block and that is logged once', (impl) => {
+  for (const initiator of ['', 'agent']) { // no such column; no such call
+    const h = promptHome(impl);
+    h.addUsage(SESSION, 500, initiator ? { initiator } : {});
+    assert.equal(promptGate(h), '');
+    assert.equal(promptGate(h), '');
+    assert.equal((h.log().match(NOT_MARKED) || []).length, 1);
+    assert.equal(h.stateFile('last-error'), null, 'not a failure to read usage');
+    h.run('userPromptSubmitted', prompt());
+    h.addUsage(SESSION, 101);
+    assert.match(promptGate(h), /The current prompt has used 101 AI credits/);
+  }
+});
+
+test('5.4: other limits come first, and a lifted one does not hide the prompt limit, or the reverse', (impl) => {
+  const h = promptHome(impl, { HARD_STOP_SESSION: 100, HARD_STOP_MAX_EFFORT: 1 });
+  h.run('userPromptSubmitted', prompt());
+  h.addUsage(SESSION, 120, { effort: 'max' });
+  assert.equal(promptGate(h, { STUB_ANSWER: ALLOW }), '');
+  assert.match(h.log(), /allowed \(session, /);
+  assert.equal(promptGate(h, { STUB_ANSWER: ALLOW }), '');
+  assert.match(h.log(), /allowed \(prompt, /);
+  assert.match(promptGate(h), /reasoning effort max/);
+});
+
+test('5.4: a changed prompt limit counts at once; 0 is off', (impl) => {
+  const h = promptHome(impl, { HARD_STOP_PROMPT: 0 });
+  h.run('userPromptSubmitted', prompt());
+  h.addUsage(SESSION, 120);
+  const gateNow = () => reasonOf(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP }));
+  assert.equal(gateNow(), '');
+  h.config({ HARD_STOP: 1, HARD_STOP_PROMPT: 100 });
+  assert.match(gateNow(), /The current prompt has used 120/, 'the prompt was marked while the limit was off');
+  h.config({ HARD_STOP: 1, HARD_STOP_PROMPT: 130 });
+  assert.equal(gateNow(), '');
+});
+
+test('5.4: a chat is not measured against the prompt limit, and sessionEnd drops the prompt\'s files', (impl) => {
+  const c = promptHome(impl, { HARD_STOP_SESSION: 100, HARD_STOP_MAX_EFFORT: 1 });
+  c.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'go' }));
+  assert.equal(c.run('preToolUse', chatTool()).stdout, '');
+  assert.match(c.log(), /the prompt, session and max-effort limit cannot be checked for chat/);
+
+  const h = promptHome(impl);
+  h.run('userPromptSubmitted', prompt());
+  h.addUsage(SESSION, 120);
+  promptGate(h, { STUB_ANSWER: ALLOW });
+  h.run('sessionEnd', { sessionId: SESSION });
+  for (const f of ['prompt', 'over-prompt', 'allow-prompt']) assert.equal(h.stateFile(`${f}-${SESSION}`), null, f);
 });

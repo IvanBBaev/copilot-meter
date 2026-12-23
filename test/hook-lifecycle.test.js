@@ -880,13 +880,14 @@ test('config.env: plain numbers only, written once, unchanged content is not rew
   const cfg = {
     monthlyBudget: 1e21, usdPerCredit: 1e-7, workdays: 21, billingCycleStartDay: 1, hookThrottleSeconds: 60,
     hookPopups: true, hookMaxEffortNotice: true, hookSessionSummary: true, hardStopEnabled: true,
-    hardStopSessionCredits: 500, hardStopDailyCredits: 0, hardStopMonthlyCredits: 0, hardStopMaxEffort: false,
+    hardStopPromptCredits: 250, hardStopSessionCredits: 500, hardStopDailyCredits: 0, hardStopMonthlyCredits: 0, hardStopMaxEffort: false,
     hardStopAskToContinue: true, hardStopRepeatUsd: 20, hardStopFailClosed: false,
   };
   const text = lifecycle.hookConfigText(cfg, 0);
   for (const line of text.trim().split('\n')) assert.match(line, /^TOKEN_ALERT_[A-Z_]+=[0-9]+(\.[0-9]+)?$/, line);
   assert.match(text, /TOKEN_ALERT_MONTHLY_BUDGET=1000000000000000\n/);
   assert.match(text, /TOKEN_ALERT_USD_PER_CREDIT=0\.0000001\n/);
+  assert.match(text, /TOKEN_ALERT_HARD_STOP_PROMPT=250\n/);
 
   assert.equal(lifecycle.writeHookConfigFile(home, text), 'no-hook');
   install(home);
@@ -926,7 +927,7 @@ const bashOnly = { skip: BASH_OK ? false : 'the bash hook needs /bin/bash and /u
 
 test('both hook scripts declare the same version', () => {
   assert.equal(lifecycle.scriptVersion(BUNDLED_BASH_SCRIPT), BUNDLED_VERSION);
-  assert.equal(BUNDLED_VERSION, 8);
+  assert.equal(BUNDLED_VERSION, 9);
 });
 
 test('install --node: both scripts, a recorded runtime, status ok with impl and nodePath', { skip: !unix && 'POSIX layout' }, () => {
@@ -943,7 +944,7 @@ test('install --node: both scripts, a recorded runtime, status ok with impl and 
   assert.equal(s.state, 'ok', s.reason);
   assert.equal(s.impl, 'node');
   assert.equal(s.nodePath, process.execPath);
-  assert.match(s.reason, /version 8, Node\.js/);
+  assert.match(s.reason, /version 9, Node\.js/);
 });
 
 test('the registered command runs the Node.js hook; SIGTERM reaches it through token-alert.sh', { skip: !unix && 'POSIX signals' }, async () => {

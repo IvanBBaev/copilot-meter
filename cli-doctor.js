@@ -151,7 +151,7 @@ function configChecks(file, hookDirExists) {
   if ('TOKEN_ALERT_MONTHLY_BUDGET' in v && !(v.TOKEN_ALERT_MONTHLY_BUDGET > 0)) problems.push('TOKEN_ALERT_MONTHLY_BUDGET is 0, the default is used');
   if ('TOKEN_ALERT_WORKDAYS' in v && !(v.TOKEN_ALERT_WORKDAYS >= 1 && v.TOKEN_ALERT_WORKDAYS <= 31)) problems.push('TOKEN_ALERT_WORKDAYS is outside 1-31');
   if ('TOKEN_ALERT_CYCLE_START_DAY' in v && !(v.TOKEN_ALERT_CYCLE_START_DAY >= 1 && v.TOKEN_ALERT_CYCLE_START_DAY <= 28)) problems.push('TOKEN_ALERT_CYCLE_START_DAY is outside 1-28');
-  if (v.TOKEN_ALERT_HARD_STOP === 1 && !v.TOKEN_ALERT_HARD_STOP_SESSION && !v.TOKEN_ALERT_HARD_STOP_DAY && !v.TOKEN_ALERT_HARD_STOP_MONTH && v.TOKEN_ALERT_HARD_STOP_MAX_EFFORT !== 1) {
+  if (v.TOKEN_ALERT_HARD_STOP === 1 && !v.TOKEN_ALERT_HARD_STOP_PROMPT && !v.TOKEN_ALERT_HARD_STOP_SESSION && !v.TOKEN_ALERT_HARD_STOP_DAY && !v.TOKEN_ALERT_HARD_STOP_MONTH && v.TOKEN_ALERT_HARD_STOP_MAX_EFFORT !== 1) {
     problems.push('hard stops are on but no limit is set');
   }
   const b = budgetFrom(v);

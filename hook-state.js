@@ -12,6 +12,9 @@
  *   allow-day-<sid>      <YYYY-MM-DD>|<credits>|<terms>  daily limit lifted that day, that session
  *   allow-month          <cycle key>|<credits>|<terms>   monthly limit lifted that billing cycle, all sessions
  *   allow-month-<sid>    <cycle key>|<credits>|<terms>   monthly limit lifted that billing cycle, that session
+ *   allow-prompt-<sid>   <prompt>|<credits>|<terms>      prompt limit lifted for that prompt of that session
+ *   prompt-<sid>         <prompt>                        when the user sent the session's current prompt, UTC
+ *   over-prompt-<sid>    <prompt>|<credits>|<terms>      what that prompt had cost when it was over the prompt limit
  *   allow-effort-<sid>   1                               max-effort block lifted for that session
  *   stopped-<sid>        (empty) or "unanswered"         the user chose Stop, or nobody answered in time; both
  *                                                        block the same and are held until the next prompt
@@ -40,6 +43,8 @@ const FOREVER_CREDITS = 999999999999;
  * @property {number | null} session Credits below which the session limit is lifted.
  * @property {number | null} day Credits below which today's limit is lifted.
  * @property {number | null} month Credits below which this billing month's limit is lifted.
+ * @property {number | null} prompt Credits below which the prompt limit is lifted for the current prompt.
+ * @property {number | null} promptOver What the current prompt had cost when the hook last found it over its limit.
  * @property {boolean} sessionAll `session` comes from the lift for every session today.
  * @property {boolean} dayOnlyHere `day` holds for this session only; the others are still limited.
  * @property {boolean} monthOnlyHere `month` holds for this session only.
@@ -49,7 +54,7 @@ const FOREVER_CREDITS = 999999999999;
 
 /** @returns {HookOverrides} */
 function noOverrides() {
-  return { session: null, day: null, month: null, sessionAll: false, dayOnlyHere: false, monthOnlyHere: false, effort: false, stopped: false };
+  return { session: null, day: null, month: null, prompt: null, promptOver: null, sessionAll: false, dayOnlyHere: false, monthOnlyHere: false, effort: false, stopped: false };
 }
 
 /** @param {number} n */
@@ -146,14 +151,17 @@ function readOverrides(stateDir, sid, opts = {}) {
   const id = typeof sid === 'string' && ID_RE.test(sid) ? stateId(sid) : '';
   if (id) out.stopped = isFile(path.join(stateDir, `stopped-${id}`));
   const cfg = hookConfig(stateDir);
+  const lift = (/** @type {string} */ name, /** @type {string} */ key, /** @type {'PROMPT'|'SESSION'|'DAY'|'MONTH'} */ limit) =>
+    threshold(firstLine(path.join(stateDir, name)), key, cfg[`TOKEN_ALERT_HARD_STOP_${limit}`], cfg.TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS);
+  const prompt = id ? firstLine(path.join(stateDir, `prompt-${id}`)) : null;
+  if (prompt) out.promptOver = lift(`over-prompt-${id}`, prompt, 'PROMPT');
   if (cfg.TOKEN_ALERT_HARD_STOP_ASK === '0') return out; // the hook then honours no lift
   const today = localDay(now);
   const cycle = cycleKey(opts.cycleStartDay ?? 1, now);
-  const lift = (/** @type {string} */ name, /** @type {string} */ key, /** @type {'SESSION'|'DAY'|'MONTH'} */ limit) =>
-    threshold(firstLine(path.join(stateDir, name)), key, cfg[`TOKEN_ALERT_HARD_STOP_${limit}`], cfg.TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS);
   const day = lift('allow-day', today, 'DAY');
   const month = lift('allow-month', cycle, 'MONTH');
   if (id) {
+    if (prompt) out.prompt = lift(`allow-prompt-${id}`, prompt, 'PROMPT');
     const own = lift(`allow-session-${id}`, '', 'SESSION');
     out.session = higher(own, lift('allow-session-all', today, 'SESSION'));
     out.sessionAll = out.session !== own;

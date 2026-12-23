@@ -38,8 +38,8 @@
  *
  * Two hosts run this hook. VS Code Chat sends hook_event_name, session_id and tool_name instead of
  * Copilot CLI's sessionId, and reads a decision only from hookSpecificOutput. Its sessions are not in
- * the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the session and
- * max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
+ * the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the prompt,
+ * session and max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
  * could then not stop), and any other failure allows. So every event exits 0, and only a deny on
  * preToolUse and a block on userPromptSubmitted print anything.
  *
@@ -57,10 +57,12 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = 8;
+const HOOK_VERSION = 9;
 
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
+/** The time in state/prompt-<sid>, UTC. */
+const PROMPT_TIME_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/;
 /**
  * The part of a state file's name that stands for a session or agent id. The state folder can be on a
  * case-insensitive volume, and all, none, day, month and notified-* are names used here: such an id is
@@ -167,6 +169,7 @@ function settings(file, env) {
     sessionSummary: flag(get('SESSION_SUMMARY'), 1),
     // Hard stops (all off by default). Limits are in AI credits; 0 disables a limit.
     hardStop: flag(get('HARD_STOP'), 0),
+    hardPrompt: dec(get('HARD_STOP_PROMPT'), 0),
     hardSession: dec(get('HARD_STOP_SESSION'), 0),
     hardDay: dec(get('HARD_STOP_DAY'), 0),
     hardMonth: dec(get('HARD_STOP_MONTH'), 0),
@@ -875,6 +878,33 @@ class Store {
     const effort = c.efforts[agent][1];
     return { credits: c.credits, calls: c.calls, effort: /^[a-z-]{1,16}$/.test(effort) ? effort : '-' };
   }
+
+  /**
+   * What a session, its sub-agents included, has cost since the user's last prompt. That time is in
+   * `file` (stateEvent writes it). Without one, for a prompt sent before this version of the hook ran,
+   * it is the latest call that the store marks as started by the user, and is kept in `file`.
+   * @param {string} sid @param {string} file @param {number} maxId
+   * @returns {{ start: string, nano: number }|null} null when nothing tells when the prompt began
+   */
+  prompt(sid, file, maxId) {
+    const now = this.julianNow();
+    let start = readText(file).split('\n')[0];
+    if (!PROMPT_TIME_RE.test(start)) {
+      // In a store without the column, `initiator` is that of the outer query: no row matches.
+      const r = this.q(
+        `SELECT (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', created_at) FROM assistant_usage_events
+                 WHERE session_id = ? AND id <= ? AND agent_id IS NULL AND initiator = 'user' AND julianday(created_at) <= ?
+                 ORDER BY julianday(created_at) DESC LIMIT 1) AS s FROM (SELECT '' AS initiator)`,
+      ).get(sid, maxId, now);
+      start = String(r.s);
+      if (!PROMPT_TIME_RE.test(start)) return null;
+      writeAtomic(file, `${start}\n`);
+    }
+    const r = this.q(
+      'SELECT TOTAL(total_nano_aiu) AS n FROM assistant_usage_events WHERE session_id = ? AND id <= ? AND julianday(created_at) BETWEEN julianday(?) AND ?',
+    ).get(sid, maxId, start, now);
+    return { start, nano: Number(r.n) };
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1084,7 +1114,10 @@ class Hook {
             if (raw && lockOwner(lock)?.sid === raw && lockStale(lock)) rm(lock);
           }
           // A command is the way out of a limit (/model), and may cost nothing.
-          return this.promptKind === 'command';
+          if (this.promptKind === 'command') return true;
+          // The prompt limit counts from here, also when it is turned on later.
+          if (raw) writeAtomic(this.promptFile(raw), `${this.nowDate.toISOString()}\n`);
+          return false;
         }
         return true;
       default:
@@ -1258,7 +1291,7 @@ class Hook {
       // Someone who only uses VS Code Chat: Copilot CLI has spent nothing, which is a known total.
       const p = periods(this.nowDate, this.cfg.cycleDay);
       writeAtomic(path.join(this.state, 'last-ok'), `${this.now}\n`);
-      return { ...this.withChat(0, 0, p), dayCalls: 0, sess: 0, sessCalls: 0, effort: '-', ...p };
+      return { ...this.withChat(0, 0, p), dayCalls: 0, sess: 0, sessCalls: 0, effort: '-', prompt: 0, promptStart: '', ...p };
     }
     if (!exists(this.dbPath)) {
       this.usageFailed(`session store not readable: ${this.dbPath}`);
@@ -1294,14 +1327,27 @@ class Hook {
       if (this.sessionId && !unknown) sess = store.session(this.sessionId, this.agentId, maxId);
       // A session with stored calls is Copilot CLI's, whatever the payload looks like.
       if (sess.calls > 0) this.chat = false;
+      const spent = round9(sess.credits / 1e9);
+      // A prompt costs no more than its session: below the limit there is nothing to look up.
+      let prompt = null;
+      if (this.event === 'preToolUse' && this.cfg.hardPrompt > 0 && spent >= this.cfg.hardPrompt) {
+        prompt = store.prompt(this.sessionId, this.promptFile(this.sessionId), maxId);
+        const marker = path.join(this.state, `unknown-prompt-${this.sessionKey()}`);
+        if (!prompt && !exists(marker)) {
+          touch(marker);
+          this.log(`session ${this.sessionId}: nothing tells when its current prompt began; the prompt limit applies from the next prompt`);
+        }
+      }
       // Health for the extension: time of the last successful usage check (compared with last-error).
       if (this.event !== 'report' && this.event !== 'popup') writeAtomic(path.join(this.state, 'last-ok'), `${this.now}\n`);
       return {
         ...this.withChat(t.month, t.day, p),
         dayCalls: t.dayCalls,
-        sess: round9(sess.credits / 1e9),
+        sess: spent,
         sessCalls: sess.calls,
         effort: sess.effort,
+        prompt: prompt ? round9(prompt.nano / 1e9) : 0,
+        promptStart: prompt ? prompt.start : '',
         ...p,
       };
     } catch (err) {
@@ -1367,6 +1413,10 @@ class Hook {
   sessionKey() {
     return this.sessionId ? stateId(this.sessionId) : 'none';
   }
+  /** Holds the time of the user's last prompt in a session. */
+  promptFile(/** @type {string} */ sid) {
+    return path.join(this.state, `prompt-${stateId(sid)}`);
+  }
   /**
    * The 15-second decision cache for preToolUse, keyed by the payload id: "<until>|<policy>|<reason>".
    * It counts only for the settings and the day it was decided for.
@@ -1376,7 +1426,7 @@ class Hook {
   }
   policy() {
     const c = this.cfg;
-    return [localDate(this.nowDate), c.cycleDay, c.hardSession, c.hardDay, c.hardMonth, +c.hardMaxEffort, +c.ask, c.repeat, c.usdPerCredit, +c.systemAlerts].join(',');
+    return [localDate(this.nowDate), c.cycleDay, c.hardPrompt, c.hardSession, c.hardDay, c.hardMonth, +c.hardMaxEffort, +c.ask, c.repeat, c.usdPerCredit, +c.systemAlerts].join(',');
   }
   readCache() {
     const [until, policy, ...reason] = readText(this.cacheFile()).split('\n')[0].split('|');
@@ -1543,8 +1593,9 @@ class Hook {
     //   allow-day-<sid>      <YYYY-MM-DD>|<credits>|<terms>  daily limit, that day, that session
     //   allow-month          <cycle>|<credits>|<terms>       monthly limit, that billing cycle, all sessions
     //   allow-month-<sid>    <cycle>|<credits>|<terms>       monthly limit, that billing cycle, that session
+    //   allow-prompt-<sid>   <prompt>|<credits>|<terms>      prompt limit, that prompt of that session
     //   allow-effort-<sid>   1                               max-effort block, that session
-    // <cycle> is the date the cycle starts. <terms>, "<limit>:<repeat>", are the settings the answer was
+    // <cycle> is the date the cycle starts, <prompt> the time in prompt-<sid>. <terms>, "<limit>:<repeat>", are the settings the answer was
     // given for: after a change of either the user is asked again. Lifts of earlier versions have none and
     // count until their period ends. Any valid one lifts its limit, so of several the most permissive counts.
     // With asking off every limit blocks, also one lifted before.
@@ -1558,6 +1609,7 @@ class Hook {
     const allowed = (/** @type {string} */ scope) => {
       if (!cfg.ask) return false;
       if (scope === 'session') return lift(`allow-session-${key}`, [], u.sess, cfg.hardSession) || lift('allow-session-all', [u.today], u.sess, cfg.hardSession);
+      if (scope === 'prompt') return lift(`allow-prompt-${key}`, [u.promptStart], u.prompt, cfg.hardPrompt);
       if (scope === 'effort') return exists(path.join(state, `allow-effort-${key}`));
       if (scope === 'day') return lift('allow-day', [u.today], u.day, cfg.hardDay) || (!!this.sessionId && lift(`allow-day-${key}`, [u.today], u.day, cfg.hardDay));
       if (scope === 'month') return lift('allow-month', [u.cycleKey], u.month, cfg.hardMonth) || (!!this.sessionId && lift(`allow-month-${key}`, [u.cycleKey], u.month, cfg.hardMonth));
@@ -1581,12 +1633,17 @@ class Hook {
     } else if (reached(u.month, cfg.hardMonth) && !allowed('month')) {
       scope = 'month';
       reason = `This month's usage is ${spentText(u.month)} AI credits (${this.usd(u.month)}). Limit: ${amount(cfg.hardMonth)} (${this.usd(cfg.hardMonth)}).`;
+    } else if (reached(u.prompt, cfg.hardPrompt) && !allowed('prompt')) {
+      scope = 'prompt';
+      reason = `The current prompt has used ${spentText(u.prompt)} AI credits (${this.usd(u.prompt)}). Limit: ${amount(cfg.hardPrompt)} (${this.usd(cfg.hardPrompt)}).`;
+      // For the lamp in VS Code, which does not know what a prompt has cost.
+      writeAtomic(path.join(state, `over-prompt-${key}`), `${u.promptStart}|${plain(u.prompt)}|${terms(cfg.hardPrompt)}\n`);
     } else if (cfg.hardMaxEffort && u.effort === 'max' && !allowed('effort') && !effortSeen()) {
       scope = 'effort';
       reason = `${atPrompt ? 'The last call of this session ran' : 'This session runs'} on reasoning effort max, which is blocked. Switch to High or Auto with /model.`;
     }
     if (this.chat) this.logChatLimits();
-    else if (!this.sessionId && cfg.hardSession > 0) this.logError(`${this.event} without a session id: the session limit cannot apply`);
+    else if (!this.sessionId && (cfg.hardSession > 0 || cfg.hardPrompt > 0)) this.logError(`${this.event} without a session id: the session and prompt limits cannot apply`);
 
     // At a prompt nothing is cached: the first tool call sees what the prompt's own calls have cost.
     const allowNow = () => {
@@ -1628,13 +1685,15 @@ class Hook {
       session: [forever ? 'Allow for the rest of this session' : `Allow ${more} in this session`, 'Allowing applies to this session only.'],
       day: [forever ? 'Allow for the rest of today' : `Allow ${more} today`, 'Allowing applies to every session, today only.'],
       month: [forever ? 'Allow for the rest of this month' : `Allow ${more} this month`, 'Allowing applies to every session, this billing month only.'],
+      prompt: [forever ? 'Allow for the rest of this prompt' : `Allow ${more} for this prompt`, 'Allowing applies to the current prompt only.'],
       effort: ['Allow max effort in this session', 'Allowing applies to this session only.'],
     };
     const [button, scopeText] = labels[scope];
     // With system alerts off the question is asked in VS Code instead of a system dialog.
     const inVsCode = cfg.ask && !cfg.systemAlerts;
-    // There the user chooses between this session and all of them. Max effort is lifted per session only.
-    const both = inVsCode && !!this.sessionId && scope !== 'effort';
+    // There the user chooses between this session and all of them. Max effort and the prompt limit are
+    // lifted for one session only.
+    const both = inVsCode && !!this.sessionId && scope !== 'effort' && scope !== 'prompt';
     const folder = this.folderName();
     const dialog = cfg.ask && !inVsCode
       ? this.ui.dialog({
@@ -1676,7 +1735,7 @@ class Hook {
     // while it asks. A lock whose owner is dead, or whose heartbeat is older than LOCK_STALE_MS, is
     // taken over: a pid alone is not enough, because after a crash the system may give the same
     // pid to an unrelated process.
-    const lock = path.join(state, scope === 'session' || scope === 'effort' ? `ask-${key}.lock` : `ask-${scope}.lock`);
+    const lock = path.join(state, scope === 'day' || scope === 'month' ? `ask-${scope}.lock` : `ask-${key}.lock`);
     const ownerFile = path.join(lock, 'owner');
     const token = crypto.randomBytes(8).toString('hex');
     const claim = () => {
@@ -1827,6 +1886,7 @@ class Hook {
         else if (scope === 'session') writeAtomic(path.join(state, `allow-session-${key}`), lifted(u.sess, cfg.hardSession));
         else if (scope === 'day') writeAtomic(path.join(state, `allow-day${own}`), `${u.today}|${lifted(u.day, cfg.hardDay)}`);
         else if (scope === 'month') writeAtomic(path.join(state, `allow-month${own}`), `${u.cycleKey}|${lifted(u.month, cfg.hardMonth)}`);
+        else if (scope === 'prompt') writeAtomic(path.join(state, `allow-prompt-${key}`), `${u.promptStart}|${lifted(u.prompt, cfg.hardPrompt)}`);
         else writeAtomic(path.join(state, `allow-effort-${key}`), '1\n');
         this.dropCaches();
         this.log(`hard stop: allowed (${scope}, session ${sid}): ${button}${answer === 'allow' ? '' : answer === 'allow-all' ? ' (all sessions)' : ' (this session)'}`);
@@ -1853,11 +1913,11 @@ class Hook {
 
   /** Says once per VS Code Chat session which of the limits that are on cannot be checked for it. */
   logChatLimits() {
-    const off = [this.cfg.hardSession > 0 && 'session', this.cfg.hardMaxEffort && 'max-effort'].filter(Boolean);
+    const off = [this.cfg.hardPrompt > 0 && 'prompt', this.cfg.hardSession > 0 && 'session', this.cfg.hardMaxEffort && 'max-effort'].filter(Boolean);
     const marker = path.join(this.state, `unknown-${this.raw || 'none'}`);
     if (!off.length || exists(marker)) return;
     touch(marker);
-    this.log(`VS Code Chat session ${this.raw || '(no id)'}: the ${off.join(' and ')} limit cannot be checked for chat; only the day and month limits apply`);
+    this.log(`VS Code Chat session ${this.raw || '(no id)'}: the ${off.join(', ').replace(/, ([^,]*)$/, ' and $1')} limit cannot be checked for chat; only the day and month limits apply`);
   }
 
   /** @param {NonNullable<ReturnType<Hook['query']>>} u */
@@ -1873,7 +1933,7 @@ class Hook {
         const d = new Date(cfg.pausedUntil * 1000);
         lines.push(`Hard stops: paused until ${localDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`);
       } else {
-        lines.push(`Hard stops: session ${plain(cfg.hardSession)} · day ${plain(cfg.hardDay)} · month ${plain(cfg.hardMonth)} credits (0 = off)`);
+        lines.push(`Hard stops: prompt ${plain(cfg.hardPrompt)} · session ${plain(cfg.hardSession)} · day ${plain(cfg.hardDay)} · month ${plain(cfg.hardMonth)} credits (0 = off)`);
       }
     }
     return lines.join('\n');
@@ -1937,7 +1997,7 @@ class Hook {
     if (this.event !== 'sessionEnd' || !this.sessionId || this.agentId) return;
     const s = this.sessionKey();
     const f = (/** @type {string} */ n) => path.join(this.state, n);
-    rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-day-${s}`), f(`allow-month-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`effort-blocked-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
+    rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-day-${s}`), f(`allow-month-${s}`), f(`allow-effort-${s}`), f(`allow-prompt-${s}`), f(`over-prompt-${s}`), f(`prompt-${s}`), f(`stopped-${s}`), f(`effort-blocked-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
   }
 
   /** Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log. */
@@ -1953,7 +2013,7 @@ class Hook {
     for (const n of names) if (n.startsWith('cleaned-')) rm(path.join(this.state, n));
     rm(path.join(this.state, 'allow-all'), path.join(this.state, 'last-check'), path.join(this.state, 'no-dialog'));
     touch(marker);
-    const prefixes = ['day-', 'hard-', 'max-', 'allow-', 'month-', 'agent-', 'unknown-', 'stopped-', 'effort-blocked-', 'sess-', 'last-check-', '.sqlite-err.', '.answer.'];
+    const prefixes = ['day-', 'hard-', 'max-', 'allow-', 'prompt-', 'over-prompt-', 'month-', 'agent-', 'unknown-', 'stopped-', 'effort-blocked-', 'sess-', 'last-check-', '.sqlite-err.', '.answer.'];
     this.dropAskLeftovers();
     const old = Date.now() - 40 * 86400 * 1000;
     for (const n of names) {

@@ -22,7 +22,7 @@ const dollars = (v) => dollarFmt.format(Number.isFinite(v) ? v : 0);
 const PLAN_PRESETS = [{ label: 'Copilot Business', credits: 1900 }];
 
 /** Keys that show the user has configured the budget or hard stops already (also in 0.5.x). */
-const CONFIGURED_KEYS = ['includedCredits', 'monthlyBudgetUsd', 'hardStopEnabled', 'monthlyBudget', 'hardStopSessionCredits', 'hardStopDailyCredits', 'hardStopMonthlyCredits', 'hardStopSessionUsd', 'hardStopDailyUsd', 'hardStopMonthlyUsd'];
+const CONFIGURED_KEYS = ['includedCredits', 'monthlyBudgetUsd', 'hardStopEnabled', 'monthlyBudget', 'hardStopSessionCredits', 'hardStopDailyCredits', 'hardStopMonthlyCredits', 'hardStopPromptUsd', 'hardStopSessionUsd', 'hardStopDailyUsd', 'hardStopMonthlyUsd'];
 
 /** globalState key: the first-run offer was shown (or not needed). */
 const SETUP_OFFERED_KEY = 'setupOffered';
@@ -167,7 +167,7 @@ async function runSetup(ui, ctx) {
     { id: 'off', label: 'No hard stops', description: 'Show costs and alerts only' },
   ];
   if (price > 0) stopItems.push({ id: 'on', label: 'Stop Copilot CLI at limits I set…', description: 'Session, daily and monthly limits in dollars', detail: 'The Copilot CLI hook blocks tool calls at a limit and asks whether to continue. A guard against runaway cost, not a security control.' });
-  if (cfg.hardStopEnabled) stopItems.unshift({ id: 'keep', label: 'Keep my hard stops', description: limitsText(cfg.hardStopSessionUsd, cfg.hardStopDailyUsd, cfg.hardStopMonthlyUsd) });
+  if (cfg.hardStopEnabled) stopItems.unshift({ id: 'keep', label: 'Keep my hard stops', description: limitsText(cfg.hardStopSessionUsd, cfg.hardStopDailyUsd, cfg.hardStopMonthlyUsd, cfg.hardStopPromptUsd) });
   const stops = await ui.pick(stopItems, { title: title(3, 'hard stops'), placeHolder: 'Should Spend Guard stop Copilot CLI when a limit is reached?' });
   if (!stops) return null;
   if (stops.id === 'off') chosen.hardStopEnabled = false;
@@ -189,7 +189,7 @@ async function runSetup(ui, ctx) {
       chosen[l.key] = /** @type {number} */ (parseAmount(text));
     }
     // Enabled with every limit at 0 would show "armed" while nothing can be reached.
-    chosen.hardStopEnabled = limits.some((l) => chosen[l.key] > 0) || !!cfg.hardStopMaxEffort;
+    chosen.hardStopEnabled = limits.some((l) => chosen[l.key] > 0) || Number(cfg.hardStopPromptUsd) > 0 || !!cfg.hardStopMaxEffort;
   }
 
   // 4. The hook, only when it is missing or outdated.
@@ -209,7 +209,7 @@ async function runSetup(ui, ctx) {
   for (const [k, v] of Object.entries(chosen)) if (cfg[k] !== v) updates[k] = v;
   const enabled = chosen.hardStopEnabled ?? !!cfg.hardStopEnabled;
   const stopText = enabled
-    ? `Hard stops on (${limitsText(chosen.hardStopSessionUsd ?? cfg.hardStopSessionUsd, chosen.hardStopDailyUsd ?? cfg.hardStopDailyUsd, chosen.hardStopMonthlyUsd ?? cfg.hardStopMonthlyUsd)}).`
+    ? `Hard stops on (${limitsText(chosen.hardStopSessionUsd ?? cfg.hardStopSessionUsd, chosen.hardStopDailyUsd ?? cfg.hardStopDailyUsd, chosen.hardStopMonthlyUsd ?? cfg.hardStopMonthlyUsd, cfg.hardStopPromptUsd)}).`
     : 'Hard stops off.';
   const credits = price > 0 ? ` (${int(effectiveBudgetUsd / price)} AI credits)` : '';
   const hookWarn = enabled && ctx.hookFix && !installHook ? ' Hard stops need the Copilot CLI hook: install it from the status bar menu.' : '';
@@ -217,13 +217,13 @@ async function runSetup(ui, ctx) {
 }
 
 /**
- * "session $5.00, day $20.00, month off".
- * @param {unknown} session @param {unknown} day @param {unknown} month
+ * "session $5.00, day $20.00, month off". The setup does not ask for the prompt limit: it is named only when set.
+ * @param {unknown} session @param {unknown} day @param {unknown} month @param {unknown} [prompt]
  */
-function limitsText(session, day, month) {
+function limitsText(session, day, month, prompt) {
   /** @param {unknown} v */
   const f = (v) => (Number(v) > 0 ? dollars(Number(v)) : 'off');
-  return `session ${f(session)}, day ${f(day)}, month ${f(month)}`;
+  return `${Number(prompt) > 0 ? `prompt ${f(prompt)}, ` : ''}session ${f(session)}, day ${f(day)}, month ${f(month)}`;
 }
 
 module.exports = { PLAN_PRESETS, SETUP_OFFERED_KEY, CONFIGURED_KEYS, dollars, parseAmount, amountValidator, shouldOfferSetup, budgetInput, runSetup, limitsText };

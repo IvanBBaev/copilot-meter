@@ -33,6 +33,7 @@ test('a small or fractional amount in dollars is not rounded to another one, and
 test('4.2: budget and limits in dollars become credits at the price per credit', () => {
   const v = deriveConfig(values({ monthlyBudgetUsd: 50, hardStopSessionUsd: 0.07, hardStopDailyUsd: 20, hardStopMonthlyUsd: 300 }), new Set(['monthlyBudgetUsd', 'hardStopSessionUsd', 'hardStopDailyUsd', 'hardStopMonthlyUsd']), {});
   assert.equal(v.monthlyBudget, 5000);
+  assert.equal(deriveConfig(values({ hardStopPromptUsd: 3 }), new Set(['hardStopPromptUsd']), {}).hardStopPromptCredits, 300);
   assert.equal(v.hardStopSessionCredits, 7, 'no binary noise such as 7.000000000000001');
   assert.equal(v.hardStopDailyCredits, 2000);
   assert.equal(v.hardStopMonthlyCredits, 30000);

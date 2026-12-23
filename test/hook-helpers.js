@@ -148,11 +148,14 @@ function hookHome(o = {}) {
     paths,
     registration: reg,
     state: path.join(hookDir, 'state'),
-    /** @param {string} session @param {number} credits @param {{ agent?: string, effort?: string, at?: string }} [x] */
+    /** @param {string} session @param {number} credits @param {{ agent?: string, effort?: string, at?: string, initiator?: string }} [x] */
     addUsage(session, credits, x = {}) {
       const c = new DatabaseSync(db);
+      // The column is optional in the store: it is there from the first row that needs it.
+      if (x.initiator && !c.prepare("SELECT 1 FROM pragma_table_info('assistant_usage_events') WHERE name = 'initiator'").get()) c.exec('ALTER TABLE assistant_usage_events ADD COLUMN initiator TEXT');
       c.prepare('INSERT INTO assistant_usage_events (session_id, agent_id, model, total_nano_aiu, reasoning_effort, created_at) VALUES (?, ?, ?, ?, ?, ?)')
         .run(session, x.agent ?? null, 'm', Math.round(credits * 1e9), x.effort || 'high', x.at || new Date().toISOString());
+      if (x.initiator) c.prepare('UPDATE assistant_usage_events SET initiator = ? WHERE id = last_insert_rowid()').run(x.initiator);
       c.close();
     },
     /** A row in the sessions table, as Copilot CLI writes it when a session starts. */

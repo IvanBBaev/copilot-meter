@@ -146,16 +146,17 @@ function answerAsk(stateDir, id, answer, now) {
  */
 function dialogOf(a) {
   const parts = /^(.*?)\s+((?:Session|Today) \S+ · .*)$/.exec(a.text);
-  const more = /^Allow (\S+) more (in this session|today|this month)$/.exec(a.allow);
-  const rest = /^Allow for the rest of (this session|today|this month)$/.exec(a.allow);
+  const more = /^Allow (\S+) more (in this session|for this prompt|today|this month)$/.exec(a.allow);
+  const rest = /^Allow for the rest of (this session|this prompt|today|this month)$/.exec(a.allow);
   const effort = a.allow === 'Allow max effort in this session';
+  const prompt = [more?.[2], rest?.[1]].some((x) => x?.endsWith('this prompt'));
   const until = `No answer by ${new Date(a.expires * 1000).toLocaleTimeString()} stops Copilot.`;
-  const then = more ? `If you continue, this dialog comes back after another ${more[1]} of usage${more[2] === 'in this session' ? '' : ` ${more[2]}`}.`
+  const then = more ? `If you continue, this dialog comes back after another ${more[1]} of usage${more[2] === 'in this session' ? '' : ` ${more[2]}`}.${prompt ? ' Your next prompt starts from zero.' : ''}`
     : rest ? `If you continue, this limit is off for the rest of ${rest[1]}.`
       : effort ? 'If you continue, max effort is allowed in this session.' : '';
   /** @type {Array<{ title: string, answer: Answer }>} */
-  const go = a.both && !effort ? [{ title: 'Continue this session', answer: 'allow-session' }, { title: 'Continue all sessions', answer: 'allow-all' }]
-    : more || rest || effort ? [{ title: effort || /in this session|of this session/.test(a.allow) ? 'Continue this session' : 'Continue all sessions', answer: 'allow' }]
+  const go = a.both && !effort && !prompt ? [{ title: 'Continue this session', answer: 'allow-session' }, { title: 'Continue all sessions', answer: 'allow-all' }]
+    : more || rest || effort ? [{ title: effort || prompt || /in this session|of this session/.test(a.allow) ? 'Continue this session' : 'Continue all sessions', answer: 'allow' }]
       : [{ title: a.allow, answer: 'allow' }];
   const where = a.folder ? `\nFolder: ${a.folder}` : '';
   return {

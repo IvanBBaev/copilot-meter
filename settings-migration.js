@@ -58,7 +58,7 @@ function usdToCredits(usd, usdPerCredit) {
  * Adds the credit values the rest of the extension and the hook use, changing `values` in place.
  * - `monthlyBudget`: the budget in credits: `monthlyBudgetUsd` converted, or `includedCredits` when
  *   that is 0 (or no price is set).
- * - `hardStop{Session,Daily,Monthly}Credits`: each USD limit converted.
+ * - `hardStop{Prompt,Session,Daily,Monthly}Credits`: each USD limit converted.
  * A 0.5.x credit setting that has not been migrated yet still applies when its replacement is unset.
  * @param {Record<string, any>} values Validated values of every setting (user value or default).
  * @param {Set<string>} userSet Keys that have a user value.
@@ -71,6 +71,7 @@ function deriveConfig(values, userSet, legacy) {
   if (!userSet.has('includedCredits') && oldBudget !== null && oldBudget >= 1) values.includedCredits = oldBudget;
   const budgetUsd = Number(values.monthlyBudgetUsd) || 0;
   values.monthlyBudget = budgetUsd > 0 && price > 0 ? usdToCredits(budgetUsd, price) : Number(values.includedCredits);
+  values.hardStopPromptCredits = usdToCredits(Number(values.hardStopPromptUsd) || 0, price); // had no 0.5.x setting
   for (const [usdKey, creditKey] of LIMITS) {
     const old = amount(legacy[creditKey]);
     if (!userSet.has(usdKey) && old !== null) {

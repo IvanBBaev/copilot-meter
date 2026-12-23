@@ -1107,6 +1107,7 @@ function hookConfigText(cfg, pausedUntil, chat = { month: 0, day: 0, date: 0 }) 
     TOKEN_ALERT_MAX_EFFORT_NOTICE: flag(cfg.hookMaxEffortNotice),
     TOKEN_ALERT_SESSION_SUMMARY: flag(cfg.hookSessionSummary),
     TOKEN_ALERT_HARD_STOP: flag(cfg.hardStopEnabled),
+    TOKEN_ALERT_HARD_STOP_PROMPT: cfg.hardStopPromptCredits,
     TOKEN_ALERT_HARD_STOP_SESSION: cfg.hardStopSessionCredits,
     TOKEN_ALERT_HARD_STOP_DAY: cfg.hardStopDailyCredits,
     TOKEN_ALERT_HARD_STOP_MONTH: cfg.hardStopMonthlyCredits,

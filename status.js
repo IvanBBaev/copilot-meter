@@ -290,6 +290,9 @@ function hardStopState(o) {
   /** @param {number | null} until @param {string} where @param {string} rest */
   const until = (until, where, rest) => (until !== null && until >= FOREVER_CREDITS ? rest : `until ${usd(until, cfg)} ${where}`);
 
+  // The hook records a prompt over its limit; the store alone does not tell.
+  const overPrompt = (/** @type {HookOverrides} */ x) => num(cfg.hardStopPromptCredits) > 0 && x.promptOver !== null;
+  const promptLifted = (/** @type {HookOverrides} */ x) => x.prompt !== null && num(x.promptOver) < x.prompt;
   if (last) {
     const credits = num(last.credits);
     const limit = num(cfg.hardStopSessionCredits);
@@ -301,6 +304,7 @@ function hardStopState(o) {
   const month = num(summary.monthCredits);
   const monthLimit = num(cfg.hardStopMonthlyCredits);
   check('monthly', monthLimit > 0 && month >= monthLimit, ov.month !== null && month < ov.month, until(ov.month, 'this billing month', 'for the rest of this billing month') + (ov.monthOnlyHere ? ', in this session only' : ''));
+  if (last) check('prompt', overPrompt(ov), promptLifted(ov), until(ov.prompt, 'for this prompt', 'for the rest of this prompt'));
   if (last) check('max effort', !!cfg.hardStopMaxEffort && last.effort === 'max', ov.effort, 'in this session');
   // The other live sessions have limits and lifts of their own.
   for (const l of o.overridesFor ? liveSessions(summary, o.live).slice(1) : []) {
@@ -308,14 +312,17 @@ function hardStopState(o) {
     const credits = num(l.credits);
     const limit = num(cfg.hardStopSessionCredits);
     check('another session', limit > 0 && credits >= limit, own.session !== null && credits < own.session, 'by Continue');
+    check('prompt in another session', overPrompt(own), promptLifted(own), 'by Continue');
     check('max effort in another session', !!cfg.hardStopMaxEffort && l.effort === 'max', own.effort, 'by Continue');
   }
 
   const allowedText = allowed.length ? `Hard stop reached (${allowed.join('; ')})` : '';
   if (blocking.length) {
+    // The next prompt starts from zero, so only tool calls are held.
+    const promptOnly = blocking.length === 1 && blocking[0] === 'prompt';
     const action = ov.stopped
-      ? 'you chose Stop or did not answer in time, so Copilot CLI blocks tool calls in this session; send it a new prompt to be asked again'
-      : `Copilot CLI ${cfg.hardStopAskToContinue ? 'asks before' : 'blocks'} the next prompt or tool call`;
+      ? promptOnly ? 'you chose Stop or did not answer in time, so Copilot CLI blocks tool calls until you send this session a new prompt' : 'you chose Stop or did not answer in time, so Copilot CLI blocks tool calls in this session; send it a new prompt to be asked again'
+      : `Copilot CLI ${cfg.hardStopAskToContinue ? 'asks before' : 'blocks'} the next ${promptOnly ? '' : 'prompt or '}tool call`;
     return {
       state: ov.stopped ? 'stopped' : 'reached',
       blocking,
@@ -324,7 +331,7 @@ function hardStopState(o) {
     };
   }
   if (allowed.length) return { state: 'allowed', blocking, allowed, text: allowedText };
-  if (!cfg.hardStopMaxEffort && ![cfg.hardStopSessionCredits, cfg.hardStopDailyCredits, cfg.hardStopMonthlyCredits].some((v) => num(v) > 0)) {
+  if (!cfg.hardStopMaxEffort && ![cfg.hardStopPromptCredits, cfg.hardStopSessionCredits, cfg.hardStopDailyCredits, cfg.hardStopMonthlyCredits].some((v) => num(v) > 0)) {
     return { state: 'unset', blocking, allowed, text: 'Hard stops are on, but no limit is set' };
   }
   return { state: 'armed', blocking, allowed, text: `Hard stops are armed (Copilot CLI hook version ${o.hookVersion ?? '?'})` };

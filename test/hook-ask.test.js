@@ -115,6 +115,9 @@ test('the dialog has the reason, the amounts and what continuing means in paragr
   assert.deepEqual(label('Allow max effort in this session'), ['Continue this session', 'If you continue, max effort is allowed in this session.']);
   assert.deepEqual(ask.dialogOf({ ...base, text: 'x', allow: 'Allow $5.00 more today', both: true }).buttons.map((b) => b.answer), ['stop', 'allow-session', 'allow-all']);
   assert.deepEqual(ask.dialogOf({ ...base, text: 'x', allow: 'Allow max effort in this session', both: true }).buttons.map((b) => b.answer), ['stop', 'allow'], 'never for all sessions');
+  assert.deepEqual(label('Allow $5.00 more for this prompt'), ['Continue this session', 'If you continue, this dialog comes back after another $5.00 of usage for this prompt. Your next prompt starts from zero.']);
+  assert.deepEqual(label('Allow for the rest of this prompt'), ['Continue this session', 'If you continue, this limit is off for the rest of this prompt.']);
+  assert.deepEqual(ask.dialogOf({ ...base, text: 'x', allow: 'Allow for the rest of this prompt', both: true }).buttons.map((b) => b.answer), ['stop', 'allow']);
 });
 
 test('a question whose answer the hook is just taking away is not open again', () => {
