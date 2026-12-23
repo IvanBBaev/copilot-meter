@@ -77,9 +77,9 @@ function heartbeat(stateDir, now) {
 function readAsk(stateDir, id, now) {
   const name = `vscode-ask-${id}.json`;
   if (!ASK_RE.test(name)) return null;
+  const file = path.join(stateDir, name);
   let v;
   try {
-    const file = path.join(stateDir, name);
     const st = fs.lstatSync(file);
     if (!st.isFile() || st.size > 4096) return null;
     v = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -93,6 +93,9 @@ function readAsk(stateDir, id, now) {
   const text = plainText(v.text, 500);
   const allow = plainText(v.allow, 60);
   if (!text || !allow || allow === STOP || fs.existsSync(path.join(stateDir, `vscode-answer-${id}.json`))) return null;
+  // The hook removes the question first and then the answer: without this check a question that was
+  // answered would look open again for a moment, and be shown twice.
+  if (!fs.existsSync(file)) return null;
   const folder = typeof v.folder === 'string' ? plainText(v.folder, 120) : '';
   return { id, at: v.at, expires: v.expires, text, allow, both: v.both === true, folder };
 }

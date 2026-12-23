@@ -116,3 +116,20 @@ test('the dialog has the reason, the amounts and what continuing means in paragr
   assert.deepEqual(ask.dialogOf({ ...base, text: 'x', allow: 'Allow $5.00 more today', both: true }).buttons.map((b) => b.answer), ['stop', 'allow-session', 'allow-all']);
   assert.deepEqual(ask.dialogOf({ ...base, text: 'x', allow: 'Allow max effort in this session', both: true }).buttons.map((b) => b.answer), ['stop', 'allow'], 'never for all sessions');
 });
+
+test('a question whose answer the hook is just taking away is not open again', () => {
+  const s = setup();
+  s.put();
+  assert.equal(ask.answerAsk(s.stateDir, ID, 'stop', NOW), true);
+  const { existsSync } = fs;
+  try {
+    // The hook removes both files between the reading of the question and the look for its answer.
+    fs.existsSync = (/** @type {any} */ f) => {
+      for (const n of ['ask', 'answer']) fs.rmSync(path.join(s.stateDir, `vscode-${n}-${ID}.json`), { force: true });
+      return existsSync(f);
+    };
+    assert.equal(ask.readAsk(s.stateDir, ID, NOW), null);
+  } finally {
+    fs.existsSync = existsSync;
+  }
+});
