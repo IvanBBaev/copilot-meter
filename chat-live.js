@@ -86,9 +86,11 @@ function cliSessions(ids, dbPath, historyPath) {
   /** @type {Set<string>} */
   const out = new Set();
   if (!ids.size) return out;
-  for (const [file, queries] of /** @type {Array<[string, string[]]>} */ ([
+  for (const [file, queries, ...more] of /** @type {Array<[string, string[], ...string[]]>} */ ([
     [dbPath, ['SELECT 1 FROM sessions WHERE id = ?', 'SELECT 1 FROM assistant_usage_events WHERE session_id = ? LIMIT 1']],
-    [historyPath, ['SELECT 1 FROM extra_usage WHERE session_id = ? LIMIT 1']],
+    // Sessions imported for another store are not in the CLI figures.
+    [historyPath, [`SELECT 1 FROM extra_usage WHERE session_id = ?
+      AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'cliStore' AND value <> ?) LIMIT 1`], path.resolve(dbPath)],
   ])) {
     if (!file || !fs.existsSync(file)) continue;
     let conn;
@@ -97,7 +99,7 @@ function cliSessions(ids, dbPath, historyPath) {
       for (const sql of queries) {
         try {
           const stmt = conn.prepare(sql);
-          for (const id of ids) if (stmt.get(id)) out.add(id);
+          for (const id of ids) if (stmt.get(id, ...more)) out.add(id);
         } catch {
           // Another schema: the other query may still work.
         }

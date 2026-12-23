@@ -726,6 +726,8 @@ async function buildHistoryInline(opts) {
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
   removeStaleTemps(opts.outPath);
+  // After a change of the store setting this file is still about the old store until it is rebuilt.
+  rows.push(insert('meta', { key: 'cliStore', value: path.resolve(opts.dbPath) }));
   const tmp = `${opts.outPath}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     writeDatabase(tmp, rows, (refused) => {

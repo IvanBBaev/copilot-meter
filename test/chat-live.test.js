@@ -165,3 +165,16 @@ test('a chat in a snapshot and a journal costs the same live and in the history'
   await buildHistoryInline({ dbPath: s.o.dbPath, copilotDir: s.dir, outPath: out, vscodeUserDir: s.o.vscodeUserDir });
   assert.deepEqual(query(out, `SELECT SUM(credits) AS all_, SUM(CASE WHEN created_at < '${new Date(NOW - DAY).toISOString()}' THEN credits END) AS early FROM vscode_requests`), [{ all_: month, early: 20 }]);
 });
+
+test('a session imported for another Copilot CLI store does not hide the cost of its chat', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10)]);
+  const historyPath = path.join(s.dir, 'history.db');
+  const conn = openWritable(historyPath);
+  conn.exec("CREATE TABLE extra_usage (session_id TEXT); INSERT INTO extra_usage VALUES ('c1'); CREATE TABLE meta (key TEXT, value TEXT)");
+  assert.equal((await s.figures({ historyPath }))[2], 0, 'built before the store was recorded');
+  conn.prepare("INSERT INTO meta VALUES ('cliStore', ?)").run(path.resolve(s.o.dbPath));
+  assert.equal((await s.figures({ historyPath }))[2], 0, 'the same store');
+  assert.equal((await s.figures({ historyPath, dbPath: path.join(s.dir, 'other', 'session-store.db') }))[2], 10);
+  conn.close();
+});

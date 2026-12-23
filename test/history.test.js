@@ -520,3 +520,24 @@ test('only a multiplier that stands alone is read from the details text', async 
   const { rows } = await importChats({ 'w/s.json': { sessionId: 's', requests: values.map((details, i) => chat(String(i), { promptTokens: 1 }, { details })) } }, 'request_id AS id, multiplier AS x');
   assert.deepEqual(rows.map((/** @type {any} */ r) => r.x), [0.25, 0.5, 0, 0.5, null, null, null, null, null, null]);
 });
+
+test('a session without usage leaves no prompt behind; the database names the store it belongs to', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 'pending', [{ type: 'user.message', timestamp: T, data: { content: 'x' } }]);
+  const o = opts(dir);
+  assert.equal((await buildHistory(o)).cliSessions, 0);
+  assert.deepEqual(query(o.outPath, 'SELECT * FROM extra_turns'), []);
+  assert.deepEqual(query(o.outPath, "SELECT value FROM meta WHERE key = 'cliStore'"), [{ value: path.resolve(o.dbPath) }]);
+});
+
+test('concurrent rebuilds do not disturb each other, and a failed one leaves no file behind', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 's', [usageRecord(1)]);
+  const o = opts(dir);
+  await Promise.all([buildHistory(o), buildHistory(o), buildHistoryInline(o)]);
+  assert.equal(query(o.outPath, 'SELECT COUNT(*) AS n FROM extra_usage')[0].n, 1);
+  const blocked = path.join(dir, 'blocked', 'history.db');
+  fs.mkdirSync(path.join(blocked, 'in the way'), { recursive: true });
+  await assert.rejects(buildHistory({ ...o, outPath: blocked }));
+  assert.deepEqual([fs.readdirSync(path.dirname(o.outPath)), fs.readdirSync(path.dirname(blocked))], [['history.db'], ['history.db']]);
+});
