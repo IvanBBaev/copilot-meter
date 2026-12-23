@@ -252,6 +252,11 @@ function wholeMeasurement(value) {
   return Number.isSafeInteger(count) ? count : null;
 }
 
+/** @param {unknown} value */
+function chatId(value) {
+  return typeof value === 'string' && value.trim() && !value.includes('\0') ? value : null;
+}
+
 /**
  * Token usage of VS Code Copilot Chat requests.
  * @param {string} vscodeUserDir e.g. ~/Library/Application Support/Code/User
@@ -296,7 +301,7 @@ async function importVscodeChat(vscodeUserDir, out) {
     }
     const reqs = Array.isArray(state?.requests) ? state.requests : [];
     // No stable id: keep files separate even when two workspaces use the same filename.
-    const sessionId = state?.sessionId || `anonymous:${sessions.size}:${path.basename(file)}`;
+    const sessionId = chatId(state?.sessionId) ?? `anonymous:${sessions.size}:${path.basename(file)}`;
     /** @type {Map<string, ChatRow>} */
     const seen = sessions.get(sessionId) ?? new Map();
     for (const r of reqs) {
@@ -305,7 +310,7 @@ async function importVscodeChat(vscodeUserDir, out) {
       const outputTokens = wholeMeasurement(m.outputTokens);
       if (promptTokens === null && outputTokens === null) continue;
       // Without a stable request id even identical token counts can be separate calls.
-      const id = typeof r.requestId === 'string' && r.requestId.length > 0 ? r.requestId : null;
+      const id = chatId(r.requestId);
       const details = r?.result?.details || null;
       // Only a standalone multiplier is pricing. A trailing fragment of a model
       // name, negative amount or malformed decimal must not create spend.
@@ -313,7 +318,7 @@ async function importVscodeChat(vscodeUserDir, out) {
         ? /(?:^|[\s•·])(\d+(?:\.\d+)?|\.\d+)[x×]\s*$/.exec(details) : null;
       const row = {
         session_id: sessionId,
-        request_id: r.requestId || null,
+        request_id: id,
         created_at: r.timestamp == null ? undefined : eventTimestamp(r.timestamp),
         model: m.resolvedModel || r.modelId || null,
         details,

@@ -898,3 +898,22 @@ test('content-filter totals count only affirmative flags in archived and live ca
   assert.equal(combined.calls, events.length + 6);
   assert.equal(combined.contentFilterHits, 6);
 });
+
+test('blank or malformed chat IDs cannot merge independent sessions or requests', async (t) => {
+  const f = fixture(t);
+  const sessions = ['  ', '  ', {}, {}, 'valid'];
+  const requests = ['\t', '\t', {}, 'bad\0id', 'stable', 'stable'].map(requestId => ({
+    requestId, result: { metadata: { promptTokens: 7 } },
+  }));
+  sessions.forEach((sessionId, i) => {
+    fs.writeFileSync(path.join(f.chats, i + '.json'), JSON.stringify({ sessionId, requests }));
+  });
+  const stats = await f.rebuild();
+  assert.equal(stats.vscodeSessions, 5);
+  assert.equal(stats.vscodeRequests, 25);
+  f.createStore();
+  const { totals } = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
+  assert.equal(totals.sessions, 5);
+  assert.equal(totals.promptTokens, 175);
+  assert.deepEqual(await runQuery(f.outPath, 'SELECT COUNT(request_id) AS identified FROM vscode_requests'), [{ identified: 5 }]);
+});
