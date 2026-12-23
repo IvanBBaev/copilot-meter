@@ -50,17 +50,41 @@ function fixture() {
   return { commands, config, pending, webview };
 }
 
-test('numeric controls require explicit values and accept their defaults', async () => {
+/** @param {Record<string, unknown>} [overrides] */
+async function renderDetails(overrides = {}) {
   const { commands, pending, webview } = fixture();
   const opened = commands.get('copilotMeter.showDetails')();
   pending[0].resolve({
     period: 'month', totals: {}, percentiles: {}, vscode: {}, refs: [], files: [],
     byTokenType: [], byInitiator: [], byEffort: [], byModel: [], byContext: [], byFinish: [],
     byRepo: [], topSessions: [], topPrompts: [], hourly: [], weekday: [], daily: [], weekly: [], monthly: [],
+    ...overrides,
   });
   await opened;
+  assert.match(webview.html, /<!DOCTYPE html>/);
+  return webview.html;
+}
+
+test('period cost and both premium request sections retain fractional amounts', async () => {
+  const html = await renderDetails({
+    totals: { credits: 0.05, premiumRequests: 0.25 },
+    byModel: [{ model: 'sample', multiplier: 0.25 }],
+    vscode: {
+      totals: { requests: 1, premiumRequests: 0.125 },
+      byModel: [{ model: 'sample', multiplier: 0.125 }], byWorkspace: [], daily: [],
+    },
+  });
+  assert.ok(html.includes('>0.05 credits</div>'));
+  for (const amount of ['0.25', '0.125']) {
+    assert.ok(html.includes('Premium requests</div><div class="v">' + amount + '</div>'));
+    assert.ok(html.includes('>×' + amount + '</td>'));
+  }
+});
+
+test('numeric controls require explicit values and accept their defaults', async () => {
+  const html = await renderDetails();
   for (const def of require('../settings').SETTINGS.filter((item) => item.type === 'number')) {
-    const tag = webview.html.match(new RegExp('<input type="number" id="set-' + def.key + '"[^>]*>'))?.[0];
+    const tag = html.match(new RegExp('<input type="number" id="set-' + def.key + '"[^>]*>'))?.[0];
     assert.ok(tag, def.key);
     const step = tag.match(/step="([^"]+)"/)?.[1];
     if (step !== 'any') {

@@ -543,7 +543,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
   ].join('');
 
   const periodTiles = [
-    tile('Cost', $(total), `${int.format(total)} credits`),
+    tile('Cost', $(total), `${formatCredits(total)} credits`),
     tile('Model calls', int.format(calls), `${int.format(t.sessions || 0)} sessions`),
     tile('Prompts', int.format(prompts), prompts ? `${dec1.format(calls / prompts)} calls per prompt` : ''),
     tile('Cost per prompt', prompts ? $(total / prompts) : '—', calls ? `${$(total / calls)} per call` : ''),
@@ -555,7 +555,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     tile('Latency', duration(t.avgDurationMs), `p50 ${duration(d.percentiles.durationP50)} · p95 ${duration(d.percentiles.durationP95)}`),
     tile('Time to first token', duration(t.avgTtftMs), `p95 ${duration(d.percentiles.ttftP95)}`),
     tile('Output speed', t.outputTokensPerSec == null ? '—' : `${int.format(t.outputTokensPerSec)} tok/s`, 'output tokens per generating second'),
-    tile('Premium requests', int.format(t.premiumRequests || 0), 'legacy-billing equivalent (prompts × multiplier)'),
+    tile('Premium requests', formatCredits(t.premiumRequests || 0), 'legacy-billing equivalent (prompts × multiplier)'),
     tile('Compactions', int.format(t.compactions || 0), `${int.format(t.contentFilterHits || 0)} content-filter hits`),
     tile('Files', int.format(Object.values(filesBy).reduce((a, b) => a + Number(b), 0)), Object.entries(filesBy).map(([k, v]) => `${int.format(v)} ${escapeHtml(k)}`).join(' · ')),
     tile('Commits / PRs / issues', `${int.format(refsBy.commit || 0)} / ${int.format(refsBy.pr || 0)} / ${int.format(refsBy.issue || 0)}`, 'referenced by sessions'),
@@ -571,7 +571,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     ['Reasoning effort', table(['Effort', '#Calls', '#Avg context', '#Reasoning tokens', '#Cost', '#Share', ''],
       d.byEffort.map((r) => `<tr><td>${escapeHtml(r.effort)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${tokens(r.reasoningTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byEffort), usd(r.credits, cfg))}</tr>`))],
     ['Models', table(['Model', '#Calls', '#Multiplier', '#Input', '#Cache read', '#Output', '#Avg latency', '#Cost', '#Share', ''],
-      d.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1.format(r.multiplier)}`}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.cacheReadTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${duration(r.avgDurationMs)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byModel), usd(r.credits, cfg))}</tr>`))],
+      d.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${r.multiplier == null ? '—' : `×${formatCredits(r.multiplier)}`}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.cacheReadTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${duration(r.avgDurationMs)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byModel), usd(r.credits, cfg))}</tr>`))],
     ['Context size per call', table(['Context', '#Calls', '#Avg cost per call', '#Cost', '#Share', ''],
       d.byContext.map((r) => `<tr><td>${CONTEXT_BUCKETS[/** @type {keyof typeof CONTEXT_BUCKETS} */ (r.bucket)]}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.avgCredits)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byContext), usd(r.credits, cfg))}</tr>`))],
     ['Finish reasons', table(['Reason', '#Calls', '#Cost', '#Share'],
@@ -605,12 +605,12 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
         ${tile('Prompt tokens', tokens(vt.promptTokens), `avg ${tokens(vt.avgPrompt)} per request`)}
         ${tile('Output tokens', tokens(vt.outputTokens), '')}
         ${tile('Tool rounds', int.format(vt.toolRounds), `${dec1.format(Number(vt.toolRounds) / Math.max(1, Number(vt.requests)))} per request`)}
-        ${tile('Premium requests', dec1.format(vt.premiumRequests || 0), 'sum of the model multipliers shown per request')}
+        ${tile('Premium requests', formatCredits(vt.premiumRequests || 0), 'sum of the model multipliers shown per request')}
         ${tile('Avg response time', duration(vt.avgElapsedMs), `${escapeHtml(localTime(vt.firstAt))} – ${escapeHtml(localTime(vt.lastAt))}`)}
       </div>
       <div class="grid2">
         <section><h2>VS Code Chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', ''],
-          v.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1.format(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxTok(v.byModel), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`))}</section>
+          v.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${formatCredits(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxTok(v.byModel), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`))}</section>
         <section><h2>VS Code Chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', ''],
           v.byWorkspace.map((r) => `<tr><td>${escapeHtml(path.basename(r.workspace) || r.workspace)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${bar(r.promptTokens, maxTok(v.byWorkspace), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`))}</section>
         <section><h2>VS Code Chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', ''],
