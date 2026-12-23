@@ -93,7 +93,8 @@ if [ "$EVENT" = "preToolUse" ]; then
   [ "$HARD_STOP" = "1" ] || exit 0
   (( HARD_PAUSED_UNTIL > now )) && exit 0
   # A cached decision applies only to the same local day and hard-stop settings.
-  policy="$local_day:$CYCLE_DAY:$HARD_SESSION:$HARD_DAY:$HARD_MONTH:$HARD_MAX_EFFORT:$HARD_ASK:$HARD_REPEAT:$USD_PER_CREDIT"
+  limits="$CYCLE_DAY:$HARD_SESSION:$HARD_DAY:$HARD_MONTH:$HARD_MAX_EFFORT:$HARD_ASK:$HARD_REPEAT:$USD_PER_CREDIT"
+  policy="$local_day:$limits"
   if [ -n "$session_id" ] && [ -r "$cache" ]; then
     IFS='|' read -r cached_at cached_policy cached_ttl cached_reason < "$cache"
     if [[ "$cached_policy" = "$policy" && "$cached_at" =~ ^[0-9]+$ ]] &&
@@ -177,14 +178,24 @@ if [ "$EVENT" = "preToolUse" ]; then
 
   # "Continue" in the dialog lifts the stop until a further HARD_REPEAT credits are spent:
   # per session (measured on the session's credits) or for all sessions (on the month's credits).
-  if [ -n "$reason" ] && [ -n "$session_id" ]; then
-    next=$(cat "$allow_file" 2>/dev/null || echo "")
-    [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$sess_cr" "$next" && reason=""
-  fi
-  if [ -n "$reason" ] && [ -r "$all_file" ]; then
-    IFS='|' read -r all_cycle all_next < "$all_file"
-    [ "$all_cycle" = "$cycle_key" ] && [[ "$all_next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$month_cr" "$all_next" && reason=""
-  fi
+  # Both the initial check and dialog waiters must match the policy that
+  # granted the continuation. Older files lack that context, so ask again.
+  continued() {
+    local saved_limits next
+    [ "$HARD_ASK" = "1" ] || return 1
+    if [ -n "$session_id" ] && [ -r "$allow_file" ]; then
+      IFS='|' read -r saved_limits next < "$allow_file" &&
+        [ "$saved_limits" = "$limits" ] && [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] &&
+        ! reached "$sess_cr" "$next" && return 0
+    fi
+    if [ -r "$all_file" ]; then
+      IFS='|' read -r saved_limits next < "$all_file" &&
+        [ "$saved_limits" = "$cycle_key:$limits" ] && [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] &&
+        ! reached "$month_cr" "$next" && return 0
+    fi
+    return 1
+  }
+  if [ -n "$reason" ] && continued; then reason=""; fi
 
   if [ -z "$reason" ]; then
     cache_decision "$HARD_CACHE_SEC" ""
@@ -219,15 +230,7 @@ if [ "$EVENT" = "preToolUse" ]; then
       [ -d "$lock" ] || break
       sleep 1
     done
-    # The dialog's answer is in the override files and the cache written by the process that asked.
-    if [ -n "$session_id" ]; then
-      next=$(cat "$allow_file" 2>/dev/null || echo "")
-      [[ "$next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$sess_cr" "$next" && exit 0
-    fi
-    if [ -r "$all_file" ]; then
-      IFS='|' read -r all_cycle all_next < "$all_file"
-      [ "$all_cycle" = "$cycle_key" ] && [[ "$all_next" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ! reached "$month_cr" "$all_next" && exit 0
-    fi
+    continued && exit 0
     deny "$HARD_STOP_HOLD_SEC"
   fi
   trap 'rmdir "$lock" 2>/dev/null' EXIT
@@ -252,13 +255,13 @@ if [ "$EVENT" = "preToolUse" ]; then
         logline "hard stop: continued one call without a session ID"
         exit 0
       fi
-      step "$sess_cr" > "$allow_file"
+      printf '%s|%s\n' "$limits" "$(step "$sess_cr")" > "$allow_file"
       logline "hard stop: continued session ${session_id:-none} at $sess_cr credits"
       cache_decision "$HARD_CACHE_SEC" ""
       exit 0
       ;;
     *"Continue all sessions"*)
-      printf '%s|%s\n' "$cycle_key" "$(step "$month_cr")" > "$all_file"
+      printf '%s|%s\n' "$cycle_key:$limits" "$(step "$month_cr")" > "$all_file"
       logline "hard stop: continued all sessions at $month_cr credits this month"
       cache_decision "$HARD_CACHE_SEC" ""
       exit 0

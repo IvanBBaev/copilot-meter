@@ -72,7 +72,7 @@ for (const scope of ['SESSION', 'DAY', 'MONTH']) {
 test('continuing keeps the fractional spend in the next session limit', options, (t) => {
   const hook = fixture(t, 1000000001, '1', '1');
   assert.equal(hook.checkStop('SESSION', true), '');
-  assert.equal(fs.readFileSync(hook.sessionOverride, 'utf8').trim(), '2.000000001');
+  assert.equal(fs.readFileSync(hook.sessionOverride, 'utf8').trim().split('|').at(-1), '2.000000001');
 });
 
 test('ending a session named all preserves the monthly continuation', options, (t) => {
@@ -287,4 +287,35 @@ test('hook reports keep spend below a nearby limit and show small daily budgets'
   assert.match(below, /Session: +4\.999999999 credits/);
   const tiny = fixture(t, 1, '0.000000021', '21').run('report');
   assert.match(tiny, /100% of daily budget 0\.000000001,/);
+});
+
+for (const allSessions of [false, true]) {
+  test(`changing the limit invalidates a persistent ${allSessions ? 'global' : 'session'} continuation`, options, (t) => {
+    const hook = fixture(t, 1000000000, '10', '1');
+    assert.equal(hook.checkStop('DAY', true, allSessions), '');
+    const config = path.join(path.dirname(hook.dbPath), 'config.env');
+    fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_DAY=0.5\n');
+    const result = hook.checkStop('DAY', false, false, allSessions ? 'other' : 'sample');
+    assert.equal(JSON.parse(result).permissionDecision, 'deny');
+  });
+
+  test(`disabling questions blocks calls despite an earlier ${allSessions ? 'global' : 'session'} continuation`, options, (t) => {
+    const hook = fixture(t, 1000000000, '10', '1');
+    assert.equal(hook.checkStop('DAY', true, allSessions), '');
+    const config = path.join(path.dirname(hook.dbPath), 'config.env');
+    fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_ASK=0\n');
+    assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
+  });
+}
+
+test('only a matching continuation survives the temporary decision cache', options, (t) => {
+  const hook = fixture(t, 1000000000, '10', '1');
+  fs.mkdirSync(path.dirname(hook.log), { recursive: true });
+  fs.writeFileSync(hook.sessionOverride, '2.000000000\n');
+  assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
+  const cache = path.join(path.dirname(hook.log), 'hard-sample');
+  fs.unlinkSync(cache);
+  assert.equal(hook.checkStop('DAY', true), '');
+  fs.unlinkSync(cache);
+  assert.equal(hook.checkStop('DAY'), '');
 });
