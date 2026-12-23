@@ -96,9 +96,41 @@ function isFile(file) {
  * @param {unknown} t
  */
 function isoOrNull(t) {
-  if (t === null || t === undefined || t === '') return null;
-  const d = new Date(/** @type {any} */ (t));
+  if (typeof t !== 'number' && typeof t !== 'string') return null;
+  if (typeof t === 'string') {
+    // Date reads "12" as a month and rolls 31 April over to 1 May; neither is what was recorded.
+    if (/^\s*[+-]?[\d.]+\s*$/.test(t)) return null;
+    const day = /^\s*(\d{4}-\d\d-\d\d)/.exec(t)?.[1];
+    const midnight = new Date(`${day}T00:00:00Z`);
+    if (day && !(Number.isFinite(midnight.getTime()) && midnight.toISOString().startsWith(day))) return null;
+  }
+  const d = new Date(t);
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+/**
+ * The time to store: null for one in the future, which would count in every current period. A
+ * later rebuild stores it once it has passed.
+ * @param {string|null|undefined} iso From isoOrNull.
+ */
+function pastOrNull(iso) {
+  return iso && Date.parse(iso) <= Date.now() ? iso : null;
+}
+
+/**
+ * A recorded amount: a number, or its plain decimal text, that is not negative. Anything else is
+ * unknown; SQLite would read "3bad" as 3 and let a negative amount lower a total.
+ * @param {unknown} v
+ */
+function measurement(v) {
+  const n = typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** @param {unknown} v A token count: a whole measurement. */
+function tokenCount(v) {
+  const n = measurement(v);
+  return Number.isSafeInteger(n) ? n : null;
 }
 
 /**
@@ -133,23 +165,23 @@ function compactionCall(sessionId, turn, ev) {
   const u = d.compactionTokensUsed;
   if (!u || typeof u !== 'object') return null;
   const cu = u.copilotUsage || {};
-  if ([cu.totalNanoAiu, u.inputTokens, u.outputTokens].every((v) => typeof v !== 'number')) return null;
+  if ([cu.totalNanoAiu, u.inputTokens, u.outputTokens].every((v) => measurement(v) === null)) return null;
   return {
     ids: [d.requestId, d.serviceRequestId],
     row: {
       session_id: sessionId,
-      turn_index: Math.max(turn, 0),
+      turn_index: turn < 0 ? null : turn,
       model: u.model,
-      input_tokens: u.inputTokens,
-      output_tokens: u.outputTokens,
-      cache_read_tokens: u.cacheReadTokens,
-      cache_write_tokens: u.cacheWriteTokens,
-      total_nano_aiu: cu.totalNanoAiu,
-      duration_ms: u.duration,
+      input_tokens: tokenCount(u.inputTokens),
+      output_tokens: tokenCount(u.outputTokens),
+      cache_read_tokens: tokenCount(u.cacheReadTokens),
+      cache_write_tokens: tokenCount(u.cacheWriteTokens),
+      total_nano_aiu: measurement(cu.totalNanoAiu),
+      duration_ms: measurement(u.duration),
       initiator: 'compaction',
       token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
       agent_id: ev.agentId || d.agentId || null,
-      created_at: isoOrNull(ev.timestamp),
+      created_at: pastOrNull(isoOrNull(ev.timestamp)),
     },
   };
 }
@@ -238,7 +270,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             turn += 1;
             const text = typeof d.content === 'string' ? d.content : '';
             if (!firstPrompt && text) firstPrompt = text;
-            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: promptStart(text), timestamp: isoOrNull(ev.timestamp) }));
+            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: promptStart(text), timestamp: pastOrNull(isoOrNull(ev.timestamp)) }));
             break;
           }
           case 'session.usage_record': {
@@ -246,25 +278,25 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             const cu = u.copilotUsage || {};
             records.push({ ids: [u.serviceRequestId, u.providerCallId, u.apiCallId], row: {
               session_id: id,
-              turn_index: Math.max(turn, 0),
+              turn_index: turn < 0 ? null : turn,
               model: u.model,
-              input_tokens: u.inputTokens,
-              output_tokens: u.outputTokens,
-              cache_read_tokens: u.cacheReadTokens,
-              cache_write_tokens: u.cacheWriteTokens,
-              reasoning_tokens: u.reasoningTokens,
-              total_nano_aiu: cu.totalNanoAiu,
-              request_multiplier: u.cost,
-              duration_ms: u.duration,
-              time_to_first_token_ms: u.timeToFirstTokenMs,
+              input_tokens: tokenCount(u.inputTokens),
+              output_tokens: tokenCount(u.outputTokens),
+              cache_read_tokens: tokenCount(u.cacheReadTokens),
+              cache_write_tokens: tokenCount(u.cacheWriteTokens),
+              reasoning_tokens: tokenCount(u.reasoningTokens),
+              total_nano_aiu: measurement(cu.totalNanoAiu),
+              request_multiplier: measurement(u.cost),
+              duration_ms: measurement(u.duration),
+              time_to_first_token_ms: measurement(u.timeToFirstTokenMs),
               initiator: u.initiator,
               api_endpoint: u.apiEndpoint,
               reasoning_effort: u.reasoningEffort || effort,
               finish_reason: u.finishReason,
-              content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
+              content_filter_triggered: [true, 1, 'true', '1'].includes(u.contentFilterTriggered) ? 1 : 0,
               token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
               agent_id: ev.agentId || d.agentId || null,
-              created_at: isoOrNull(ev.timestamp),
+              created_at: pastOrNull(isoOrNull(ev.timestamp)),
             } });
             break;
           }
@@ -288,7 +320,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
         repository: null,
         branch: s.branch || null,
         summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
-        created_at: isoOrNull(s.startTime),
+        created_at: pastOrNull(isoOrNull(s.startTime)),
       }));
       out.push(...own);
       sessions += 1;
@@ -321,14 +353,22 @@ async function loadChatSession(file) {
   let state = null;
   await readJsonl(file, (op) => {
     if (op.kind === 0) {
-      state = op.v;
+      if (op.v && typeof op.v === 'object' && !Array.isArray(op.v)) state = op.v;
       return;
     }
-    if (!state || typeof state !== 'object' || !Array.isArray(op.k) || op.k.length === 0 || op.k.length > 32) return;
+    // An edit is checked in full before it changes anything: half of a malformed one can cut off
+    // measured requests.
+    if (!state || ![1, 2, 3].includes(op.kind) || !Array.isArray(op.k) || op.k.length === 0 || op.k.length > 32) return;
     if (!op.k.every(isSafeKey)) return;
+    if (op.kind === 1 && !Object.hasOwn(op, 'v')) return;
+    // Without an index the values are appended; without values the array is only cut.
+    if (op.kind === 2 && ((op.v !== undefined && !Array.isArray(op.v)) || (op.i !== undefined && !(Number.isSafeInteger(op.i) && op.i >= 0)))) return;
     let target = state;
     for (let i = 0; i < op.k.length - 1; i++) {
-      if (target[op.k[i]] === undefined) target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
+      if (!Object.hasOwn(target, op.k[i])) {
+        if (op.kind === 3) return;
+        target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
+      }
       target = target[op.k[i]];
       if (target === null || typeof target !== 'object') return;
     }
@@ -336,10 +376,11 @@ async function loadChatSession(file) {
     if (op.kind === 1) {
       target[last] = op.v;
     } else if (op.kind === 2) {
-      if (!Array.isArray(target[last])) target[last] = [];
+      if (!Object.hasOwn(target, last) || !Array.isArray(target[last])) target[last] = [];
       const arr = target[last];
-      if (typeof op.i === 'number') arr.length = Math.min(arr.length, op.i);
-      if (Array.isArray(op.v)) arr.push(...op.v);
+      if (op.i !== undefined) arr.length = Math.min(arr.length, op.i);
+      // Not push(...op.v): a long list exceeds the engine's argument limit after the cut above.
+      for (const item of op.v || []) arr.push(item);
     } else if (op.kind === 3) {
       delete target[last];
     }
@@ -376,8 +417,9 @@ function isForkedCopy(r) {
 }
 
 /**
- * Every VS Code Chat session file with the folder of its workspace. A folder that cannot be read
- * does not cost the others their files.
+ * Every VS Code Chat session file with the folder of its workspace, journals (.jsonl) before the
+ * older snapshots (.json): mergeChats lets the first file decide. A folder that cannot be read does
+ * not cost the others their files.
  * @param {string} vscodeUserDir e.g. %APPDATA%\Code\User or ~/.config/Code/User
  * @param {(err: unknown) => void} [onUnreadable] Called once per unreadable folder.
  */
@@ -410,7 +452,110 @@ function listChatFiles(vscodeUserDir, onUnreadable = () => {}) {
   }
   const empty = path.join(vscodeUserDir, 'globalStorage', 'emptyWindowChatSessions');
   for (const f of list(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
-  return files;
+  return files.sort((a, b) => Number(b.file.endsWith('.jsonl')) - Number(a.file.endsWith('.jsonl')));
+}
+
+/** @param {unknown} v A session or request id that can identify something, or null. */
+function chatId(v) {
+  return typeof v === 'string' && v.trim() ? v : null;
+}
+
+// Only a multiplier that stands alone is one: not the end of a model name, of "-3x" or of "1.2.3x".
+const MULTIPLIER_TEXT = /(?:^|[\s•·])(\d+(?:\.\d+)?|\.\d+)[x×]\s*$/;
+
+/**
+ * The requests of one chat session file, as vscode_requests rows by a key that is the same in every
+ * file that holds the request. chat-live.js uses the same rows, so that both give the same amounts.
+ * created_at is undefined when no time is recorded and null when the recorded one is not valid.
+ * @param {any} state From loadChatSession.
+ * @param {string} file
+ * @param {string} [workspace]
+ * @returns {Array<[string, Record<string, any>]>}
+ */
+function chatRows(state, file, workspace = '') {
+  const named = chatId(state?.sessionId);
+  // Without an id of its own a chat is told apart by its path: file names repeat across workspaces.
+  // An id with control characters would be stored without them and could equal another one.
+  const session = named && clean(named) === named ? named
+    : `anonymous:${crypto.createHash('sha256').update(file.replace(/\.jsonl?$/, '')).digest('hex').slice(0, 16)}`;
+  /** @type {Map<string, number>} */
+  const repeats = new Map();
+  /** @type {Array<[string, Record<string, any>]>} */
+  const rows = [];
+  for (const r of Array.isArray(state?.requests) ? state.requests : []) {
+    if (!r || typeof r !== 'object' || isForkedCopy(r)) continue;
+    const m = r.result?.metadata || {};
+    const id = chatId(r.requestId);
+    let key = JSON.stringify([session, id ?? r.timestamp ?? null]);
+    if (!id) {
+      // Equal requests without an id are separate calls: number them.
+      const n = repeats.get(key) || 0;
+      repeats.set(key, n + 1);
+      if (n) key = JSON.stringify([session, r.timestamp ?? null, n]);
+    }
+    const details = r.result?.details || null;
+    const mult = typeof details === 'string' ? MULTIPLIER_TEXT.exec(details) : null;
+    rows.push([key, {
+      session_id: session,
+      request_id: id,
+      created_at: r.timestamp === null || r.timestamp === undefined ? undefined : isoOrNull(r.timestamp),
+      model: m.resolvedModel || r.modelId || null,
+      details,
+      multiplier: mult ? measurement(Number(mult[1])) : null,
+      prompt_tokens: tokenCount(m.promptTokens),
+      output_tokens: tokenCount(m.outputTokens),
+      tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
+      elapsed_ms: measurement(r.result?.timings?.totalElapsed) ?? measurement(r.elapsedMs),
+      agent: m.agentId || null,
+      workspace,
+      credits: chatCredits(r),
+    }]);
+  }
+  return rows;
+}
+
+/**
+ * Whether a request has usage to count. Some, failed ones among them, have a cost but no tokens.
+ * @param {Record<string, any>} row
+ */
+const isMeasured = (row) => row.prompt_tokens !== null || row.output_tokens !== null || row.credits !== null;
+
+/**
+ * One row per request from the rows of all chat files. A chat can be in several: a snapshot next to
+ * its journal, or an empty window and the folder it was moved to. The first file decides and the
+ * others fill in what it lacks. Requests without any usage are left out.
+ * @param {Array<Array<[string, Record<string, any>]>>} files From chatRows, in the order of listChatFiles.
+ * @returns {Map<string, Record<string, any>>}
+ */
+function mergeChats(files) {
+  /** @type {Map<string, Record<string, any>>} */
+  const merged = new Map();
+  for (const [key, row] of files.flat()) {
+    const first = merged.get(key);
+    if (!first) {
+      merged.set(key, { ...row });
+      continue;
+    }
+    const createdAt = first.created_at === undefined ? row.created_at : first.created_at;
+    if (!isMeasured(first)) {
+      Object.assign(first, row, { created_at: createdAt });
+      continue;
+    }
+    first.created_at = createdAt;
+    // What was charged was spent, whichever model answered in the end.
+    first.credits ??= row.credits;
+    // Everything else describes the answer of one model.
+    if (first.model !== null && row.model !== null && first.model !== row.model) continue;
+    first.prompt_tokens ??= row.prompt_tokens;
+    first.output_tokens ??= row.output_tokens;
+    first.model ??= row.model;
+    if (first.model !== row.model) continue;
+    first.elapsed_ms ??= row.elapsed_ms;
+    first.tool_rounds ??= row.tool_rounds;
+    if (first.details === null) Object.assign(first, { details: row.details, multiplier: row.multiplier });
+  }
+  for (const [key, row] of merged) if (!isMeasured(row)) merged.delete(key);
+  return merged;
 }
 
 /**
@@ -419,61 +564,19 @@ function listChatFiles(vscodeUserDir, onUnreadable = () => {}) {
  * @param {Row[]} out Rows are appended here.
  */
 async function importVscodeChat(vscodeUserDir, out) {
-  let requests = 0;
-  let sessions = 0;
   let skipped = 0;
-  // A chat moved from an empty window to a folder exists in both places.
-  /** @type {Set<string>} */
-  const seen = new Set();
+  /** @type {Array<Array<[string, Record<string, any>]>>} */
+  const files = [];
   for (const { file, workspace } of listChatFiles(vscodeUserDir, () => { skipped += 1; })) {
-    let state;
     try {
-      if (!isFile(file)) continue;
-      state = await loadChatSession(file);
+      if (isFile(file)) files.push(chatRows(await loadChatSession(file), file, workspace));
     } catch {
       skipped += 1;
-      continue;
-    }
-    const reqs = Array.isArray(state?.requests) ? state.requests : [];
-    let counted = 0;
-    for (const r of reqs) {
-      const m = r?.result?.metadata || {};
-      const credits = chatCredits(r);
-      // Some requests, failed ones among them, have a cost but no token counts.
-      if (m.promptTokens === undefined && m.outputTokens === undefined && credits === null) continue;
-      if (isForkedCopy(r)) continue;
-      const key = JSON.stringify([state.sessionId || path.basename(file), r.requestId || r.timestamp]);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      try {
-        const details = r?.result?.details || null;
-        const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
-        out.push(insert('vscode_requests', {
-          session_id: state.sessionId || path.basename(file),
-          request_id: r.requestId || null,
-          created_at: isoOrNull(r.timestamp),
-          model: m.resolvedModel || r.modelId || null,
-          details,
-          multiplier: mult ? Number(mult[1]) : null,
-          prompt_tokens: m.promptTokens ?? null,
-          output_tokens: m.outputTokens ?? null,
-          tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
-          elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
-          agent: m.agentId || null,
-          workspace,
-          credits,
-        }));
-        counted += 1;
-      } catch {
-        skipped += 1;
-      }
-    }
-    if (counted) {
-      sessions += 1;
-      requests += counted;
     }
   }
-  return { sessions, requests, skipped };
+  const rows = [...mergeChats(files).values()];
+  for (const row of rows) out.push(insert('vscode_requests', { ...row, created_at: pastOrNull(row.created_at) }));
+  return { sessions: new Set(rows.map((r) => r.session_id)).size, requests: rows.length, skipped };
 }
 
 /**
@@ -623,6 +726,8 @@ async function buildHistoryInline(opts) {
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
   removeStaleTemps(opts.outPath);
+  // After a change of the store setting this file is still about the old store until it is rebuilt.
+  rows.push(insert('meta', { key: 'cliStore', value: path.resolve(opts.dbPath) }));
   const tmp = `${opts.outPath}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     writeDatabase(tmp, rows, (refused) => {
@@ -646,4 +751,4 @@ function buildHistory(opts) {
   return db.runTask('history', { ...opts });
 }
 
-module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatCredits, isForkedCopy };
+module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatRows, mergeChats };
