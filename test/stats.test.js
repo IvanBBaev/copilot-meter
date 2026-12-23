@@ -7,6 +7,8 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const stats = require('../stats');
 const usage = require('../usage');
+const hook = require('../hook/token-alert');
+const { budgetFrom, periodStart } = require('../cli-report');
 const { query } = require('./helpers');
 
 const { billingCycle, cycleDays, computeStatus, toBudget, forecast, insights, isoWeek, calendarDaysBetween } = stats;
@@ -189,6 +191,50 @@ test('DATA-11: the hook model matches the hook\'s own BSD date arithmetic', { sk
     const c = withTZ('Europe/Sofia', () => cycleDays(Number(sd), at(y, m, d)));
     assert.deepEqual([c.day, c.length], [Number(dom), Number(dim)], row);
   }
+});
+
+/** [zone, [year, month, day, hour, minute]] around month ends, New Year, a leap day and both daylight-saving changes. */
+const TRICKY = /** @type {Array<[string, [number, number, number, number, number]]>} */ ([
+  ['Europe/Sofia', [2026, 3, 29, 2, 30]], ['Europe/Sofia', [2026, 3, 30, 0, 30]], ['Europe/Sofia', [2026, 10, 25, 3, 30]], ['Europe/Sofia', [2026, 10, 26, 23, 30]],
+  ['America/Los_Angeles', [2026, 3, 8, 1, 30]], ['Pacific/Kiritimati', [2027, 1, 1, 0, 0]],
+  ['UTC', [2028, 2, 29, 23, 59]], ['UTC', [2027, 1, 14, 23, 59]], ['UTC', [2027, 1, 15, 0, 0]],
+]);
+
+/** Runs fn for every tricky time in its zone and cycle start days 1, 15 and 28. @param {(now: Date, startDay: number, what: string) => void} fn */
+function eachTricky(fn) {
+  for (const [tz, [y, m, d, h, min]] of TRICKY) {
+    for (const startDay of [1, 15, 28]) withTZ(tz, () => fn(at(y, m, d, h, min), startDay, `${tz} ${y}-${m}-${d} ${h}:${min} start ${startDay}`));
+  }
+}
+
+test('2.8: the extension, the command line and the Node hook agree on the billing cycle', () => {
+  eachTricky((now, startDay, what) => {
+    const h = hook.periods(now, startDay);
+    const c = cycleDays(toBudget({ billingCycleStartDay: startDay }).cycleStartDay, now);
+    assert.equal(h.monthStart, c.start.toISOString().slice(0, 19), what);
+    assert.deepEqual([h.dayOfCycle, h.daysInMonth], [c.day, c.length], what);
+    assert.deepEqual(periodStart('month', budgetFrom({ TOKEN_ALERT_CYCLE_START_DAY: startDay }).cycleStartDay, now), c.start, what);
+  });
+});
+
+test('2.8: the extension and the command line agree on the forecast', () => {
+  const spend = { monthCredits: 700, dayCredits: 50, weekCredits: 300 };
+  eachTricky((now, startDay, what) => {
+    const ext = computeStatus(spend, toBudget({ ...BUDGET, billingCycleStartDay: startDay }), now);
+    assert.deepEqual(computeStatus(spend, budgetFrom({ TOKEN_ALERT_CYCLE_START_DAY: startDay }), now), { ...ext }, what);
+  });
+});
+
+// The hook still projects over calendar days (its summary()), so this fails until the hook uses the
+// working-day estimator of forecast().
+test('2.8: the Node hook agrees on the forecast', { todo: 'the hook has its own calendar-day projection' }, () => {
+  const now = at(2026, 12, 7, 9); // Monday
+  const p = hook.periods(now, 1);
+  const u = { ...p, month: 361.9, day: 0, dayCalls: 0 };
+  const cfg = { monthlyBudget: 1900, workdays: 21, hardStop: false };
+  const text = hook.Hook.prototype.summary.call(/** @type {any} */ ({ cfg, usd: () => '', sessionId: '' }), /** @type {any} */ (u));
+  const expected = computeStatus({ monthCredits: 361.9, dayCredits: 0 }, BUDGET, now).forecastCredits;
+  assert.equal(Number((/^Forecast: ~([\d,]+)/m.exec(text) || [])[1]?.replace(/,/g, '')), Math.round(expected));
 });
 
 // ---------------------------------------------------------------- daily budget (QA-15)
