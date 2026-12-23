@@ -10,7 +10,7 @@
 const fs = require('fs');
 const { computeStatus } = require('./usage');
 const { isLive } = require('./status');
-const { usd, int } = require('./format');
+const { usd, int, percent } = require('./format');
 const { parseOptions, readHookConfig, budgetFrom, budgetSummary, clip } = require('./cli-report');
 
 /** @typedef {import('./usage').Summary} Summary */
@@ -42,7 +42,7 @@ function watchLine(summary, budget, now = new Date()) {
     clock(now),
     session,
     `today ${usd(summary.dayCredits, budget)}`,
-    `month ${usd(summary.monthCredits, budget)} (${int(status.monthPct)}%)`,
+    `month ${usd(summary.monthCredits, budget)} (${percent(status.monthPct)}%)`,
     `last hour ${usd(summary.hourCredits, budget)}/h`,
   ].join('  ·  ');
 }

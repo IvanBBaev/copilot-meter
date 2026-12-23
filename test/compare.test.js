@@ -40,3 +40,10 @@ test('6.7: getComparison sums the window and the whole previous period', async (
   assert.equal(wk?.previousFull, null);
   assert.equal(await getComparison(db, 'all', '', { now }), null);
 });
+
+test('calls without a session count in the comparison but are no session', async () => {
+  const at = new Date(2026, 11, 21, 9).toISOString();
+  const db = createStore(tempDir(), { events: [{ session_id: 'a', credits: 1, created_at: at }, { session_id: ' ', credits: 2, created_at: at }] });
+  const c = await getComparison(db, 'today', '', { now: new Date(2026, 11, 22, 15, 0) });
+  assert.deepEqual(c?.previous, { credits: 3, calls: 2, sessions: 1 });
+});

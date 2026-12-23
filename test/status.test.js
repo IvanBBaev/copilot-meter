@@ -161,7 +161,7 @@ test('DATA-2: the hover shows the forecast range, or that there is not enough da
 
 test('stop lamp: armed, paused, reached, and every hook health state', () => {
   const on = cfg({ hardStopEnabled: true, hardStopDailyCredits: 100 });
-  const armed = lamps(cfg({ hardStopEnabled: true }));
+  const armed = lamps(cfg({ hardStopEnabled: true, hardStopDailyCredits: 5000 }));
   assert.equal(armed.stop.color, '');
   assert.match(armed.stop.tooltip, /armed \(Copilot CLI hook version 4\)/);
   const reached = lamps(on);
@@ -181,7 +181,7 @@ test('stop lamp: armed, paused, reached, and every hook health state', () => {
   const failing = lamps(on, { problem: { level: 'error', text: 'Could not check usage.', fix: '' } });
   assert.equal(failing.stop.command, 'copilotMeter.showDetails');
   assert.match(failing.stop.tooltip, /not enforced: Could not check usage\.$/);
-  const outdated = lamps(cfg({ hardStopEnabled: true }), { problem: { level: 'warning', text: 'Old.', fix: 'update' } });
+  const outdated = lamps(cfg({ hardStopEnabled: true, hardStopDailyCredits: 5000 }), { problem: { level: 'warning', text: 'Old.', fix: 'update' } });
   assert.equal(outdated.stop.color, 'warning');
   assert.match(outdated.stop.tooltip, /armed .*\. Warning: Old\. Click to update the hook\./);
   const unchecked = lamps(on, { hook: null, problem: s.hookProblem(null, [], '/h') });
@@ -251,4 +251,36 @@ test('explainError turns common failures into sentences and keeps only one line'
   assert.match(s.explainError('Error: database is locked'), /busy/);
   assert.equal(s.explainError(new Error('first line\nSELECT secret FROM x')), 'first line');
   assert.equal(s.explainError(''), 'Unknown error.');
+});
+
+test('a call dated in the future is not a live session', () => {
+  assert.equal(s.isLive(summary({}, { lastAt: new Date(NOW + 60000).toISOString() }), NOW), false);
+});
+
+test('budget percentages are completed per cent, and small amounts keep their fraction', () => {
+  const sum = summary({ monthCredits: 1899.9, dayCredits: 0.0004, hourCredits: 1.25 });
+  const st = computeStatus(sum, toBudget(cfg()), new Date(NOW));
+  const md = s.tooltipMarkdown(sum, st, cfg(), true);
+  assert.match(md, /\| This month \| \$19\.00 \| 1,899\.9 \| 99% of 1,900 \|/);
+  assert.match(md, /\| Today \| \$0\.00 \| 0\.0004 \|/);
+  assert.match(md, /\| Last hour \| \$0\.01 \| 1\.25 \|/);
+  assert.match(s.statusLabel(sum, st, cfg(), true), / 99 percent of/);
+});
+
+test('a session without a recorded price or context shows a dash, not zero', () => {
+  const sum = summary({}, { credits: null, contextTokens: null });
+  const st = computeStatus(sum, toBudget(cfg()), new Date(NOW));
+  const md = s.tooltipMarkdown(sum, st, cfg(), true);
+  assert.match(md, /Live session \| — \| — \| 7 calls/);
+  assert.match(md, /context — /);
+  assert.match(lamps(cfg(), { summary: sum }).live.tooltip, /Live session: — · 7 calls/);
+});
+
+test('hard stops without any limit are not called armed', () => {
+  const none = { hardStopEnabled: true, hardStopSessionCredits: 0, hardStopDailyCredits: 0, hardStopMonthlyCredits: 0, hardStopMaxEffort: false };
+  const l = lamps(cfg(none)).stop;
+  assert.equal(l.color, 'off');
+  assert.equal(l.tooltip, 'Hard stops are on, but no limit is set');
+  assert.match(lamps(cfg({ ...none, hardStopMaxEffort: true })).stop.tooltip, /armed/);
+  assert.match(lamps(cfg(none), { problem: { level: 'error', text: 'Not installed.', fix: 'install' } }).stop.tooltip, /not enforced/);
 });

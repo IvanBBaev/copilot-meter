@@ -10,6 +10,10 @@ const usdFull = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'U
 const usdWhole = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 const intFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const dec1Fmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+const dec4Fmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
+const dec9Fmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 9 });
+/** Shown for a figure nothing recorded; 0 is a measured zero. */
+const NONE = '—';
 
 /**
  * A finite number from a value read from SQLite (dynamically typed) or a setting; 0 otherwise.
@@ -31,17 +35,36 @@ function dec1(n) {
 }
 
 /**
+ * An amount in credits or a model multiplier with its fraction: 0.0004 credits are not 0.
+ * @param {unknown} n
+ */
+function credits(n) {
+  if (n === null || n === undefined) return NONE;
+  return (Math.abs(num(n)) < 1 ? dec9Fmt : dec4Fmt).format(num(n));
+}
+
+/**
+ * A percentage of a budget in completed whole per cent, as the hook counts it: 99.9 is not 100 yet.
+ * @param {unknown} p
+ */
+function percent(p) {
+  return intFmt.format(Math.floor(num(p)));
+}
+
+/**
  * @param {unknown} credits
  * @param {{ usdPerCredit?: number } & Record<string, any>} cfg
  * @param {boolean} [compact] Drop cents once the amount reaches $100.
  */
 function usd(credits, cfg, compact = false) {
+  if (credits === null || credits === undefined) return NONE;
   const value = num(credits) * num(cfg.usdPerCredit);
   return compact && value >= 100 ? usdWhole.format(value) : usdFull.format(value);
 }
 
 /** @param {unknown} n */
 function tokens(n) {
+  if (n === null || n === undefined) return NONE;
   const v = num(n);
   if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
   if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
@@ -51,7 +74,8 @@ function tokens(n) {
 
 /** @param {unknown} ms */
 function duration(ms) {
-  const v = num(ms);
+  const v = ms === null || ms === undefined ? NaN : Number(ms);
+  if (!Number.isFinite(v) || v < 0) return NONE;
   if (v < 1000) return `${intFmt.format(v)} ms`;
   if (v < 60000) return `${dec1Fmt.format(v / 1000)} s`;
   if (v < 3600000) return `${dec1Fmt.format(v / 60000)} min`;
@@ -101,4 +125,4 @@ function plainText(s, max) {
 }
 
 module.exports = {
-  plainText, num, int, dec1, usd, tokens, duration, escapeHtml, escapeMd, localTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };
+  plainText, num, int, dec1, credits, percent, usd, tokens, duration, escapeHtml, escapeMd, localTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };

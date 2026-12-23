@@ -184,7 +184,7 @@ test('2.7: the live panel counts the other live sessions', () => {
 
 test('DATA-2, DATA-4: no forecast from too few days; active hours count parallel calls once', () => {
   const d = plainDetails();
-  Object.assign(d.totals, { credits: 200, busyMs: 3600000, totalDurationMs: 4 * 3600000 });
+  Object.assign(d.totals, { credits: 200, timedCredits: 200, busyMs: 3600000, pricedBusyMs: 3600000, totalDurationMs: 4 * 3600000 });
   const m = model({ details: d });
   const html = markup(view.detailsHtml(/** @type {any} */ ({ ...m, status: { ...m.status, forecastInsufficientData: true, forecastCredits: 99900 } }), 'n'));
   assert.match(html, /not enough data for a forecast yet/);
@@ -299,4 +299,72 @@ test('2.1: VS Code Chat cost is shown apart: partial, complete, not recorded, ne
   assert.doesNotMatch(html, /tokens only|does not record cost/);
   const without = markup(view.detailsHtml(/** @type {any} */ (model({}, cfg({ showVscodeChat: false, usdPerCredit: 0.01 }))), 'n'));
   assert.doesNotMatch(without, /Recorded cost/);
+});
+
+/** The value and note of a tile. @param {string} html @param {string} label */
+const tileText = (html, label) => {
+  const m = html.match(new RegExp(`<div class="l">${label}[^]*?<div class="v">([^<]*)</div><div class="s">([^]*?)</div>`));
+  return m ? [m[1], m[2]] : null;
+};
+
+test('figures no call recorded show a dash; partial ones say how much they cover', () => {
+  const render = (/** @type {Record<string, any>} */ totals, /** @type {Record<string, any>} */ more = {}) => {
+    const d = plainDetails();
+    Object.assign(d, more);
+    d.totals = { credits: 60, calls: 30, pricedCalls: 20, prompts: 4, promptCalls: 24, sessions: 2, firstAt: '', lastAt: '', ...totals };
+    return markup(view.detailsHtml(/** @type {any} */ (model({ details: d }, cfg({ usdPerCredit: 0.01 }))), 'n'));
+  };
+  const partial = render({ promptCredits: 48, sessionCredits: 50, cacheMeasuredInput: 1000, cacheMeasuredReads: 250, cacheReadTokens: 900, inputTokens: 1000, missingMultipliers: 2, premiumRequests: 1.33 });
+  assert.deepEqual(tileText(partial, 'Cost'), ['$0.60', 'partial: 20 of 30 calls priced']);
+  assert.deepEqual(tileText(partial, 'Cost per prompt'), ['$0.12', '$0.03 per priced call']);
+  assert.deepEqual(tileText(partial, 'Cost per session'), ['$0.25', '']);
+  assert.deepEqual(tileText(partial, 'Prompts'), ['4', '6 calls per prompt']);
+  assert.deepEqual(tileText(partial, 'Cache hit rate'), ['25%', '250 of 1K input tokens']);
+  assert.deepEqual(tileText(partial, 'Premium requests'), ['1.33', 'partial: 2 without a multiplier']);
+
+  const row = { calls: 3, credits: null, tokens: null, avgContext: null };
+  const none = render({ credits: 0, pricedCalls: 0, promptCredits: null, sessionCredits: null, premiumRequests: null, avgDurationMs: null, outputTokensPerSec: null }, {
+    byInitiator: [{ ...row, initiator: 'user' }], weekday: [{ ...row, weekday: 1, days: 1 }], daily: [{ ...row, day: '2026-12-21', sessions: 1 }],
+    byModel: [{ ...row, model: 'm', multiplier: 0.33 }], topPrompts: [{ ...row, sid: 's', turn: 1, firstAt: null, lastAt: null }],
+  });
+  assert.deepEqual(tileText(none, 'Cost'), ['—', 'no cost recorded']);
+  for (const label of ['Cost per prompt', 'Cost per session', 'Cache hit rate', 'Cost per active hour', 'Latency', 'Output speed', 'Premium requests']) assert.equal(tileText(none, label)?.[0], '—', label);
+  assert.match(none, /<td>user<\/td><td class="n">3<\/td><td class="n">—<\/td><td class="n">—<\/td><td class="n">—<\/td>/);
+  assert.match(none, /<td>Monday<\/td><td class="n">1<\/td><td class="n">3<\/td><td class="n">—<\/td><td class="n">—<\/td>/);
+  assert.match(none, /<td>2026-12-21<\/td>(<td class="n">[^<]*<\/td>){4}<td class="n">—<\/td><td class="n">—<\/td>/);
+  assert.match(none, /Dec 21: — · 3 calls/, 'the chart');
+  assert.match(none, /×0\.33/);
+  assert.match(none, /<td class="n">3<\/td><td>—<\/td><td class="n">—<\/td><\/tr>/, 'a prompt without times');
+});
+
+test('past days and months use completed per cent of the budget, in the table and in the chart', () => {
+  const d = plainDetails('all');
+  d.monthly = [{ month: '2026-11', credits: 1899.9, calls: 1 }, { month: '2026-10', credits: 901.8, calls: 1 }];
+  const html = (/** @type {number} */ monthlyBudget) => markup(view.detailsHtml(/** @type {any} */ (model({ details: d }, cfg({ monthlyBudget }))), 'n')).split('Spend over time')[1].split('</main>')[0];
+  assert.doesNotMatch(html(1900), /\b100%/);
+  assert.equal((html(1900).match(/\b99%/g) || []).length, 3, 'chart, its table and the monthly table');
+  assert.equal((html(1002).match(/\b90%/g) || []).length, 3);
+});
+
+test('chat averages cover the requests that recorded the figure', () => {
+  const d = plainDetails();
+  d.vscode.totals = { requests: 10, sessions: 1, promptTokens: null, toolRounds: 6, toolRoundSamples: 4, premiumRequests: 0.33, missingMultipliers: 0 };
+  const html = markup(view.detailsHtml(/** @type {any} */ (model({ details: d })), 'n'));
+  assert.deepEqual(tileText(html, 'Tool rounds'), ['6', '1.5 per request, recorded for 4 of 10']);
+  assert.deepEqual(tileText(html, 'Prompt tokens'), ['—', 'avg — per request']);
+  assert.match(html, /<div class="v">0\.33<\/div><div class="s">sum of the model multipliers/);
+});
+
+test('the live context is flagged from the limit on, as in the tooltip', () => {
+  const s = { ...liveSummary, lastSession: { ...liveSummary.lastSession, contextTokens: 400000 } };
+  assert.match(markup(view.detailsHtml(/** @type {any} */ (model({ summary: s, details: plainDetails() }, cfg({ warnContextTokens: 400000 }))), 'n')), /context 400K tokens <span class="flag">large/);
+});
+
+test('the scale of a table is computed once, not once per row', () => {
+  let reads = 0;
+  const d = plainDetails();
+  d.topSessions = [];
+  d.byRepo = Array.from({ length: 200 }, (_, i) => ({ repo: `r${i}`, sessions: 1, calls: 1, get credits() { reads += 1; return i; } }));
+  view.detailsHtml(/** @type {any} */ (model({ details: d })), 'n');
+  assert.ok(reads <= 200 * 8, `${reads} reads for 200 rows`);
 });

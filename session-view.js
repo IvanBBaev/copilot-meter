@@ -17,7 +17,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { num, int, dec1, usd, tokens, duration, escapeHtml, localTime } = require('./format');
+const { num, int, dec1, credits, usd, tokens, duration, escapeHtml, localTime } = require('./format');
 const analytics = require('./analytics');
 
 const e = escapeHtml;
@@ -103,7 +103,7 @@ function bodyHtml(m) {
   const $ = (c) => e(usd(c, cfg));
   const total = num(s.credits);
   /** @param {unknown} c */
-  const share = (c) => (total > 0 ? `${((num(c) / total) * 100).toFixed(1)}%` : '—');
+  const share = (c) => (c != null && total > 0 ? `${((num(c) / total) * 100).toFixed(1)}%` : '—');
   const names = new Map(d.subagents.map((r) => [r.agentId, r.displayName || r.name]));
   /** @param {string|null} agentId */
   const who = (agentId) => (agentId ? (names.get(agentId) || `sub-agent ${agentId.slice(0, 8)}`) : 'main agent');
@@ -120,11 +120,13 @@ function bodyHtml(m) {
   const ev = d.events;
   const prompts = num(s.prompts);
   const c = d.cache;
-  const compCredits = d.compactions.reduce((a, x) => a + num(x.credits), 0);
+  const calls = num(s.calls);
+  const priced = num(s.pricedCalls ?? calls);
+  const compCredits = d.compactions.length && d.compactions.every((x) => x.credits == null) ? null : d.compactions.reduce((a, x) => a + num(x.credits), 0);
   const tiles = [
-    tile('Cost', $(total), `${int(total)} credits`),
+    tile('Cost', $(s.credits), priced === calls ? `${credits(total)} credits` : priced ? `partial: ${int(priced)} of ${int(calls)} calls priced` : 'no cost recorded'),
     tile('Model calls', int(s.calls), `${int(s.subCalls)} by sub-agents`),
-    tile('Prompts', int(prompts), prompts ? `${$(total / prompts)} per prompt` : ''),
+    tile('Prompts', int(prompts), prompts && priced === calls ? `${$(total / prompts)} per prompt` : ''),
     tile('Sub-agents', int(d.subagents.length), `${$(s.subCredits)} · ${share(s.subCredits)} of the cost`),
     tile('Peak context', tokens(s.maxContext), 'main agent, input tokens per call'),
     tile('Compactions', int(s.compactions), `${$(compCredits)}`),

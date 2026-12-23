@@ -8,7 +8,7 @@
  * No dependency on the `vscode` module.
  */
 
-const { runQuery, billingCycle, NANO_PER_CREDIT } = require('./usage');
+const { runQuery, billingCycle, sessionId, NANO_PER_CREDIT } = require('./usage');
 
 /** @typedef {import('./usage').Period} Period */
 
@@ -113,10 +113,10 @@ async function getComparison(dbPath, period, historyPath = '', opts = {}) {
   const rows = await runQuery(dbPath, `SELECT
       COALESCE(SUM(CASE WHEN ${inWin} THEN e.total_nano_aiu END), 0) / ${NANO_PER_CREDIT}.0 AS winCredits,
       COUNT(CASE WHEN ${inWin} THEN 1 END) AS winCalls,
-      COUNT(DISTINCT CASE WHEN ${inWin} THEN e.session_id END) AS winSessions,
+      COUNT(DISTINCT CASE WHEN ${inWin} THEN ${sessionId('e.session_id')} END) AS winSessions,
       COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO_PER_CREDIT}.0 AS fullCredits,
       COUNT(*) AS fullCalls,
-      COUNT(DISTINCT e.session_id) AS fullSessions
+      COUNT(DISTINCT ${sessionId('e.session_id')}) AS fullSessions
     FROM ev e WHERE e.created_at >= ${A} AND e.created_at < ${C}`, historyPath);
   return {
     period,

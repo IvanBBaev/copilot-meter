@@ -9,15 +9,16 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { num, int, dec1, usd, tokens, duration, escapeHtml, localTime } = require('./format');
+const { num, int, dec1, credits, percent, usd, tokens, duration, escapeHtml, localTime } = require('./format');
 const { insights, billingCycle, PERIOD_LABELS } = require('./usage');
+const { budgetPercent } = require('./stats');
 const { rowsWithChat } = require('./chat-budget');
 const { isLive, liveSessions } = require('./status');
 const { SETTINGS } = require('./settings');
 
 /** @typedef {import('./status').HookView} HookView */
 
-const CONTEXT_BUCKETS = { 0: '(unknown)', 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '> 400K' };
+const CONTEXT_BUCKETS = { 0: '(unknown)', 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '≥ 400K' };
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache_write: 'Cache write', output: 'Output' };
 // Which tables the filter box narrows; each filterable table names its kind.
@@ -88,8 +89,22 @@ function table(head, rows, filter) {
   return `<div class="tbl"${f}><table><thead><tr>${th.join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>${f ? '<p class="muted nomatch" hidden>No rows match the filter.</p>' : ''}</div>`;
 }
 
-/** @param {Array<Record<string, any>>} rows @param {string} [key] */
-const maxOf = (rows, key = 'credits') => Math.max(0, ...rows.map((r) => num(r[key])));
+/**
+ * The scale of each table's bars. One reader per render: it goes through a table once, not once per row.
+ * @returns {(rows: Array<Record<string, any>>, key?: string) => number}
+ */
+function scales() {
+  /** @type {Map<Array<Record<string, any>>, number>} */
+  const seen = new Map();
+  return (rows, key = 'credits') => {
+    let max = seen.get(rows);
+    if (max === undefined) {
+      max = rows.reduce((a, r) => Math.max(a, num(r[key])), 0);
+      seen.set(rows, max);
+    }
+    return max;
+  };
+}
 
 /**
  * @param {string} label
@@ -132,7 +147,7 @@ function headerHtml(m) {
   const { cfg } = m;
   const budget = num(cfg.monthlyBudget);
   const dayBudget = m.status ? m.status.dayBudget : budget / Math.max(1, num(cfg.workdays));
-  return `<div class="muted">Your budget: ${escapeHtml(usd(budget, cfg))} a month (${int(budget)} AI credits at ${escapeHtml(usd(1, cfg))} each) · daily budget ${escapeHtml(usd(dayBudget, cfg))}
+  return `<div class="muted">Your budget: ${escapeHtml(usd(budget, cfg))} a month (${credits(budget)} AI credits at ${escapeHtml(usd(1, cfg))} each) · daily budget ${escapeHtml(usd(dayBudget, cfg))}
     <button class="link" data-action="showSettings">Change</button></div>
   ${hookLine(m.hook)}`;
 }
@@ -427,6 +442,8 @@ function spendCharts(m) {
   const e = escapeHtml;
   const dayBudget = num(st.dayBudget);
   const budget = num(cfg.monthlyBudget);
+  /** Cost of a chart row: 0 without calls, '—' when its calls have no price. @param {Record<string, any> | undefined} r */
+  const cost = (r) => (r ? usd(r.credits, cfg) : usd(0, cfg));
   const parts = [];
   const chatNote = d.vscode.daily.some((r) => num(r.credits) > 0)
     ? `<p class="muted">${d.period === 'today' ? 'Without Local chat, whose cost is known per day only.' : 'Cost includes Local chat where VS Code recorded it; calls are Copilot CLI only.'}</p>` : '';
@@ -437,7 +454,7 @@ function spendCharts(m) {
     const points = Array.from({ length: 24 }, (_, h) => {
       const r = byHour.get(h);
       const v = r ? num(r.credits) : 0;
-      return { label: `${pad2(h)}:00`, value: v, future: h > nowHour, tip: `${pad2(h)}:00–${pad2(h)}:59: ${money(v)} · ${int(r ? r.calls : 0)} calls` };
+      return { label: `${pad2(h)}:00`, value: v, future: h > nowHour, tip: `${pad2(h)}:00–${pad2(h)}:59: ${cost(r)} · ${int(r ? r.calls : 0)} calls` };
     });
     const peak = points.reduce((a, b) => (b.value > a.value ? b : a), points[0]);
     parts.push(`<figure><figcaption>Spend by hour today</figcaption>${barChart({ id: 'ch-hour', title: 'Spend by hour today', desc: `${money(points.reduce((a, p) => a + p.value, 0))} today; the most expensive hour was ${peak.label} with ${money(peak.value)}.`, points, price, fmt })}
@@ -448,10 +465,10 @@ function spendCharts(m) {
   if (d.period === 'all') {
     const rows = rowsWithChat(d.monthly, d.vscode.daily, 'month').filter((r) => /^\d{4}-\d{2}$/.test(String(r.month))).slice(0, 60).reverse();
     if (!rows.length) return '';
-    const points = rows.map((r) => ({ label: monthLabel(String(r.month)), value: num(r.credits), tip: `${monthLabel(String(r.month))}: ${money(num(r.credits))} · ${budget > 0 ? `${int((num(r.credits) / budget) * 100)}% of the monthly budget · ` : ''}${int(r.calls)} calls` }));
+    const points = rows.map((r) => ({ label: monthLabel(String(r.month)), value: num(r.credits), tip: `${monthLabel(String(r.month))}: ${cost(r)} · ${budget > 0 && r.credits != null ? `${percent(budgetPercent(num(r.credits), budget))}% of the monthly budget · ` : ''}${int(r.calls)} calls` }));
     const over = points.filter((p) => budget > 0 && p.value > budget).length;
     parts.push(`<figure><figcaption>Spend per calendar month</figcaption>${barChart({ id: 'ch-month', title: 'Spend per calendar month', desc: `${points.length} months from ${points[0].label} to ${points[points.length - 1].label}; ${over} above the monthly budget of ${money(budget)}.`, points, ref: { value: budget, label: `Monthly budget ${money(budget)}` }, price, fmt })}
-      ${asTable('tbl-month', ['Month', '#Calls', '#Cost', '#vs budget'], points.map((p, i) => `<tr><td>${e(p.label)}</td><td class="n">${int(rows[i].calls)}</td><td class="n">${e(money(p.value))}</td><td class="n">${budget > 0 ? `${int((p.value / budget) * 100)}%` : '—'}</td></tr>`).reverse())}</figure>`);
+      ${asTable('tbl-month', ['Month', '#Calls', '#Cost', '#vs budget'], points.map((p, i) => `<tr><td>${e(p.label)}</td><td class="n">${int(rows[i].calls)}</td><td class="n">${e(cost(rows[i]))}</td><td class="n">${budget > 0 && rows[i].credits != null ? `${percent(budgetPercent(p.value, budget))}%` : '—'}</td></tr>`).reverse())}</figure>`);
     return parts.join('') + chatNote;
   }
 
@@ -462,8 +479,8 @@ function spendCharts(m) {
   const points = keys.map((k, i) => {
     const r = byDay.get(k);
     const v = r ? num(r.credits) : 0;
-    const vs = dayBudget > 0 ? ` · ${int((v / dayBudget) * 100)}% of the daily budget` : '';
-    return { label: dayLabel(k), value: v, future: i > lastIdx, tip: i > lastIdx ? `${dayLabel(k)}: not yet` : `${dayLabel(k)}: ${money(v)}${vs} · ${int(r ? r.calls : 0)} calls` };
+    const vs = dayBudget > 0 && !(r && r.credits == null) ? ` · ${percent(budgetPercent(v, budget, num(cfg.workdays)))}% of the daily budget` : '';
+    return { label: dayLabel(k), value: v, future: i > lastIdx, tip: i > lastIdx ? `${dayLabel(k)}: not yet` : `${dayLabel(k)}: ${cost(r)}${vs} · ${int(r ? r.calls : 0)} calls` };
   });
   const past = points.slice(0, lastIdx + 1);
   const total = past.reduce((a, p) => a + p.value, 0);
@@ -475,7 +492,7 @@ function spendCharts(m) {
     points, ref: { value: dayBudget, label: `Daily budget ${money(dayBudget)}` }, price, fmt,
   })}
     ${asTable('tbl-daily', ['Day', '#Calls', '#Cost', '#vs daily budget'], past.map((p, i) => ({ p, r: byDay.get(keys[i]) })).filter((x) => x.p.value > 0).reverse()
-    .map(({ p, r }) => `<tr><td>${e(p.label)}</td><td class="n">${int(r ? r.calls : 0)}</td><td class="n">${e(money(p.value))}</td><td class="n">${dayBudget > 0 ? `${int((p.value / dayBudget) * 100)}%` : '—'}</td></tr>`))}</figure>`);
+    .map(({ p, r }) => `<tr><td>${e(p.label)}</td><td class="n">${int(r ? r.calls : 0)}</td><td class="n">${e(money(p.value))}</td><td class="n">${dayBudget > 0 ? `${percent(budgetPercent(p.value, budget, num(cfg.workdays)))}%` : '—'}</td></tr>`))}</figure>`);
 
   if (d.period === 'month') {
     let run = 0;
@@ -512,7 +529,7 @@ function liveHtml(m) {
   if (!summary || !summary.lastSession || !isLive(summary, m.now ?? Date.now())) return '';
   const l = summary.lastSession;
   const e = escapeHtml;
-  const ctxWarn = num(cfg.warnContextTokens) > 0 && num(l.contextTokens) > num(cfg.warnContextTokens);
+  const ctxWarn = num(cfg.warnContextTokens) > 0 && num(l.contextTokens) >= num(cfg.warnContextTokens);
   const what = cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : e(String(l.summary || '').slice(0, 160));
   const facts = [
     `${int(l.calls)} model calls`,
@@ -548,16 +565,16 @@ function budgetHtml(m) {
   const cycle = billingCycle(num(cfg.billingCycleStartDay) || 1, now);
   const daysLeft = Math.max(1, Math.ceil((cycle.end.getTime() - now.getTime()) / 86400000));
   const over = num(status.overBudgetCredits) > 0;
-  const pct = budget > 0 ? (month / budget) * 100 : 0;
+  const pct = num(status.monthPct);
   const fill = Math.min(100, Math.max(0, pct));
   const fpos = budget > 0 ? Math.min(100, (forecast / budget) * 100) : 0;
   const ends = dayLabel(dayKey(new Date(cycle.end.getTime() - 1)));
-  const meterText = `${usd(month, cfg)} of ${usd(budget, cfg)} this billing month (${int(pct)}%) · ${forecast > 0 ? `forecast ${usd(forecast, cfg)} by ${ends}` : 'not enough data for a forecast yet'}`;
+  const meterText = `${usd(month, cfg)} of ${usd(budget, cfg)} this billing month (${percent(pct)}%) · ${forecast > 0 ? `forecast ${usd(forecast, cfg)} by ${ends}` : 'not enough data for a forecast yet'}`;
   const meter = `<div class="meter"><svg width="100%" height="16" role="img" aria-label="${e(meterText)}">
       <rect class="m-track" x="0" y="4" width="100%" height="8" rx="4"/>
       ${fill > 0 ? `<rect class="m-fill${over ? ' over' : ''}" x="0" y="4" width="${f1(fill)}%" height="8" rx="4"/>` : ''}
       ${forecast > 0 ? `<line class="m-fc" x1="${f1(fpos)}%" x2="${f1(fpos)}%" y1="0" y2="16"/>` : ''}</svg>
-    <div class="meter-l"><span><strong>${$(month)}</strong> of ${$(budget)} this billing month (${int(pct)}%)${over ? ' <span class="flag bad">over budget</span>' : ''}</span>
+    <div class="meter-l"><span><strong>${$(month)}</strong> of ${$(budget)} this billing month (${percent(pct)}%)${over ? ' <span class="flag bad">over budget</span>' : ''}</span>
       <span class="muted">${forecast > 0 ? `┊ forecast ${$(forecast)} by ${e(ends)}` : 'not enough data for a forecast yet'}</span></div></div>`;
   /** @param {string} key */
   const chatPart = (key) => {
@@ -567,11 +584,11 @@ function budgetHtml(m) {
   /** @type {'' | 'warn' | 'bad'} */
   const levelCls = status.level === 'error' ? 'bad' : status.level === 'warning' ? 'warn' : '';
   const tiles = [
-    tile('This month', $(month), `${int(month)} / ${int(budget)} credits · ${int(status.monthPct)}%${chatPart('chatMonthCredits')}`, levelCls),
-    tile('Today', $(summary.dayCredits), `${int(status.dayPct)}% of the ${$(dayBudget)} daily budget${chatPart('chatDayCredits')}`, num(status.dayPct) >= 100 ? 'warn' : ''),
+    tile('This month', $(month), `${credits(month)} / ${credits(budget)} credits · ${percent(status.monthPct)}%${chatPart('chatMonthCredits')}`, levelCls),
+    tile('Today', $(summary.dayCredits), `${percent(status.dayPct)}% of the ${$(dayBudget)} daily budget${chatPart('chatDayCredits')}`, num(status.dayPct) >= 100 ? 'warn' : ''),
     over
       ? tile('Over budget', $(status.overBudgetCredits), 'above your monthly budget', 'bad')
-      : tile('Remaining', $(budget - month), `${int(budget - month)} credits left · ${int(daysLeft)} days to go`),
+      : tile('Remaining', $(budget - month), `${credits(budget - month)} credits left · ${int(daysLeft)} days to go`),
     tile('Per day left', over ? '—' : $((budget - month) / daysLeft), over ? 'the budget is used up' : `to stay within the budget until ${e(ends)}`),
     forecast > 0
       ? tile('Forecast', $(forecast), `month end, range ${$(status.forecastLowCredits)} to ${$(status.forecastHighCredits)}`, forecast > budget ? 'warn' : '')
@@ -614,18 +631,30 @@ function dataHtml(m) {
   const t = d.totals;
   const total = num(t.credits);
   const budget = num(cfg.monthlyBudget);
-  const dayBudget = num(status.dayBudget);
+  const maxOf = scales();
+  /** Part of the budget a day or month used. @param {unknown} c @param {number} [periods] */
+  const ofBudget = (c, periods = 1) => (c == null || budget <= 0 || periods <= 0 ? '—' : `${percent(budgetPercent(num(c), budget, periods))}%`);
   /** @param {unknown} c */
   const $ = (c) => escapeHtml(usd(c, cfg));
   /** @param {unknown} c */
-  const share = (c) => (total > 0 ? `${((num(c) / total) * 100).toFixed(1)}%` : '—');
+  const share = (c) => (c != null && total > 0 ? `${((num(c) / total) * 100).toFixed(1)}%` : '—');
   const e = escapeHtml;
 
   const prompts = num(t.prompts);
   const calls = num(t.calls);
   const sessions = num(t.sessions);
-  const cacheHit = num(t.inputTokens) > 0 ? (num(t.cacheReadTokens) / num(t.inputTokens)) * 100 : 0;
-  const activeHours = num(t.busyMs) / 3600000;
+  const cacheHit = num(t.cacheMeasuredInput) > 0 ? `${dec1((num(t.cacheMeasuredReads) / num(t.cacheMeasuredInput)) * 100)}%` : '';
+  const activeHours = num(t.pricedBusyMs) / 3600000;
+  // Averages use only the calls that belong to a prompt or session and have a price.
+  const priced = num(t.pricedCalls ?? calls);
+  const costNote = priced === calls ? `${credits(total)} credits` : priced ? `partial: ${int(priced)} of ${int(calls)} calls priced` : 'no cost recorded';
+  /** @param {unknown} sum @param {number} count */
+  const average = (sum, count) => (sum != null && count > 0 ? $(num(sum) / count) : '—');
+  /** @param {Record<string, any>} r @param {string} note */
+  const premium = (r, note) => {
+    const missing = num(r.missingMultipliers);
+    return tile('Premium requests', credits(r.premiumRequests), r.premiumRequests == null ? 'no multipliers recorded' : missing ? `partial: ${int(missing)} without a multiplier` : note);
+  };
   const refsBy = Object.fromEntries(d.refs.map((r) => [String(r.refType), num(r.count)]));
   const filesBy = Object.fromEntries(d.files.map((r) => [String(r.tool), num(r.files)]));
 
@@ -651,21 +680,21 @@ function dataHtml(m) {
     const vscodeTotal = num(d.vscode.totals?.credits);
     const keyTiles = [
       ...(vscodeTotal > 0 ? [tile('Cost with Local chat', $(total + vscodeTotal), `${$(total)} Copilot CLI + ${$(vscodeTotal)} chat`)] : []),
-      tile(vscodeTotal > 0 ? 'Copilot CLI cost' : 'Cost', $(total), `${int(total)} credits${c ? `<br>${deltaHtml(total, c.previous.credits, 'before')}` : ''}`),
+      tile(vscodeTotal > 0 ? 'Copilot CLI cost' : 'Cost', calls && !priced ? '—' : $(total), `${costNote}${c ? `<br>${deltaHtml(total, c.previous.credits, 'before')}` : ''}`),
       tile('Model calls', int(calls), `${int(sessions)} sessions${c ? `<br>${deltaHtml(calls, c.previous.calls, 'before')}` : ''}`),
-      tile('Prompts', int(prompts), prompts ? `${dec1(calls / prompts)} calls per prompt` : ''),
-      tile('Cost per prompt', prompts ? $(total / prompts) : '—', calls ? `${$(total / calls)} per call` : ''),
-      tile('Cost per session', sessions ? $(total / sessions) : '—', ''),
-      tile('Cache hit rate', `${dec1(cacheHit)}%`, `${tokens(t.cacheReadTokens)} of ${tokens(t.inputTokens)} input tokens`),
+      tile('Prompts', int(prompts), prompts ? `${dec1(num(t.promptCalls ?? calls) / prompts)} calls per prompt` : ''),
+      tile('Cost per prompt', average(t.promptCredits, prompts), priced ? `${$(total / priced)} per ${priced < calls ? 'priced ' : ''}call` : ''),
+      tile('Cost per session', average(t.sessionCredits, sessions), ''),
+      tile('Cache hit rate', cacheHit || '—', cacheHit ? `${tokens(t.cacheMeasuredReads)} of ${tokens(t.cacheMeasuredInput)} input tokens` : 'not recorded'),
       tile('Avg context', tokens(t.avgContext), `p50 ${tokens(d.percentiles.contextP50)} · p95 ${tokens(d.percentiles.contextP95)} · max ${tokens(t.maxContext)}`, num(t.avgContext) >= 150000 ? 'warn' : ''),
     ].join('');
     const moreTiles = [
-      tile('Cost per active hour', activeHours > 0 ? $(total / activeHours) : '—', `${dec1(activeHours)} h with a model call running`),
+      tile('Cost per active hour', activeHours > 0 ? $(num(t.timedCredits) / activeHours) : '—', activeHours > 0 ? `${dec1(activeHours)} h with a priced model call running` : 'not recorded'),
       tile('Tokens in / out', `${tokens(t.inputTokens)} / ${tokens(t.outputTokens)}`, `${tokens(t.reasoningTokens)} reasoning · ${tokens(t.cacheWriteTokens)} cache write`),
       tile('Latency', duration(t.avgDurationMs), `p50 ${duration(d.percentiles.durationP50)} · p95 ${duration(d.percentiles.durationP95)}`),
       tile('Time to first token', duration(t.avgTtftMs), `p95 ${duration(d.percentiles.ttftP95)}`),
-      tile('Output speed', `${int(t.outputTokensPerSec)} tok/s`, 'output tokens per generating second'),
-      tile('Premium requests', int(t.premiumRequests), 'legacy-billing equivalent (prompts × multiplier)'),
+      tile('Output speed', t.outputTokensPerSec == null ? '—' : `${int(t.outputTokensPerSec)} tok/s`, 'output tokens per generating second'),
+      premium(t, 'legacy-billing equivalent (prompts × multiplier)'),
       tile('Compactions', int(t.compactions), `${int(t.contentFilterHits)} content-filter hits`),
       tile('Files', int(Object.values(filesBy).reduce((a, b) => a + b, 0)), Object.entries(filesBy).map(([k, v]) => `${int(v)} ${e(k)}`).join(' · ')),
       tile('Commits / PRs / issues', `${int(refsBy.commit)} / ${int(refsBy.pr)} / ${int(refsBy.issue)}`, 'referenced by sessions'),
@@ -675,7 +704,7 @@ function dataHtml(m) {
     /** @param {unknown} h */
     const hour = (h) => `${String(num(h)).padStart(2, '0')}:00`;
     /** @param {unknown} v */
-    const mult = (v) => (v == null ? '—' : `×${dec1(v)}`);
+    const mult = (v) => (v == null ? '—' : `×${credits(v)}`);
     const hidden = !!cfg.hidePrompts;
     /** A name cell that filters the tables by its value. @param {unknown} v @param {string} scope */
     const pick = (v, scope) => `<td><button class="link" data-set-filter="${e(v)}" data-scope="${scope}" title="Show only rows that contain this">${e(v)}</button></td>`;
@@ -696,7 +725,7 @@ function dataHtml(m) {
       ['Most expensive sessions', table(['Session', 'Folder', '#Prompts', '#Calls', '#Files', '#Max context', 'Effort', '#Cost', 'Last call'],
         d.topSessions.map((r) => `<tr><td class="wrap" title="${e(r.id)}">${hidden ? '<span class="muted">(hidden)</span>' : e(String(r.summary || r.id || '').slice(0, 110))}</td><td>${e(path.basename(String(r.cwd || '')))}</td><td class="n">${int(r.prompts)}</td><td class="n">${int(r.calls)}</td><td class="n">${int(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${e(r.effort || '—')}</td><td class="n">${$(r.credits)}</td><td>${e(localTime(r.lastAt))}</td></tr>`), 'session')],
       ['Most expensive prompts', table(['Prompt', 'Folder', '#Calls', 'Ran for', '#Cost'],
-        d.topPrompts.map((r) => `<tr><td class="wrap" title="${e(`${r.sid} · turn ${int(r.turn)}`)}">${hidden ? `<span class="muted">(hidden · turn ${int(r.turn)})</span>` : e(r.prompt || `(turn ${int(r.turn)})`)}</td><td>${e(path.basename(String(r.cwd || '')))}</td><td class="n">${int(r.calls)}</td><td>${duration(new Date(String(r.lastAt)).getTime() - new Date(String(r.firstAt)).getTime())}</td><td class="n">${$(r.credits)}</td></tr>`), 'prompt')],
+        d.topPrompts.map((r) => `<tr><td class="wrap" title="${e(`${r.sid} · turn ${int(r.turn)}`)}">${hidden ? `<span class="muted">(hidden · turn ${int(r.turn)})</span>` : e(r.prompt || `(turn ${int(r.turn)})`)}</td><td>${e(path.basename(String(r.cwd || '')))}</td><td class="n">${int(r.calls)}</td><td>${duration(Date.parse(String(r.lastAt)) - Date.parse(String(r.firstAt)))}</td><td class="n">${$(r.credits)}</td></tr>`), 'prompt')],
     ];
     const more = [
       ['Context size per call', table(['Context', '#Calls', '#Avg cost per call', '#Cost', '#Share', ''],
@@ -706,13 +735,13 @@ function dataHtml(m) {
       ['Hour of day', table(['Hour', '#Calls', '#Cost', ''],
         d.hourly.map((r) => `<tr><td>${hour(r.hour)}</td><td class="n">${int(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.hourly), `${hour(r.hour)} · ${usd(r.credits, cfg)}`)}</tr>`))],
       ['Day of week', table(['Day', '#Days', '#Calls', '#Cost', '#Avg per day', ''],
-        d.weekday.map((r) => `<tr><td>${WEEKDAYS[num(r.weekday)] || '—'}</td><td class="n">${int(r.days)}</td><td class="n">${int(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${$(num(r.credits) / Math.max(1, num(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
+        d.weekday.map((r) => `<tr><td>${WEEKDAYS[num(r.weekday)] || '—'}</td><td class="n">${int(r.days)}</td><td class="n">${int(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${average(r.credits, Math.max(1, num(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
       ['Daily', table(['Day', '#Sessions', '#Calls', '#Input', '#Output', '#Cost', '#vs daily budget', ''],
-        d.daily.map((r) => `<tr><td>${e(r.day)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${dayBudget > 0 ? `${int((num(r.credits) / dayBudget) * 100)}%` : '—'}</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`), 'day')],
+        d.daily.map((r) => `<tr><td>${e(r.day)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${ofBudget(r.credits, num(cfg.workdays))}</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`), 'day')],
       ['Weekly', table(['Week', 'From', '#Calls', '#Cost', ''],
         d.weekly.map((r) => `<tr><td>${e(r.week)}</td><td>${e(r.fromDay)}</td><td class="n">${int(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.weekly), usd(r.credits, cfg))}</tr>`))],
       ['Monthly', table(['Month', '#Active days', '#Sessions', '#Calls', '#Input', '#Cost', '#vs budget', ''],
-        d.monthly.map((r) => `<tr><td>${e(r.month)}</td><td class="n">${int(r.activeDays)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${budget > 0 ? `${int((num(r.credits) / budget) * 100)}%` : '—'}</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
+        d.monthly.map((r) => `<tr><td>${e(r.month)}</td><td class="n">${int(r.activeDays)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${ofBudget(r.credits)}</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
     ];
     /** @param {string[][]} list */
     const render = (list) => list.map(([h, body]) => `<section><h2>${e(h)}</h2>${body}</section>`).join('');
@@ -741,6 +770,7 @@ function dataHtml(m) {
   // the breakdowns by model, repository and so on stay Copilot CLI only.
   const v = d.vscode;
   const vt = v.totals || {};
+  const toolSamples = num(vt.toolRoundSamples ?? vt.requests);
   const chatTotal = chatCost(vt, cfg);
   const chatCostSub = num(vt.requestsWithCost) === 0
     ? 'VS Code recorded no cost for these requests'
@@ -757,13 +787,13 @@ function dataHtml(m) {
         ${tile('Recorded cost', chatTotal.cost, chatCostSub)}
         ${tile('Prompt tokens', tokens(vt.promptTokens), `avg ${tokens(vt.avgPrompt)} per request`)}
         ${tile('Output tokens', tokens(vt.outputTokens), '')}
-        ${tile('Tool rounds', int(vt.toolRounds), `${dec1(num(vt.toolRounds) / Math.max(1, num(vt.requests)))} per request`)}
-        ${tile('Premium requests', dec1(vt.premiumRequests), 'sum of the model multipliers shown per request')}
+        ${tile('Tool rounds', vt.toolRounds == null ? '—' : int(vt.toolRounds), toolSamples ? `${dec1(num(vt.toolRounds) / toolSamples)} per request${toolSamples < num(vt.requests) ? `, recorded for ${int(toolSamples)} of ${int(vt.requests)}` : ''}` : 'not recorded')}
+        ${premium(vt, 'sum of the model multipliers shown per request')}
         ${tile('Avg response time', duration(vt.avgElapsedMs), `${e(localTime(vt.firstAt))} – ${e(localTime(vt.lastAt))}`)}
       </div>
       <div class="grid2">
         <section><h2>Local chat by model</h2>${table(['Model', '#Requests', '#Multiplier', '#Prompt tokens', '#Output', '#Recorded cost', ''],
-          v.byModel.map((r) => `<tr><td>${e(r.model)}</td><td class="n">${int(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${dec1(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byModel, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'model')}</section>
+          v.byModel.map((r) => `<tr><td>${e(r.model)}</td><td class="n">${int(r.requests)}</td><td class="n">${r.multiplier == null ? '—' : `×${credits(r.multiplier)}`}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byModel, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'model')}</section>
         <section><h2>Local chat by workspace</h2>${table(['Workspace', '#Sessions', '#Requests', '#Prompt tokens', '#Recorded cost', ''],
           v.byWorkspace.map((r) => `<tr data-match="${e(r.workspace)}"><td>${e(path.basename(String(r.workspace || '')) || r.workspace)}</td><td class="n">${int(r.sessions)}</td><td class="n">${int(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td>${chatCell(r)}${bar(r.promptTokens, maxOf(v.byWorkspace, 'promptTokens'), `${tokens(r.promptTokens)} prompt tokens`)}</tr>`), 'repo')}</section>
         <section><h2>Local chat by day</h2>${table(['Day', '#Requests', '#Prompt tokens', '#Output', '#Recorded cost', ''],

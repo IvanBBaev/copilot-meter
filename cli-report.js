@@ -8,9 +8,10 @@
  */
 
 const fs = require('fs');
-const { getSummary, computeStatus, billingCycle, runQuery, NANO_PER_CREDIT } = require('./usage');
+const { getSummary, computeStatus, billingCycle, runQuery, utcTime, untilExpr, sessionId, NANO_PER_CREDIT } = require('./usage');
 const { withChat, chatFromConfig } = require('./chat-budget');
-const { num, int, usd } = require('./format');
+const { budgetPercent } = require('./stats');
+const { num, int, credits, percent, usd } = require('./format');
 
 /** @typedef {import('./usage').Summary} Summary */
 
@@ -182,7 +183,7 @@ function sqlTime(d) {
  * @property {string} key
  * @property {number} calls
  * @property {number} sessions
- * @property {number} credits
+ * @property {number | null} credits null when none of the calls has a recorded price.
  * @property {number} share Percent of the period's credits.
  * @property {string} firstAt
  * @property {string} lastAt
@@ -197,7 +198,7 @@ function sqlTime(d) {
  * @property {string | null} since The --since date, ISO 8601 (null = not given).
  * @property {string | null} from Start of the report, ISO 8601 (null = all time).
  * @property {string} to
- * @property {{ calls: number, sessions: number, credits: number }} totals
+ * @property {{ calls: number, sessions: number, credits: number | null, pricedCalls: number }} totals
  * @property {ReportRow[]} rows
  */
 
@@ -213,7 +214,9 @@ async function periodReport(db, req, budget, now = new Date()) {
   // usage.js checks the store's tables on every open, so sessions exists here.
   const starts = [periodStart(req.period, budget.cycleStartDay, now), req.since].filter((d) => d !== null);
   const from = starts.length ? new Date(Math.max(...starts.map((d) => /** @type {Date} */ (d).getTime()))) : null;
-  const where = from ? `WHERE e.created_at >= '${sqlTime(from)}'` : '';
+  const at = utcTime('e.created_at');
+  const sid = sessionId('e.session_id');
+  const where = from ? `WHERE ${at} >= '${sqlTime(from)}' AND ${at} <= ${untilExpr(now)}` : '';
   const join = 'LEFT JOIN sessions s ON s.id = e.session_id';
   const cwdFallback = req.verbose ? 's.cwd, ' : '';
 
@@ -221,21 +224,21 @@ async function periodReport(db, req, budget, now = new Date()) {
   const keys = {
     model: `COALESCE(NULLIF(e.model, ''), '(unknown)')`,
     effort: `COALESCE(NULLIF(e.reasoning_effort, ''), '(none)')`,
-    day: `date(e.created_at, 'localtime')`,
-    session: 'e.session_id',
+    day: `COALESCE(date(${at}, 'localtime'), '(no date)')`,
+    session: `COALESCE(${sid}, '(no session)')`,
     repo: `COALESCE(NULLIF(s.repository, ''), ${cwdFallback}'(no repository)')`,
   };
   const extra = req.by === 'session' && req.verbose ? ', MAX(s.summary) AS summary, MAX(s.cwd) AS cwd' : '';
   const order = req.by === 'day' ? 'key' : 'credits DESC, key';
 
   const [rows, totals] = await Promise.all([
-    runQuery(db, `SELECT ${keys[req.by]} AS key, COUNT(*) AS calls, COUNT(DISTINCT e.session_id) AS sessions,
-        COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO_PER_CREDIT}.0 AS credits,
-        MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt${extra}
+    runQuery(db, `SELECT ${keys[req.by]} AS key, COUNT(*) AS calls, COUNT(DISTINCT ${sid}) AS sessions,
+        SUM(e.total_nano_aiu) / ${NANO_PER_CREDIT}.0 AS credits,
+        MIN(${at}) AS firstAt, MAX(${at}) AS lastAt${extra}
       FROM assistant_usage_events e ${req.by === 'repo' || extra ? join : ''} ${where}
       GROUP BY key ORDER BY ${order}`),
-    runQuery(db, `SELECT COUNT(*) AS calls, COUNT(DISTINCT e.session_id) AS sessions,
-        COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO_PER_CREDIT}.0 AS credits
+    runQuery(db, `SELECT COUNT(*) AS calls, COUNT(DISTINCT ${sid}) AS sessions,
+        SUM(e.total_nano_aiu) / ${NANO_PER_CREDIT}.0 AS credits, COUNT(e.total_nano_aiu) AS pricedCalls
       FROM assistant_usage_events e ${where}`),
   ]);
   const t = totals[0] || {};
@@ -246,14 +249,14 @@ async function periodReport(db, req, budget, now = new Date()) {
     since: req.since ? req.since.toISOString() : null,
     from: from ? from.toISOString() : null,
     to: now.toISOString(),
-    totals: { calls: num(t.calls), sessions: num(t.sessions), credits: total },
+    totals: { calls: num(t.calls), sessions: num(t.sessions), credits: num(t.calls) && !num(t.pricedCalls) ? null : total, pricedCalls: num(t.pricedCalls) },
     rows: rows.map((r) => {
       /** @type {ReportRow} */
       const row = {
         key: String(r.key ?? ''),
         calls: num(r.calls),
         sessions: num(r.sessions),
-        credits: num(r.credits),
+        credits: r.credits == null ? null : num(r.credits),
         share: total > 0 ? (num(r.credits) / total) * 100 : 0,
         firstAt: String(r.firstAt ?? ''),
         lastAt: String(r.lastAt ?? ''),
@@ -338,7 +341,7 @@ function formatPeriodReport(r, budget, verbose) {
   }
   const rows = r.rows.map((row) => {
     const cells = [
-      clip(row.key, 48), usd(row.credits, budget), int(row.credits), `${Math.round(row.share)}%`, int(row.calls),
+      clip(row.key, 48), usd(row.credits, budget), credits(row.credits), row.credits === null ? '—' : `${Math.round(row.share)}%`, int(row.calls),
       session ? shortTime(row.lastAt) : int(row.sessions),
     ];
     if (session && verbose) cells.push(clip(row.summary || '', 60));
@@ -347,9 +350,10 @@ function formatPeriodReport(r, budget, verbose) {
   out.push(table(headers, rows, align));
   out.push('');
   const t = r.totals;
-  let total = `Total ${usd(t.credits, budget)} · ${int(t.credits)} credits · ${int(t.calls)} calls · ${int(t.sessions)} sessions`;
+  let total = `Total ${usd(t.credits, budget)} · ${credits(t.credits)} credits · ${int(t.calls)} calls · ${int(t.sessions)} sessions`;
+  if (t.pricedCalls < t.calls) total += ` · ${int(t.calls - t.pricedCalls)} calls without a recorded cost`;
   if (r.period === 'month' && !r.since && budget.monthlyBudget > 0) {
-    total += ` · ${int((t.credits / budget.monthlyBudget) * 100)}% of the ${int(budget.monthlyBudget)}-credit monthly budget`;
+    total += ` · ${percent(budgetPercent(num(t.credits), budget.monthlyBudget))}% of the ${credits(budget.monthlyBudget)}-credit monthly budget`;
   }
   out.push(total);
   return out.join('\n');
@@ -366,10 +370,10 @@ function formatSummary(summary, budget, now = new Date()) {
   const status = computeStatus(summary, budget, now);
   const u = (/** @type {number} */ c) => usd(c, budget).padStart(12);
   const lines = [
-    `Last hour   ${u(summary.hourCredits)}  ${int(summary.hourCredits)} credits`,
-    `Today       ${u(summary.dayCredits)}  ${int(summary.dayCredits)} credits · ${int(status.dayPct)}% of the ${int(status.dayBudget)}-credit daily budget`,
-    `Last 7 days ${u(summary.weekCredits)}  ${int(summary.weekCredits)} credits`,
-    `This month  ${u(summary.monthCredits)}  ${int(summary.monthCredits)} / ${int(budget.monthlyBudget)} credits · ${int(status.monthPct)}%`,
+    `Last hour   ${u(summary.hourCredits)}  ${credits(summary.hourCredits)} credits`,
+    `Today       ${u(summary.dayCredits)}  ${credits(summary.dayCredits)} credits · ${percent(status.dayPct)}% of the ${credits(status.dayBudget)}-credit daily budget`,
+    `Last 7 days ${u(summary.weekCredits)}  ${credits(summary.weekCredits)} credits`,
+    `This month  ${u(summary.monthCredits)}  ${credits(summary.monthCredits)} / ${credits(budget.monthlyBudget)} credits · ${percent(status.monthPct)}%`,
     status.forecastInsufficientData
       ? `Forecast    ${'-'.padStart(12)}  not enough data yet`
       : `Forecast    ${u(status.forecastCredits)}  at the current pace, range ${usd(status.forecastLowCredits, budget)} to ${usd(status.forecastHighCredits, budget)}`,
@@ -467,8 +471,9 @@ async function runReport(args, ctx) {
   if (detailed) {
     const r = await periodReport(ctx.db, request, budget);
     if (json) {
-      const rows = r.rows.map((row) => ({ ...row, usd: row.credits * budget.usdPerCredit }));
-      out(JSON.stringify({ budget, ...r, totals: { ...r.totals, usd: r.totals.credits * budget.usdPerCredit }, rows }, null, 2));
+      const dollars = (/** @type {number | null} */ c) => (c === null ? null : c * budget.usdPerCredit);
+      const rows = r.rows.map((row) => ({ ...row, usd: dollars(row.credits) }));
+      out(JSON.stringify({ budget, ...r, totals: { ...r.totals, usd: dollars(r.totals.credits) }, rows }, null, 2));
     } else {
       out(formatPeriodReport(r, budget, request.verbose));
     }
