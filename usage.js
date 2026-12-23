@@ -177,13 +177,13 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
         COALESCE(SUM(CASE WHEN e.created_at >= b.m THEN 1 END), 0) AS monthCalls,
         COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 END), 0) AS dayCalls
       FROM ev e, b
-      WHERE e.created_at >= min(b.m, b.w)`,
+      WHERE e.created_at >= min(b.m, b.w) AND julianday(e.created_at) <= julianday('now')`,
       historyPath
     ),
     runQuery(
       dbPath,
       `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
-                  FROM assistant_usage_events ORDER BY julianday(created_at) DESC, id DESC LIMIT 1)
+                  FROM assistant_usage_events WHERE julianday(created_at) <= julianday('now') ORDER BY julianday(created_at) DESC, id DESC LIMIT 1)
       SELECT l.session_id AS id, l.created_at AS lastAt, s.summary AS summary, s.cwd AS cwd,
         (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id) ${CR} AS credits,
         (SELECT COUNT(*) FROM ev WHERE session_id = l.session_id) AS calls,
@@ -240,10 +240,15 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const P = `p AS (SELECT ${sinceExpr(period, opts.cycleStartDay)} AS s)`;
   const TOP = Math.min(200, Math.max(1, Math.floor(Number(opts.topN) || 15)));
   // Lifetime spending includes undated calls. Time charts only use dated measurements.
-  const callFilter = period === 'all' ? '1' : 'e.created_at >= p.s';
-  const promptFilter = period === 'all' ? '1' : "replace(t.timestamp, ' ', 'T') >= p.s";
+  /** @param {string} column */
+  const inPeriod = (column) => `julianday(${column}) BETWEEN julianday(p.s) AND julianday('now')`;
+  const datedFilter = period === 'all' ? "julianday(e.created_at) <= julianday('now')" : inPeriod('e.created_at');
+  const callFilter = period === 'all' ? '1' : datedFilter;
+  const promptFilter = period === 'all' ? '1' : inPeriod('t.timestamp');
+  const fileFilter = period === 'all' ? 'f.first_seen_at IS NOT NULL' : inPeriod('f.first_seen_at');
+  const refFilter = period === 'all' ? 'r.created_at IS NOT NULL' : inPeriod('r.created_at');
   const E = `ev e, p WHERE ${callFilter}`;
-  const datedCalls = 'ev e, p WHERE e.created_at >= p.s';
+  const datedCalls = `ev e, p WHERE ${datedFilter}`;
   // Both sums must describe the same calls. Use full duration when first-token timing is absent.
   const generationMs = '(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0))';
   const timedOutput = `FILTER (WHERE e.output_tokens >= 0 AND COALESCE(e.time_to_first_token_ms, 0) >= 0 AND ${generationMs} > 0)`;
@@ -326,8 +331,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> ''
           AND ${promptFilter}) AS prompts,
         (SELECT COUNT(*) FROM session_files f WHERE f.session_id = top.id
-          AND replace(f.first_seen_at, ' ', 'T') >= p.s) AS files,
-        (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id ORDER BY julianday(x.created_at) DESC, x.event_id DESC LIMIT 1) AS effort
+          AND ${fileFilter}) AS files,
+        (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id AND julianday(x.created_at) <= julianday('now') ORDER BY julianday(x.created_at) DESC, x.event_id DESC LIMIT 1) AS effort
       FROM top CROSS JOIN p LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`),
     q(`WITH ${P}, top AS (
         SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
@@ -356,9 +361,9 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         MIN(day) AS fromDay, COUNT(*) AS calls, SUM(cost) ${CR} AS credits
       FROM weeks GROUP BY week ORDER BY week DESC LIMIT 520`),
     q(`WITH ${P} SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
-      FROM session_files f, p WHERE replace(f.first_seen_at, ' ', 'T') >= p.s GROUP BY tool ORDER BY files DESC`),
+      FROM session_files f, p WHERE ${fileFilter} GROUP BY tool ORDER BY files DESC`),
     q(`WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count
-      FROM session_refs r, p WHERE replace(r.created_at, ' ', 'T') >= p.s GROUP BY refType ORDER BY count DESC`),
+      FROM session_refs r, p WHERE ${refFilter} GROUP BY refType ORDER BY count DESC`),
     q(`WITH ${P} SELECT COUNT(*) AS prompts
       FROM trn t, p WHERE ${promptFilter} AND t.user_message <> ''`),
     q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls,

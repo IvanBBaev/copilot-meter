@@ -261,15 +261,15 @@ test('Monday-based weeks stay together across both ISO year boundaries', async (
   await f.rebuild();
   f.createStore();
   execFileSync('sqlite3', [f.dbPath], { input: `
-    WITH dates(day) AS (VALUES ('2024-12-30'), ('2025-01-01'), ('2026-12-31'), ('2027-01-03'), ('2027-01-04'))
+    WITH dates(day) AS (VALUES ('2018-12-31'), ('2019-01-01'), ('2020-12-31'), ('2021-01-03'), ('2021-01-04'))
     INSERT INTO assistant_usage_events (session_id, created_at, total_nano_aiu)
     SELECT 'sample', strftime('%Y-%m-%dT%H:%M:%SZ', day || ' 12:00:00', 'utc'), 500000000 FROM dates;
   ` });
   const { weekly } = await getDetails(f.dbPath, 'all', f.outPath);
   assert.deepEqual(weekly, [
-    { week: '2027-W01', fromDay: '2027-01-04', calls: 1, credits: 0.5 },
-    { week: '2026-W53', fromDay: '2026-12-31', calls: 2, credits: 1 },
-    { week: '2025-W01', fromDay: '2024-12-30', calls: 2, credits: 1 },
+    { week: '2021-W01', fromDay: '2021-01-04', calls: 1, credits: 0.5 },
+    { week: '2020-W53', fromDay: '2020-12-31', calls: 2, credits: 1 },
+    { week: '2019-W01', fromDay: '2018-12-31', calls: 2, credits: 1 },
   ]);
 });
 
@@ -313,4 +313,29 @@ test('invalid chat timings do not skew average response time or drop measured re
   const { totals } = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
   assert.equal(totals.requests, 4);
   assert.equal(totals.avgElapsedMs, 11);
+});
+
+test('future live-store rows cannot inflate current periods or hide a recent session', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu) VALUES
+      (1, 'recent', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1000000000),
+      (2, 'future', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+1 day'), 5000000000);
+    INSERT INTO turns SELECT session_id, 0, 'prompt', created_at FROM assistant_usage_events;
+    INSERT INTO session_files SELECT session_id, 'edit', created_at FROM assistant_usage_events;
+    INSERT INTO session_refs SELECT 'issue', created_at FROM assistant_usage_events;
+  ` });
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  assert.equal(summary.hourCredits, 1);
+  assert.equal(summary.lastSession?.id, 'recent');
+  const current = await getDetails(f.dbPath, 'week', f.outPath);
+  assert.equal(current.totals.credits, 1);
+  assert.equal(current.totals.prompts, 1);
+  assert.equal(current.files[0].files, 1);
+  assert.equal(current.refs[0].count, 1);
+  const lifetime = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(lifetime.totals.credits, 6);
+  assert.equal(lifetime.daily.length, 1);
 });

@@ -141,3 +141,11 @@ test('a continuation for all sessions is scoped to the configured cycle', option
   fs.writeFileSync(config, 'TOKEN_ALERT_CYCLE_START_DAY=3\n');
   assert.equal(JSON.parse(hook.checkStop('MONTH')).permissionDecision, 'deny');
 });
+
+test('a future CLI call cannot trigger a premature monthly hard stop', options, (t) => {
+  const hook = fixture(t, 500000000, '1', '1');
+  execFileSync('sqlite3', [hook.dbPath, `
+    INSERT INTO assistant_usage_events VALUES (2, 'other', datetime('now', '+2 days'), 1000000000, 'low');
+  `]);
+  assert.equal(hook.checkStop('MONTH'), '');
+});
