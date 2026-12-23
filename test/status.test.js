@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { defaultValues } = require('../settings-migration');
 const { computeStatus, toBudget } = require('../usage');
+const { untilTime } = require('../format');
 const s = require('../status');
 const { noOverrides } = require('../hook-state');
 
@@ -172,6 +173,9 @@ test('stop lamp: armed, paused, reached, and every hook health state', () => {
   assert.equal(paused.stop.color, 'warning');
   assert.equal(paused.stop.icon, 'debug-pause', 'paused differs by shape, not only colour');
   assert.match(paused.stop.tooltip, /paused until/);
+  const noon = new Date(2026, 8, 15, 12).getTime();
+  assert.equal(untilTime(noon / 1000 + 60, noon), new Date(noon + 60_000).toLocaleTimeString());
+  assert.equal(untilTime(noon / 1000 + 86400, noon), new Date(noon + 86400_000).toLocaleString(), 'another day is named');
 
   const missing = lamps(on, { problem: { level: 'error', text: 'Not installed.', fix: 'install' } });
   assert.equal(missing.stop.color, 'error');

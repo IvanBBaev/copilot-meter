@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 'use strict';
 
@@ -118,16 +119,19 @@ function readHookConfig(file) {
  */
 
 /**
- * The budget shared with the hook, from config.env values, with the hook's defaults.
+ * The budget shared with the hook: config.env, then the environment, then the hook's defaults.
  * @param {Record<string, number>} values
+ * @param {NodeJS.ProcessEnv} [env]
  * @returns {CliBudget}
  */
-function budgetFrom(values) {
-  const day = Math.floor(values.TOKEN_ALERT_CYCLE_START_DAY || 1);
+function budgetFrom(values, env = process.env) {
+  /** @param {string} name @param {number} fallback */
+  const get = (name, fallback) => values[name] ?? (/^[0-9]+(\.[0-9]+)?$/.test(env[name] || '') ? Number(env[name]) : fallback);
+  const day = Math.floor(get('TOKEN_ALERT_CYCLE_START_DAY', 1));
   return {
-    monthlyBudget: values.TOKEN_ALERT_MONTHLY_BUDGET || 1900,
-    usdPerCredit: values.TOKEN_ALERT_USD_PER_CREDIT ?? 0.01,
-    workdays: values.TOKEN_ALERT_WORKDAYS || 21,
+    monthlyBudget: get('TOKEN_ALERT_MONTHLY_BUDGET', 1900) || 1900,
+    usdPerCredit: get('TOKEN_ALERT_USD_PER_CREDIT', 0.01),
+    workdays: Math.min(31, Math.floor(get('TOKEN_ALERT_WORKDAYS', 21)) || 21),
     cycleStartDay: Math.min(28, Math.max(1, day)),
   };
 }

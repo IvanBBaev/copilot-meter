@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 'use strict';
 
@@ -101,8 +102,9 @@ function chatInFile(file) {
  * takes system notifications and dialogs as on (HS-5).
  * @param {string} file
  * @param {Record<string, any>} cfg
+ * @param {number} pausedUntil The pause set in VS Code, epoch seconds.
  */
-function hookConfigNeedsRepair(file, cfg) {
+function hookConfigNeedsRepair(file, cfg, pausedUntil) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
@@ -114,6 +116,8 @@ function hookConfigNeedsRepair(file, cfg) {
   const isOn = (/** @type {string} */ name) => new RegExp(`^TOKEN_ALERT_${name}=1$`, 'm').test(text);
   if (!isOn('HARD_STOP') || (!cfg.hardStopAskToContinue && isOn('HARD_STOP_ASK'))
     || (cfg.hardStopFailClosed && !isOn('HARD_STOP_FAIL_CLOSED')) || (cfg.hardStopMaxEffort && !isOn('HARD_STOP_MAX_EFFORT'))) return true;
+  const pause = /^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=([0-9]+)$/m.exec(text);
+  if (pause && Number(pause[1]) > Math.max(pausedUntil, Date.now() / 1000)) return true;
   return [['SESSION', cfg.hardStopSessionCredits], ['DAY', cfg.hardStopDailyCredits], ['MONTH', cfg.hardStopMonthlyCredits]].some(([name, limit]) => {
     const m = new RegExp(`^TOKEN_ALERT_HARD_STOP_${name}=([0-9.]+)$`, 'm').exec(text);
     const inFile = m ? Number(m[1]) : 0;
@@ -276,12 +280,13 @@ function activate(context) {
     try {
       // Re-read: this window may not have seen the latest settings change yet.
       const current = periodic ? readConfig(copied()) : cfg;
-      if (periodic && !hookConfigNeedsRepair(lifecycle.hookPaths(home).config, current)) return;
+      if (periodic && !hookConfigNeedsRepair(lifecycle.hookPaths(home).config, current, pausedUntil())) return;
       // Before the first refresh the chat values are not known: keep the ones in the file.
       // With the import off they do not count, whatever an earlier start of VS Code left there.
       const known = !current.importHistory ? { month: 0, day: 0, date: dateNumber(new Date()) } : chat.date ? chat : chatInFile(lifecycle.hookPaths(home).config);
       const text = lifecycle.hookConfigText(current, pausedUntil(), known);
-      lifecycle.writeHookConfigFile(home, text);
+      const wrote = lifecycle.writeHookConfigFile(home, text);
+      if (periodic && wrote === 'written') log.warn('config.env was missing or allowed more than the settings, for example after an edit by another program. It now matches the settings again.');
     } catch (err) {
       logError('Could not write the hook config', err);
     }

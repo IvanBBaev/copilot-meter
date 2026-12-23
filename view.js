@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 'use strict';
 
@@ -9,7 +10,7 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { num, int, dec1, credits, percent, usd, tokens, duration, escapeHtml, localTime } = require('./format');
+const { num, int, dec1, credits, percent, usd, tokens, duration, escapeHtml, localTime, untilTime } = require('./format');
 const { insights, billingCycle, PERIOD_LABELS } = require('./usage');
 const { budgetPercent } = require('./stats');
 const { rowsWithChat } = require('./chat-budget');
@@ -155,7 +156,7 @@ function headerHtml(m) {
 /** @param {number} pausedUntil @param {number} now Epoch ms. */
 function pauseHtml(pausedUntil, now) {
   return num(pausedUntil) * 1000 > now
-    ? `Hard stops are paused until ${escapeHtml(new Date(num(pausedUntil) * 1000).toLocaleTimeString())}. <button data-pause="0">Resume now</button>`
+    ? `Hard stops are paused until ${escapeHtml(untilTime(num(pausedUntil)))}. <button data-pause="0">Resume now</button>`
     : 'Pause hard stops for <button data-pause="60">1 hour</button> <button data-pause="240">4 hours</button> <button data-pause="1440">24 hours</button>';
 }
 
@@ -194,7 +195,7 @@ function settingsHtml(m) {
     } else if (def.type === 'enum') {
       input = `<select id="${id}" data-key="${key}" data-type="enum">${(def.options || []).map((o) => `<option value="${escapeHtml(o.value)}" ${o.value === value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}</select>`;
     } else if (def.type === 'number') {
-      input = `<input type="number" id="${id}" data-key="${key}" data-type="number" value="${escapeHtml(value)}" ${def.min !== undefined ? `min="${num(def.min)}"` : ''} ${def.max !== undefined ? `max="${num(def.max)}"` : ''} step="any" data-step="${num(def.step ?? 1)}">`;
+      input = `<input type="number" id="${id}" data-key="${key}" data-type="number" required value="${escapeHtml(value)}" ${def.min !== undefined ? `min="${num(def.min)}"` : ''} ${def.max !== undefined ? `max="${num(def.max)}"` : ''} step="any" data-step="${num(def.step ?? 1)}">`;
     } else {
       input = `<input type="text" id="${id}" data-key="${key}" data-type="string" value="${escapeHtml(value)}" placeholder="default">`;
     }
@@ -1027,7 +1028,7 @@ const SCRIPT = `
       el.reportValidity();
       return;
     }
-    const value = el.dataset.type === 'boolean' ? el.checked : el.dataset.type === 'number' ? Number(el.value) : el.value;
+    const value = el.dataset.type === 'boolean' ? el.checked : el.value;
     vscode.postMessage({ type: 'setting', key: el.dataset.key, value });
   }));
   // step="any" lets every valid value through; the arrow keys still move by the setting's step.

@@ -647,7 +647,8 @@ test('times without a zone are UTC, and compare with ISO times as instants', () 
   assert.equal(s.dayCredits, day);
   assert.equal(s.lastSession?.id, 'plain');
   assert.equal(s.lastSession?.lastAt, `${sqlite(now.getTime() - 20000).replace(' ', 'T')}.000Z`);
-  assert.deepEqual(s.liveSessions?.map((l) => l.id), ['plain', 'iso']);
+  // Shortly after midnight the other two are live as well.
+  assert.deepEqual(s.liveSessions?.slice(0, 2).map((l) => l.id), ['plain', 'iso']);
   assert.equal(detailsSync(dbPath, 'today').totals.credits, day);
   assert.equal(detailsSync(dbPath, 'all').totals.lastAt, s.lastSession?.lastAt);
 });

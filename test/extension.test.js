@@ -56,7 +56,7 @@ const vscode = {
       items.push(it);
       return it;
     },
-    createOutputChannel: () => ({ info: (/** @type {string} */ m) => logged.push(`info ${m}`), error: (/** @type {string} */ m) => logged.push(`error ${m}`), show() {}, dispose() {} }),
+    createOutputChannel: () => ({ warn: (/** @type {string} */ m) => logged.push(`warn ${m}`), info: (/** @type {string} */ m) => logged.push(`info ${m}`), error: (/** @type {string} */ m) => logged.push(`error ${m}`), show() {}, dispose() {} }),
     showWarningMessage: async (/** @type {string} */ m, /** @type {any[]} */ ...choices) => { warnings.push({ m, choices }); return undefined; },
     showInformationMessage: async () => undefined,
     showErrorMessage: async () => undefined,
@@ -367,6 +367,14 @@ test('extension wiring', async (t) => {
     put(1500);
     await commands['copilotMeter.refresh']();
     assert.equal(day(), '1500', 'a stricter limit of another editor is left alone');
+    // A pause that was not set in VS Code, as an agent could write it.
+    const pause = () => (/^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=(.*)$/m.exec(fs.readFileSync(file, 'utf8')) || [])[1];
+    const honest = pause();
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=.*$/m, 'TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=9999999999'));
+    logged.length = 0;
+    await commands['copilotMeter.refresh']();
+    assert.equal(pause(), honest, 'the forged pause is gone');
+    assert.ok(logged.some((m) => /^warn .*matches the settings again/.test(m)), logged.join('\n'));
     await setSettings({ usdPerCredit: 0 });
     assert.equal(day(), '2000');
     await setSettings({ usdPerCredit: undefined, hardStopEnabled: false, hardStopDailyUsd: undefined });

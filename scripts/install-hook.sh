@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Installs the token-alert hook into Copilot CLI's user hooks directory (macOS, Linux).
 # Existing state/ and config.env are kept. The install itself is hook-lifecycle.js, shared with the
 # CLI and the VS Code extension. Arguments go to `copilot-meter install-hook`

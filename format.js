@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 'use strict';
 
@@ -99,6 +100,12 @@ function localTime(iso) {
   return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
 }
 
+/** The end of a pause: the time, with the date unless it is today. @param {number} epochSec @param {number} [now] */
+function untilTime(epochSec, now = Date.now()) {
+  const d = new Date(epochSec * 1000);
+  return d.toDateString() === new Date(now).toDateString() ? d.toLocaleTimeString() : d.toLocaleString();
+}
+
 // Percent-of-budget levels for the in-editor warnings.
 const MONTH_LEVELS = [50, 75, 90, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
 const DAY_LEVELS = [100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000];
@@ -125,4 +132,4 @@ function plainText(s, max) {
 }
 
 module.exports = {
-  plainText, num, int, dec1, credits, percent, usd, tokens, duration, escapeHtml, escapeMd, localTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };
+  plainText, num, int, dec1, credits, percent, usd, tokens, duration, escapeHtml, escapeMd, localTime, untilTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };

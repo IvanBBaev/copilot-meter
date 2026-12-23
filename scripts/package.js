@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 // Builds a .vsix without vsce: a VSIX is a zip with a content-types file, a manifest and the
 // extension under extension/. The files are the ones package.json "files" names, as in the

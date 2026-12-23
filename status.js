@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 'use strict';
 
@@ -6,7 +7,7 @@
  * copies these models onto the VS Code items; nothing here requires the `vscode` module.
  */
 
-const { num, int, credits, percent, usd, tokens, escapeMd, localTime } = require('./format');
+const { num, int, credits, percent, usd, tokens, escapeMd, localTime, untilTime } = require('./format');
 const { FOREVER_CREDITS, noOverrides } = require('./hook-state');
 const { LIVE_WINDOW_MS } = require('./usage');
 
@@ -267,7 +268,7 @@ function hardStopState(o) {
   if (!cfg.hardStopEnabled) return { state: 'off', blocking: [], allowed: [], text: 'Hard stops are off' };
   const pausedUntil = num(o.pausedUntil);
   if (pausedUntil * 1000 > now) {
-    return { state: 'paused', blocking: [], allowed: [], text: `Hard stops paused until ${new Date(pausedUntil * 1000).toLocaleTimeString()}` };
+    return { state: 'paused', blocking: [], allowed: [], text: `Hard stops paused until ${untilTime(pausedUntil)}` };
   }
   // A stopped session makes no more model calls, so it soon stops counting as live; it is still blocked.
   const last = summary.lastSession && (o.live || ov.stopped) ? summary.lastSession : null;

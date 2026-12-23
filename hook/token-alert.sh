@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Copilot CLI usage alert, bash implementation (macOS, Linux): reads per-call AI-credit usage from
 # the local session store and warns (desktop notification / popup) when spend crosses budget
 # thresholds. Warnings never add context for the model (that would cost tokens). Blocking tool

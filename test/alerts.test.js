@@ -87,6 +87,8 @@ test('4.6: hook levels are read from the hook state and validated', () => {
   fs.writeFileSync(path.join(state, 'max-sess-1'), '');
   assert.equal(alerts.hookNotifiedEffort(state, 'sess-1'), true);
   assert.equal(alerts.hookNotifiedEffort(state, '../sess-1'), false);
+  fs.writeFileSync(path.join(state, `max-.${Buffer.from('Sess-1').toString('hex')}`), '');
+  assert.equal(alerts.hookNotifiedEffort(state, 'Sess-1'), true, 'the hook encodes ids with capitals');
 });
 
 test('EXT-6: a marker is claimed by exactly one caller', () => {

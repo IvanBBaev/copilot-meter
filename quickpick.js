@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 'use strict';
 
@@ -7,6 +8,7 @@
  * registered. Plain data; extension.js shows it and runs the chosen action.
  */
 
+const { untilTime } = require('./format');
 const { dollars } = require('./onboarding');
 
 /** Pause lengths offered, in minutes (the details view offers the same). */
@@ -43,7 +45,7 @@ function menuItems(o) {
 
   // With hard stops off there is nothing to pause; "Open setup" below turns them on.
   if (cfg.hardStopEnabled && Number(o.pausedUntil) * 1000 > now) {
-    items.push({ label: '$(debug-start) Resume hard stops', description: `Paused until ${new Date(Number(o.pausedUntil) * 1000).toLocaleTimeString()}`, action: 'resume' });
+    items.push({ label: '$(debug-start) Resume hard stops', description: `Paused until ${untilTime(Number(o.pausedUntil))}`, action: 'resume' });
   } else if (cfg.hardStopEnabled) {
     for (const p of PAUSE_CHOICES) items.push({ label: `$(debug-pause) Pause hard stops for ${p.label}`, action: 'pause', minutes: p.minutes });
   }

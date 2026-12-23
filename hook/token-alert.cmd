@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+rem SPDX-License-Identifier: GPL-3.0-only
 rem Windows launcher of the Copilot CLI token-alert hook. ASCII only, CRLF line ends.
 rem
 rem   token-alert.cmd EVENT      (event JSON on stdin), started by PowerShell or by cmd.exe /c call

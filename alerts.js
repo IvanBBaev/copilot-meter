@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 'use strict';
 
@@ -21,7 +22,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { usd, tokens, plainText } = require('./format');
-const { cycleKey, localDay, ID_RE } = require('./hook-state');
+const { cycleKey, localDay, stateId, ID_RE } = require('./hook-state');
 const { billingCycle } = require('./usage');
 
 /** The name every message is signed with. */
@@ -211,7 +212,7 @@ function readHookLevels(stateDir, opts) {
  * @param {string} sid
  */
 function hookNotifiedEffort(stateDir, sid) {
-  return ID_RE.test(sid) && isFile(path.join(stateDir, `max-${sid}`));
+  return ID_RE.test(sid) && isFile(path.join(stateDir, `max-${stateId(sid)}`));
 }
 
 /**

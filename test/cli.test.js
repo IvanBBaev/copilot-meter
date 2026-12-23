@@ -133,6 +133,8 @@ test('config.env is read like the hook reads it: first line wins, other lines ar
   assert.deepEqual(cfg.ignoredLines, [4]);
   assert.deepEqual(cfg.unknownKeys, ['TOKEN_ALERT_FOO']);
   assert.deepEqual(budgetFrom(cfg.values), { monthlyBudget: 500, usdPerCredit: 0.01, workdays: 21, cycleStartDay: 1 });
+  assert.deepEqual(budgetFrom(cfg.values, { TOKEN_ALERT_MONTHLY_BUDGET: '900', TOKEN_ALERT_WORKDAYS: '20.5', TOKEN_ALERT_CYCLE_START_DAY: 'x' }),
+    { monthlyBudget: 500, usdPerCredit: 0.01, workdays: 20, cycleStartDay: 1 }, 'config.env, then the environment, then the default, as in the hook');
 });
 
 test('help lists report, doctor and watch with their options', () => {
@@ -416,7 +418,10 @@ test('watch prints a live line per interval without clearing a non-terminal, and
   assert.ok(!r.stdout.includes('\x1b') && !r.stdout.includes('\r'), 'no terminal control codes');
   const lines = r.stdout.trim().split('\n');
   assert.ok(lines.length >= 2);
-  assert.match(lines[0], /^\d\d:\d\d:\d\d {2}· {2}session \$0\.05 \(1 call, live\) {2}· {2}today \$0\.45 {2}· {2}month \$0\.45 \(2%\) {2}· {2}last hour \$0\.45\/h$/);
+  // In the first hour of a day or month, the fixture's calls can belong to the one before.
+  const early = new Date().getHours() === 0;
+  const [today, month] = early ? ['\\$0\\.\\d\\d', '\\$0\\.\\d\\d \\(\\d%\\)'] : ['\\$0\\.45', '\\$0\\.45 \\(2%\\)'];
+  assert.match(lines[0], new RegExp(`^\\d\\d:\\d\\d:\\d\\d {2}· {2}session \\$0\\.05 \\(1 call, live\\) {2}· {2}today ${today} {2}· {2}month ${month} {2}· {2}last hour \\$0\\.45\\/h$`));
 });
 
 test('watch: 100% only when the budget is used up, and a dash for a session without a recorded cost', () => {

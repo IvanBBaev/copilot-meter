@@ -45,7 +45,10 @@ Hard stops are a **guard-rail against runaway cost, not a security boundary**. T
 agent runs as your user account, and so can edit or delete the hook script, `config.env`, the
 hook's state files (including the open questions and their answers) and the Copilot usage store. When a
 call is refused while VS Code is closed, the message to the agent even names the command that turns
-hard stops off; it is meant for you, and the agent is told not to run it. An agent (or any process
+hard stops off; it is meant for you, and the agent is told not to run it. While VS Code is
+open, the extension puts back a `config.env` that is missing or allows more than your settings, at
+its next refresh, and notes it in its log. That undoes accidental edits; it does not stop a
+determined program. An agent (or any process
 running as you) that deliberately gets around a limit in these ways is a known limitation, not a
 vulnerability. Spending limits set on the GitHub side remain the authoritative control.
 

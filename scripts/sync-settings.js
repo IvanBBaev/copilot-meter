@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Regenerates contributes.configuration in package.json from settings.js.
 'use strict';
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Build images/icons.woff: the status-bar lamp glyphs, drawn as plain outlines.
 
 Run: python3 scripts/build-icons.py   (needs fontTools)

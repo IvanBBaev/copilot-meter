@@ -133,7 +133,22 @@ Copilot CLI hook**. The hook is now version 7, and most changes to alerts and ha
   details view.
 - Chat history is read from the VS Code build the extension runs in (Insiders, VSCodium, portable), not always
   from the stable one.
-- The Settings form accepts every valid value and says when one is not valid.
+- The Settings form accepts every valid value and says when one is not valid. An emptied number is refused
+  instead of being saved as 0.
+- `report`, `watch` and `doctor` read the budget from the same places as the hook: `config.env`, then the
+  environment.
+- A pause of the hard stops that ends on another day is shown with its date.
+- A price, token count or duration that was not recorded is shown as "—" (empty in CSV, `null` in JSON), not
+  as 0, and a total with missing prices says "partial". Averages use only the calls that have both values.
+- Budget percentages are rounded down: 100% means the budget is used up.
+- Usage dated in the future is left out of the current periods, and usage without a date counts only in
+  "All time".
+- When VS Code keeps a chat in two files, the newer journal decides cost and time, and values missing there
+  come from the other file. Negative and malformed charges in old Copilot CLI logs are ignored.
+- Switching to another session store no longer mixes in imported sessions of the previous one, also when an
+  import is running.
+- When `config.env` contains a pause that was not set in VS Code, the extension puts the file right at the next
+  refresh and notes it in the log.
 
 ### Security
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // @ts-check
 // Syntax check of every JavaScript file (node --check) and every shell script (bash -n, when a
 // native bash is available) in the project. Cross-platform replacement for a hand-kept list in package.json.
