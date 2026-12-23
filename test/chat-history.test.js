@@ -277,7 +277,7 @@ test('undated CLI usage contributes to lifetime spending without inflating the c
   const f = fixture(t);
   const dir = path.join(path.dirname(f.outPath), 'session-state', 'archived');
   fs.mkdirSync(dir, { recursive: true });
-  const events = ['not a date', null, '2001-01-02T01:00:00+02:00'].flatMap((timestamp) => [
+  const events = ['not a date', null, Date.now() + 86400000, '2001-01-02T01:00:00+02:00'].flatMap((timestamp) => [
     { type: 'user.message', timestamp, data: { content: 'Example' } },
     { type: 'session.usage_record', timestamp, data: { usage: { copilotUsage: { totalNanoAiu: 1e9 } } } },
   ]);
@@ -291,10 +291,10 @@ test('undated CLI usage contributes to lifetime spending without inflating the c
   assert.equal(today.totals.prompts, 0);
   const all = await getDetails(f.dbPath, 'all', f.outPath);
   assert.equal(all.totals.firstAt, '2001-01-01T23:00:00.000Z');
-  assert.equal(all.totals.credits, 3);
-  assert.equal(all.byRepo[0].calls, 3);
-  assert.equal(all.topSessions[0].prompts, 3);
-  assert.equal(all.totals.prompts, 3);
+  assert.equal(all.totals.credits, 4);
+  assert.equal(all.byRepo[0].calls, 4);
+  assert.equal(all.topSessions[0].prompts, 4);
+  assert.equal(all.totals.prompts, 4);
   for (const rows of [all.hourly, all.weekday, all.daily, all.weekly, all.monthly]) {
     assert.equal(rows.length, 1);
     assert.equal(rows[0].calls, 1);

@@ -204,7 +204,9 @@ async function loadChatSession(file) {
 function eventTimestamp(value) {
   if (typeof value !== 'number' && typeof value !== 'string') return null;
   const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+  // Clock skew must not charge a future event to every current period.
+  // A later rebuild restores the original time once it has passed.
+  return date.getTime() <= Date.now() ? date.toISOString() : null;
 }
 
 /** @param {unknown} value */
