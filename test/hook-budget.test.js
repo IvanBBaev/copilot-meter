@@ -334,3 +334,21 @@ test('a new global choice still checks the current repeat threshold', options, (
   execFileSync('sqlite3', [hook.dbPath, 'UPDATE assistant_usage_events SET total_nano_aiu = 2000000000']);
   assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
 });
+
+test('a monthly hook warning cannot lower the daily warning already shown', options, (t) => {
+  const hook = fixture(t, 20000000000, '100', '10');
+  const config = path.join(path.dirname(hook.dbPath), 'config.env');
+  hook.run('agentStop');
+  assert.match(fs.readFileSync(hook.log, 'utf8'), /day 200% reached/);
+  execFileSync('sqlite3', [hook.dbPath, 'UPDATE assistant_usage_events SET total_nano_aiu = 50000000000']);
+  fs.writeFileSync(config, 'TOKEN_ALERT_WORKDAYS=2\n');
+  hook.run('agentStop');
+  const afterMonth = fs.readFileSync(hook.log, 'utf8');
+  assert.match(afterMonth, /month 50% reached/);
+  fs.writeFileSync(config, 'TOKEN_ALERT_WORKDAYS=4\n');
+  hook.run('agentStop');
+  assert.equal(fs.readFileSync(hook.log, 'utf8'), afterMonth);
+  fs.writeFileSync(config, 'TOKEN_ALERT_WORKDAYS=6\n');
+  hook.run('agentStop');
+  assert.match(fs.readFileSync(hook.log, 'utf8'), /day 300% reached/);
+});

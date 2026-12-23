@@ -361,7 +361,8 @@ d_prev=$(cat "$day_key" 2>/dev/null || echo 0)
 
 if (( m_level > m_prev )); then
   echo "$m_level" > "$month_key"
-  echo "$d_level" > "$day_key"   # one popup covers both
+  # The monthly popup covers a new daily threshold without lowering an earlier one.
+  if (( d_level > d_prev )); then echo "$d_level" > "$day_key"; fi
   log "month ${m_level}% reached: ${month_cr} credits"
   [ "$POPUPS" = "1" ] && popup "Copilot: ${m_level}% of monthly AI credits used" "$(summary)"
 elif (( d_level > d_prev )); then
