@@ -381,3 +381,26 @@ test('failed replacement leaves no temporary database', async (t) => {
   await assert.rejects(f.rebuild(), { code: /^(EISDIR|ENOTDIR|EPERM|EACCES)$/ });
   assert.deepEqual(fs.readdirSync(root), before);
 });
+
+test('early sqlite3 exit rejects the rebuild without losing the previous history', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  const previous = fs.readFileSync(f.outPath);
+  const dir = path.dirname(f.outPath);
+  fs.writeFileSync(path.join(dir, 'sqlite3'), '#!/bin/sh\necho "cannot open database" >&2\nexit 1\n', { mode: 0o755 });
+  // Exceed the pipe buffer so sqlite3 closes stdin with a write still pending.
+  fs.writeFileSync(path.join(f.chats, 'large.json'), JSON.stringify({
+    sessionId: 'one', customTitle: 'x'.repeat(2 ** 21), requests: [{ result: { metadata: { promptTokens: 1 } } }],
+  }));
+  const originalPath = process.env.PATH;
+  try {
+    process.env.PATH = dir;
+    await assert.rejects(f.rebuild(), /cannot open database/);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  }
+  assert.ok(fs.readFileSync(f.outPath).equals(previous));
+});

@@ -309,7 +309,15 @@ function execScript(dbFile, script) {
     let err = '';
     p.stderr.on('data', (c) => { err += c; });
     p.on('error', reject);
-    p.on('close', (code) => (code === 0 && !err ? resolve(undefined) : reject(new Error(err || `sqlite3 exited ${code}`))));
+    // Wait for close so an early pipe failure does not hide SQLite's diagnostic.
+    /** @type {Error | undefined} */
+    let writeError;
+    p.stdin.on('error', (error) => { writeError = error; });
+    p.on('close', (code) => {
+      if (err || code !== 0) reject(new Error(err || `sqlite3 exited ${code}`));
+      else if (writeError) reject(writeError);
+      else resolve(undefined);
+    });
     p.stdin.end(script);
   });
 }
