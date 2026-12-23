@@ -127,6 +127,7 @@ function activate(context) {
   let panel;
   /** @type {Period} */
   let panelPeriod = cfg.defaultDetailsPeriod;
+  let renderVersion = 0;
   let refreshing = false;
   const historyPath = path.join(context.globalStorageUri.fsPath, 'history.db');
   /** @type {import('./history').HistoryStats | null} */
@@ -370,14 +371,6 @@ function activate(context) {
     }
   }
 
-  /** @param {vscode.WebviewPanel} p */
-  async function renderPanel(p) {
-    const source = cfg;
-    const [summary, details] = await Promise.all([getSummary(cfg.dbPath, history(), queryOpts()), getDetails(cfg.dbPath, panelPeriod, history(), queryOpts())]);
-    if (source !== cfg || panel !== p) return;
-    p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil());
-  }
-
   async function showDetails() {
     if (panel) {
       panel.reveal();
@@ -421,10 +414,18 @@ function activate(context) {
   /** @param {vscode.WebviewPanel} p */
   async function renderSafe(p) {
     const source = cfg;
+    // Period changes and history refreshes can overlap even with the same configuration.
+    const version = ++renderVersion;
+    const current = () => version === renderVersion && source === cfg && panel === p;
     try {
-      await renderPanel(p);
+      const [summary, details] = await Promise.all([
+        getSummary(cfg.dbPath, history(), queryOpts()),
+        getDetails(cfg.dbPath, panelPeriod, history(), queryOpts()),
+      ]);
+      if (!current()) return;
+      p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil());
     } catch (err) {
-      if (source !== cfg || panel !== p) return;
+      if (!current()) return;
       p.webview.html = `<body><p>${escapeHtml(err instanceof Error ? err.message : err)}</p></body>`;
     }
   }
