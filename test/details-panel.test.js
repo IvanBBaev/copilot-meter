@@ -329,3 +329,12 @@ test('active hour cost excludes calls without matching duration and price', asyn
   assert.equal(await rendered({ ...totals, timedCredits: 0 }), '$0.00');
   assert.equal(await rendered({ ...totals, pricedDurationMs: null, timedCredits: null }), '—');
 });
+
+test('tool rounds show measured averages and distinguish missing lists from empty ones', async () => {
+  const render = (/** @type {number} */ toolRounds, /** @type {number} */ toolRoundSamples) =>
+    renderDetails({ vscode: { totals: { requests: 3, toolRounds, toolRoundSamples },
+      byModel: [], byWorkspace: [], daily: [] } });
+  assert.ok((await render(3, 2)).includes('Tool rounds</div><div class="v">3</div><div class="s">1.5 per measured request'));
+  assert.ok((await render(0, 0)).includes('Tool rounds</div><div class="v">—</div>'));
+  assert.ok((await render(0, 1)).includes('Tool rounds</div><div class="v">0</div>'));
+});

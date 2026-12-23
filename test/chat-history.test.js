@@ -759,3 +759,17 @@ test('hourly cost pairs recorded charges with positive durations, including free
   assert.equal(totals.timedCredits, 100);
   assert.equal(totals.pricedDurationMs, 3600000);
 });
+
+test('chat tool rounds average only requests with a recorded list, including empty lists', async (t) => {
+  const f = fixture(t);
+  const requests = [undefined, [], [{}, {}, {}]].map((toolCallRounds, i) => ({
+    requestId: String(i), result: { metadata: { promptTokens: 1, toolCallRounds } },
+  }));
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({ sessionId: 'one', requests }));
+  await f.rebuild();
+  f.createStore();
+  const totals = (await getDetails(f.dbPath, 'all', f.outPath)).vscode.totals;
+  assert.equal(totals.requests, 3);
+  assert.equal(totals.toolRounds, 3);
+  assert.equal(totals.toolRoundSamples, 2);
+});

@@ -656,6 +656,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
   // VS Code Chat records tokens per request but no cost, so it gets its own section without dollars.
   const v = d.vscode;
   const vt = v.totals || {};
+  const toolSamples = Number(vt.toolRoundSamples || 0);
   const maxTok = (/** @type {Array<Record<string, any>>} */ rows) => Math.max(0, ...rows.map((r) => Number(r.promptTokens || 0)));
   const vscodeHtml = Number(vt.requests || 0) === 0
     ? '<p class="muted">No VS Code Chat requests with token data in this period.</p>'
@@ -663,7 +664,8 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
         ${tile('Requests', int.format(vt.requests), `${int.format(vt.sessions)} chat sessions`)}
         ${tile('Prompt tokens', tokens(vt.promptTokens), `avg ${tokens(vt.avgPrompt)} per request`)}
         ${tile('Output tokens', tokens(vt.outputTokens), '')}
-        ${tile('Tool rounds', int.format(vt.toolRounds), `${dec1.format(Number(vt.toolRounds) / Math.max(1, Number(vt.requests)))} per request`)}
+        ${tile('Tool rounds', toolSamples ? int.format(vt.toolRounds) : '—',
+          toolSamples ? `${dec1.format(vt.toolRounds / toolSamples)} per measured request (${int.format(toolSamples)} of ${int.format(vt.requests)})` : 'No recorded tool lists')}
         ${tile('Premium requests', formatCredits(vt.premiumRequests || 0), 'sum of the model multipliers shown per request')}
         ${tile('Avg response time', duration(vt.avgElapsedMs), `${escapeHtml(localTime(vt.firstAt))} – ${escapeHtml(localTime(vt.lastAt))}`)}
       </div>

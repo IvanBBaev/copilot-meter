@@ -395,7 +395,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       FROM ${datedCalls} GROUP BY month ORDER BY month DESC`),
     q(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
-        COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
+        COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COUNT(v.tool_rounds) AS toolRoundSamples,
+        COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, ${timeRange('v.created_at')}
       FROM ${chats}`),
     q(`WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
