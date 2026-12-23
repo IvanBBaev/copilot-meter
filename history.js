@@ -96,9 +96,25 @@ function isFile(file) {
  * @param {unknown} t
  */
 function isoOrNull(t) {
-  if (t === null || t === undefined || t === '') return null;
-  const d = new Date(/** @type {any} */ (t));
+  if (typeof t !== 'number' && typeof t !== 'string') return null;
+  if (typeof t === 'string') {
+    // Date reads "12" as a month and rolls 31 April over to 1 May; neither is what was recorded.
+    if (/^\s*[+-]?[\d.]+\s*$/.test(t)) return null;
+    const day = /^\s*(\d{4}-\d\d-\d\d)/.exec(t)?.[1];
+    const midnight = new Date(`${day}T00:00:00Z`);
+    if (day && !(Number.isFinite(midnight.getTime()) && midnight.toISOString().startsWith(day))) return null;
+  }
+  const d = new Date(t);
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+/**
+ * The time to store: null for one in the future, which would count in every current period. A
+ * later rebuild stores it once it has passed.
+ * @param {string|null|undefined} iso From isoOrNull.
+ */
+function pastOrNull(iso) {
+  return iso && Date.parse(iso) <= Date.now() ? iso : null;
 }
 
 /**
@@ -149,7 +165,7 @@ function compactionCall(sessionId, turn, ev) {
       initiator: 'compaction',
       token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
       agent_id: ev.agentId || d.agentId || null,
-      created_at: isoOrNull(ev.timestamp),
+      created_at: pastOrNull(isoOrNull(ev.timestamp)),
     },
   };
 }
@@ -238,7 +254,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             turn += 1;
             const text = typeof d.content === 'string' ? d.content : '';
             if (!firstPrompt && text) firstPrompt = text;
-            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: promptStart(text), timestamp: isoOrNull(ev.timestamp) }));
+            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: promptStart(text), timestamp: pastOrNull(isoOrNull(ev.timestamp)) }));
             break;
           }
           case 'session.usage_record': {
@@ -264,7 +280,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
               content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
               token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
               agent_id: ev.agentId || d.agentId || null,
-              created_at: isoOrNull(ev.timestamp),
+              created_at: pastOrNull(isoOrNull(ev.timestamp)),
             } });
             break;
           }
@@ -288,7 +304,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
         repository: null,
         branch: s.branch || null,
         summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
-        created_at: isoOrNull(s.startTime),
+        created_at: pastOrNull(isoOrNull(s.startTime)),
       }));
       out.push(...own);
       sessions += 1;
@@ -460,7 +476,7 @@ async function importVscodeChat(vscodeUserDir, out) {
         out.push(insert('vscode_requests', {
           session_id: state.sessionId || path.basename(file),
           request_id: r.requestId || null,
-          created_at: isoOrNull(r.timestamp),
+          created_at: pastOrNull(isoOrNull(r.timestamp)),
           model: m.resolvedModel || r.modelId || null,
           details,
           multiplier: mult ? Number(mult[1]) : null,
@@ -655,4 +671,4 @@ function buildHistory(opts) {
   return db.runTask('history', { ...opts });
 }
 
-module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatCredits, isForkedCopy };
+module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatCredits, isForkedCopy, isoOrNull };

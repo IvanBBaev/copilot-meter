@@ -141,3 +141,10 @@ test('review 6: one unreadable folder does not cost the other chats', { skip: pr
     fs.chmodSync(locked, 0o700);
   }
 });
+
+test('a request dated after now counts only once that time has come; an impossible date never', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10), s.req('ahead', NOW + 2 * HOUR, 100), s.req('bad', /** @type {any} */ ('2026-11-31T10:00:00Z'), 1000)]);
+  assert.deepEqual(await s.figures(), [10, 10, 10, 10]);
+  assert.deepEqual(await s.figures({ now: NOW + 3 * HOUR }), [110, 110, 110, 100]);
+});

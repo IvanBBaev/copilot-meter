@@ -364,3 +364,26 @@ test('malformed journal edits change nothing; valid ones append, truncate and de
     { kind: 1, k: ['requests', 1, 'result', 'metadata', 'outputTokens'], v: 0 },
   ]), { requests: [{ requestId: 'a' }, { requestId: 'c', result: { metadata: { outputTokens: 0 } } }] });
 });
+
+// ---------------------------------------------------------------------------------------------
+// Times and measurements that are not what they should be.
+
+test('impossible, numeric-text and future times are stored as unknown, not as another day', async () => {
+  const day = 24 * 3600 * 1000;
+  /** @type {Array<[unknown, string|null]>} */
+  const cases = [
+    ['2025-02-29T10:00:00Z', null], ['2024-04-31T23:15:00-03:00', null], ['0', null], ['12', null], [true, null], [[2024], null],
+    ['not a date', null], [1e17, null], [Date.now() + day, null], [new Date(Date.now() + day).toISOString(), null],
+    [0, '1970-01-01T00:00:00.000Z'], ['2024-02-29T23:59:59-05:00', '2024-03-01T04:59:59.000Z'],
+  ];
+  const dir = tempDir();
+  writeChat(dir, cases.map(([timestamp], i) => ({ requestId: String(i).padStart(2, '0'), timestamp, result: { metadata: { promptTokens: 7 } } })));
+  writeSessionEvents(dir, 's', cases.flatMap(([timestamp]) => [{ type: 'user.message', timestamp, data: { content: 'x' } }, { ...usageRecord(1), timestamp }]));
+  const o = opts(dir);
+  await buildHistory(o);
+  const expected = cases.map(([, stored]) => stored);
+  const column = (/** @type {string} */ sql) => query(o.outPath, sql).map((/** @type {any} */ r) => r.t);
+  assert.deepEqual(column('SELECT created_at AS t FROM vscode_requests ORDER BY request_id'), expected);
+  assert.deepEqual(column('SELECT created_at AS t FROM extra_usage ORDER BY rowid'), expected);
+  assert.deepEqual(column('SELECT timestamp AS t FROM extra_turns ORDER BY rowid'), expected);
+});

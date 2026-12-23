@@ -17,7 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const db = require('./db');
-const { listChatFiles, loadChatSession, chatCredits, isForkedCopy } = require('./history');
+const { listChatFiles, loadChatSession, chatCredits, isForkedCopy, isoOrNull } = require('./history');
 const { billingCycle } = require('./usage');
 
 /** Longer than any billing month, so that a change of its start day finds the older requests. */
@@ -52,7 +52,7 @@ function costs(state, file) {
   const session = String(state?.sessionId || path.basename(file));
   for (const r of Array.isArray(state?.requests) ? state.requests : []) {
     const credits = chatCredits(r);
-    const at = r?.timestamp === null || r?.timestamp === undefined ? NaN : new Date(r.timestamp).getTime();
+    const at = Date.parse(isoOrNull(r?.timestamp) || '');
     if (!credits || !Number.isFinite(at) || isForkedCopy(r)) continue;
     out.set(JSON.stringify([session, r.requestId || at]), { session, at, credits });
   }
@@ -185,7 +185,8 @@ async function readChatNowInline(o) {
   }
   if (changed) writeLedger(o.ledgerPath, ledger);
 
-  const current = [...ledger.values()].filter((e) => e.at >= oldest);
+  // A request dated after now waits in the ledger until its time has come, as in history.js.
+  const current = [...ledger.values()].filter((e) => e.at >= oldest && e.at <= at);
   const cli = cliSessions(new Set(current.map((e) => e.session)), o.dbPath, o.historyPath);
   const sum = (/** @type {number} */ from) => current.reduce((s, e) => (e.at >= from && !cli.has(e.session) ? s + e.credits : s), 0);
   return { at, chatMonthCredits: sum(since.month), chatWeekCredits: sum(since.week), chatDayCredits: sum(since.day), chatHourCredits: sum(since.hour), unread };
