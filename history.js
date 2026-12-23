@@ -16,6 +16,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 const { spawn } = require('child_process');
+const { pipeline } = require('node:stream/promises');
 const { runQuery } = require('./usage');
 
 const SCHEMA = `
@@ -257,12 +258,13 @@ function chatId(value) {
   return typeof value === 'string' && value.trim() && !value.includes('\0') ? value : null;
 }
 
+/** @typedef {{ prompt_tokens: number|null, output_tokens: number|null } & Record<string, unknown>} ChatRow */
+
 /**
  * Token usage of VS Code Copilot Chat requests.
  * @param {string} vscodeUserDir e.g. ~/Library/Application Support/Code/User
- * @param {string[]} out SQL statements are appended here.
  */
-async function importVscodeChat(vscodeUserDir, out) {
+async function importVscodeChat(vscodeUserDir) {
   /** @type {Array<{file: string, workspace: string}>} */
   const files = [];
   const wsRoot = path.join(vscodeUserDir, 'workspaceStorage');
@@ -285,7 +287,6 @@ async function importVscodeChat(vscodeUserDir, out) {
     for (const f of fs.readdirSync(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
   }
 
-  /** @typedef {{ prompt_tokens: number|null, output_tokens: number|null } & Record<string, unknown>} ChatRow */
   /** @type {ChatRow[]} */
   const rows = [];
   // Prefer replayed journal records, retaining snapshot-only requests.
@@ -377,13 +378,30 @@ async function importVscodeChat(vscodeUserDir, out) {
       sessions.set(sessionId, seen);
     }
   }
-  for (const row of rows) out.push(insert('vscode_requests', row));
-  return { sessions: sessions.size, requests: rows.length };
+  return { sessions: sessions.size, requests: rows.length, rows };
+}
+
+/**
+ * Serialize one statement at a time after chat deduplication. Split large rows
+ * as bytes so a chunk boundary cannot corrupt a Unicode character.
+ * @param {string[]} statements
+ * @param {ChatRow[]} rows
+ */
+function* historySql(statements, rows) {
+  yield `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n`;
+  /** @param {string} statement */
+  function* line(statement) {
+    const bytes = Buffer.from(statement + '\n');
+    for (let i = 0; i < bytes.length; i += 65536) yield bytes.subarray(i, i + 65536);
+  }
+  for (const statement of statements) yield* line(statement);
+  for (const row of rows) yield* line(insert('vscode_requests', row));
+  yield 'COMMIT;\n';
 }
 
 /**
  * @param {string} dbFile
- * @param {string} script
+ * @param {Iterable<string | Buffer>} script
  */
 function execScript(dbFile, script) {
   return new Promise((resolve, reject) => {
@@ -392,15 +410,13 @@ function execScript(dbFile, script) {
     p.stderr.on('data', (c) => { err += c; });
     p.on('error', reject);
     // Wait for close so an early pipe failure does not hide SQLite's diagnostic.
-    /** @type {Error | undefined} */
-    let writeError;
-    p.stdin.on('error', (error) => { writeError = error; });
-    p.on('close', (code) => {
+    const written = pipeline(script, p.stdin).catch(error => error);
+    p.on('close', async (code) => {
+      const writeError = await written;
       if (err || code !== 0) reject(new Error(err || `sqlite3 exited ${code}`));
       else if (writeError) reject(writeError);
       else resolve(undefined);
     });
-    p.stdin.end(script);
   });
 }
 
@@ -429,7 +445,7 @@ async function buildHistory(opts) {
   /** @type {string[]} */
   const stmts = [];
   const cli = await importCliSessions(opts.copilotDir, known, stmts);
-  const vsc = await importVscodeChat(vscodeUserDir, stmts);
+  const vsc = await importVscodeChat(vscodeUserDir);
   const builtAt = new Date().toISOString();
   /** @type {HistoryStats} */
   const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, builtAt };
@@ -441,7 +457,7 @@ async function buildHistory(opts) {
   const staging = fs.mkdtempSync(`${opts.outPath}.tmp-`);
   try {
     const tmp = path.join(staging, 'history.db');
-    await execScript(tmp, `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n${stmts.join('\n')}\nCOMMIT;\n`);
+    await execScript(tmp, historySql(stmts, vsc.rows));
     fs.renameSync(tmp, opts.outPath);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });

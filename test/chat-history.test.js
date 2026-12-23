@@ -989,3 +989,42 @@ test('session and prompt averages only include calls attributed to their denomin
   assert.equal(totals.promptCalls, 2);
   assert.equal(totals.promptCredits, 5);
 });
+
+test('history writes a large import incrementally and preserves every Unicode title', async (t) => {
+  const f = fixture(t);
+  const title = "Diver's log 🌊".repeat(32);
+  const requests = Array.from({ length: 600 }, (_, i) => ({
+    requestId: String(i), result: { metadata: { promptTokens: 1 } },
+  }));
+  fs.writeFileSync(path.join(f.chats, 'many.json'), JSON.stringify({ sessionId: 'one', customTitle: title, requests }));
+
+  const longTitle = '🌊'.repeat(20000);
+  fs.writeFileSync(path.join(f.chats, 'long.json'), JSON.stringify({
+    sessionId: 'two', customTitle: longTitle, requests: requests.slice(0, 1),
+  }));
+
+  // Observe input chunks on their way to the real SQLite child process.
+  let largest = 0;
+  const sandbox = {
+    Buffer, module: { exports: /** @type {typeof import('../history')} */ ({}) },
+    require(/** @type {string} */ name) {
+      if (name === './usage') return require('../usage');
+      if (name !== 'child_process') return require(name);
+      return {
+        spawn(/** @type {string} */ command, /** @type {string[]} */ args) {
+          const child = require('node:child_process').spawn(command, args);
+          const input = new (require('node:stream').PassThrough)({ highWaterMark: 1024 });
+          input.on('data', chunk => { largest = Math.max(largest, chunk.length); });
+          input.pipe(child.stdin);
+          return { stdin: input, stderr: child.stderr, on: child.on.bind(child) };
+        },
+      };
+    },
+  };
+  require('node:vm').runInNewContext(fs.readFileSync(require.resolve('../history'), 'utf8'), sandbox);
+  const root = path.dirname(f.dbPath);
+  await sandbox.module.exports.buildHistory({ dbPath: f.dbPath, copilotDir: root, outPath: f.outPath, vscodeUserDir: root });
+  const result = await runQuery(f.outPath, 'SELECT title, COUNT(*) AS n FROM vscode_requests GROUP BY title ORDER BY n DESC');
+  assert.deepEqual(result, [{ title, n: requests.length }, { title: longTitle, n: 1 }]);
+  assert.ok(largest <= 65536, 'largest write: ' + largest);
+});
