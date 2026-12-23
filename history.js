@@ -118,6 +118,22 @@ function pastOrNull(iso) {
 }
 
 /**
+ * A recorded amount: a number, or its plain decimal text, that is not negative. Anything else is
+ * unknown; SQLite would read "3bad" as 3 and let a negative amount lower a total.
+ * @param {unknown} v
+ */
+function measurement(v) {
+  const n = typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** @param {unknown} v A token count: a whole measurement. */
+function tokenCount(v) {
+  const n = measurement(v);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/**
  * Reads a JSONL file line by line, skipping lines that do not parse.
  * @param {string} file
  * @param {(obj: any) => void} onObject
@@ -149,19 +165,19 @@ function compactionCall(sessionId, turn, ev) {
   const u = d.compactionTokensUsed;
   if (!u || typeof u !== 'object') return null;
   const cu = u.copilotUsage || {};
-  if ([cu.totalNanoAiu, u.inputTokens, u.outputTokens].every((v) => typeof v !== 'number')) return null;
+  if ([cu.totalNanoAiu, u.inputTokens, u.outputTokens].every((v) => measurement(v) === null)) return null;
   return {
     ids: [d.requestId, d.serviceRequestId],
     row: {
       session_id: sessionId,
-      turn_index: Math.max(turn, 0),
+      turn_index: turn < 0 ? null : turn,
       model: u.model,
-      input_tokens: u.inputTokens,
-      output_tokens: u.outputTokens,
-      cache_read_tokens: u.cacheReadTokens,
-      cache_write_tokens: u.cacheWriteTokens,
-      total_nano_aiu: cu.totalNanoAiu,
-      duration_ms: u.duration,
+      input_tokens: tokenCount(u.inputTokens),
+      output_tokens: tokenCount(u.outputTokens),
+      cache_read_tokens: tokenCount(u.cacheReadTokens),
+      cache_write_tokens: tokenCount(u.cacheWriteTokens),
+      total_nano_aiu: measurement(cu.totalNanoAiu),
+      duration_ms: measurement(u.duration),
       initiator: 'compaction',
       token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
       agent_id: ev.agentId || d.agentId || null,
@@ -262,22 +278,22 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             const cu = u.copilotUsage || {};
             records.push({ ids: [u.serviceRequestId, u.providerCallId, u.apiCallId], row: {
               session_id: id,
-              turn_index: Math.max(turn, 0),
+              turn_index: turn < 0 ? null : turn,
               model: u.model,
-              input_tokens: u.inputTokens,
-              output_tokens: u.outputTokens,
-              cache_read_tokens: u.cacheReadTokens,
-              cache_write_tokens: u.cacheWriteTokens,
-              reasoning_tokens: u.reasoningTokens,
-              total_nano_aiu: cu.totalNanoAiu,
-              request_multiplier: u.cost,
-              duration_ms: u.duration,
-              time_to_first_token_ms: u.timeToFirstTokenMs,
+              input_tokens: tokenCount(u.inputTokens),
+              output_tokens: tokenCount(u.outputTokens),
+              cache_read_tokens: tokenCount(u.cacheReadTokens),
+              cache_write_tokens: tokenCount(u.cacheWriteTokens),
+              reasoning_tokens: tokenCount(u.reasoningTokens),
+              total_nano_aiu: measurement(cu.totalNanoAiu),
+              request_multiplier: measurement(u.cost),
+              duration_ms: measurement(u.duration),
+              time_to_first_token_ms: measurement(u.timeToFirstTokenMs),
               initiator: u.initiator,
               api_endpoint: u.apiEndpoint,
               reasoning_effort: u.reasoningEffort || effort,
               finish_reason: u.finishReason,
-              content_filter_triggered: u.contentFilterTriggered ? 1 : 0,
+              content_filter_triggered: [true, 1, 'true', '1'].includes(u.contentFilterTriggered) ? 1 : 0,
               token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
               agent_id: ev.agentId || d.agentId || null,
               created_at: pastOrNull(isoOrNull(ev.timestamp)),

@@ -387,3 +387,37 @@ test('impossible, numeric-text and future times are stored as unknown, not as an
   assert.deepEqual(column('SELECT created_at AS t FROM extra_usage ORDER BY rowid'), expected);
   assert.deepEqual(column('SELECT timestamp AS t FROM extra_turns ORDER BY rowid'), expected);
 });
+
+test('malformed token counts, times and charges of a CLI call are unknown and do not lower the spend', async () => {
+  const record = (/** @type {unknown} */ totalNanoAiu, /** @type {Record<string, any>} */ u) => ({ type: 'session.usage_record', timestamp: T, data: { usage: { model: 'm', copilotUsage: { totalNanoAiu }, ...u } } });
+  const { o } = await importEvents([
+    record('1500000000', { inputTokens: '100', outputTokens: 10, cacheReadTokens: 30, duration: 200, timeToFirstTokenMs: '50.5', cost: '0.5' }),
+    record(1e9, { inputTokens: 'many', outputTokens: -5, cacheReadTokens: '2bad', reasoningTokens: 0.5, duration: -100, timeToFirstTokenMs: false, cost: -1 }),
+    record('3000000000bad', { cost: '10bad' }), record(-1e9, { cost: [4] }), record(true, { cost: true }), record([2e9], {}), record(0, { cost: 0 }),
+    compaction(-7, {}, { inputTokens: 5, outputTokens: 'x', duration: 'y' }),
+  ]);
+  assert.deepEqual(query(o.outPath, `SELECT total_nano_aiu AS n, input_tokens AS i, output_tokens AS o, cache_read_tokens AS c, reasoning_tokens AS r,
+    duration_ms AS d, time_to_first_token_ms AS t, request_multiplier AS m FROM extra_usage ORDER BY rowid`), [
+    { n: 1.5e9, i: 100, o: 10, c: 30, r: null, d: 200, t: 50.5, m: 0.5 },
+    { n: 1e9, i: null, o: null, c: null, r: null, d: null, t: null, m: null },
+    ...[null, null, null, null].map((n) => ({ n, i: null, o: null, c: null, r: null, d: null, t: null, m: null })),
+    { n: 0, i: null, o: null, c: null, r: null, d: null, t: null, m: 0 },
+    { n: null, i: 5, o: null, c: null, r: null, d: null, t: null, m: null },
+  ]);
+});
+
+test('only an explicit content filter hit is stored as one', async () => {
+  const flags = [true, 1, 'true', '1', false, 0, 'false', '0', 2, -1, null, {}, 'unknown'];
+  const { o } = await importEvents(flags.map((contentFilterTriggered) => usageRecord(1, { contentFilterTriggered })));
+  assert.deepEqual(query(o.outPath, 'SELECT content_filter_triggered AS f FROM extra_usage ORDER BY rowid').map((/** @type {any} */ r) => r.f), flags.map((_, i) => (i < 4 ? 1 : 0)));
+});
+
+test('calls before the first prompt belong to the session, not to that prompt', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 's', [usageRecord(2), compaction(4), { type: 'user.message', timestamp: T, data: { content: 'first' } }, usageRecord(1)]);
+  const o = { ...opts(dir), dbPath: createStore(path.join(dir, 'store')) };
+  await buildHistory(o);
+  const d = await getDetails(o.dbPath, 'all', o.outPath);
+  assert.equal(d.topSessions[0].credits, 7);
+  assert.deepEqual(d.topPrompts.map((p) => [p.prompt, p.calls, p.credits]), [['first', 1, 1]]);
+});
