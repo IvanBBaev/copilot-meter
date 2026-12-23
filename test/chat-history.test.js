@@ -500,3 +500,30 @@ test('large journal splices retain every entry and later edits', async (t) => {
   assert.equal(state.requests[1], null);
   assert.equal(state.requests[count].requestId, 'last');
 });
+
+test('invalid archived CLI measurements do not skew totals or discard recorded spend', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'sample');
+  fs.mkdirSync(dir, { recursive: true });
+  const samples = [
+    { inputTokens: '100', outputTokens: 10, duration: 200, timeToFirstTokenMs: '50.5', cacheReadTokens: 30 },
+    { inputTokens: 'unknown', outputTokens: -5, duration: -100, timeToFirstTokenMs: false, cacheReadTokens: '2bad' },
+  ];
+  const events = samples.map((sample) => JSON.stringify({
+    type: 'session.usage_record', timestamp: new Date().toISOString(),
+    data: { usage: { ...sample, copilotUsage: { totalNanoAiu: 1000000000 } } },
+  }));
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.join('\n'));
+  await f.rebuild();
+  f.createStore();
+  const { totals, percentiles } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.calls, 2);
+  assert.equal(totals.credits, 2);
+  assert.equal(totals.avgContext, 100);
+  assert.equal(totals.outputTokens, 10);
+  assert.equal(totals.cacheReadTokens, 30);
+  assert.equal(totals.avgDurationMs, 200);
+  assert.equal(totals.avgTtftMs, 50.5);
+  assert.equal(percentiles.contextP95, 100);
+  assert.equal(percentiles.durationP50, 200);
+});
