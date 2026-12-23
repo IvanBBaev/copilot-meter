@@ -938,3 +938,29 @@ test('missing premium multipliers remain unknown without counting non-user calls
     assert.equal(row.missingMultipliers, 1);
   }
 });
+
+test('journal times govern dated reports even when only the snapshot has tokens', async (t) => {
+  const f = fixture(t);
+  const now = Date.now();
+  const requests = ['old', 'future'].map(requestId => ({
+    requestId, timestamp: now, result: { metadata: { promptTokens: 10 } },
+  }));
+  const journal = { sessionId: 'original', requests: [
+    { requestId: 'old', timestamp: Date.UTC(2001, 0, 1) },
+    { requestId: 'future', timestamp: now + 86400000 },
+    { requestId: 'unmeasured', timestamp: now },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  for (const sessionId of ['original', 'other']) {
+    fs.writeFileSync(path.join(f.chats, sessionId + '.json'), JSON.stringify({ sessionId, requests }));
+  }
+  const stats = await f.rebuild();
+  assert.equal(stats.vscodeRequests, 4);
+  f.createStore();
+  const recent = (await getDetails(f.dbPath, 'week', f.outPath)).vscode;
+  assert.equal(recent.totals.requests, 2);
+  assert.equal(recent.totals.promptTokens, 20);
+  const all = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
+  assert.equal(all.totals.promptTokens, 40);
+  assert.equal(all.daily.length, 2);
+});

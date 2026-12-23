@@ -292,6 +292,10 @@ async function importVscodeChat(vscodeUserDir, out) {
   files.sort((a, b) => Number(b.file.endsWith('.jsonl')) - Number(a.file.endsWith('.jsonl')));
   /** @type {Map<string, Map<string, ChatRow>>} */
   const sessions = new Map();
+  // A journal can retain the request date without its measurements. Keep those
+  // dates apart from measured sessions so they cannot create empty usage rows.
+  /** @type {Map<string, Map<string, string|null>>} */
+  const journalTimes = new Map();
   for (const { file, workspace } of files) {
     let state;
     try {
@@ -301,16 +305,29 @@ async function importVscodeChat(vscodeUserDir, out) {
     }
     const reqs = Array.isArray(state?.requests) ? state.requests : [];
     // No stable id: keep files separate even when two workspaces use the same filename.
-    const sessionId = chatId(state?.sessionId) ?? `anonymous:${sessions.size}:${path.basename(file)}`;
+    const stableSession = chatId(state?.sessionId);
+    const sessionId = stableSession ?? `anonymous:${sessions.size}:${path.basename(file)}`;
     /** @type {Map<string, ChatRow>} */
     const seen = sessions.get(sessionId) ?? new Map();
+    /** @type {Map<string, string|null>} */
+    const times = journalTimes.get(sessionId) ?? new Map();
+    const journal = file.endsWith('.jsonl');
     for (const r of reqs) {
       const m = r?.result?.metadata || {};
       const promptTokens = wholeMeasurement(m.promptTokens);
       const outputTokens = wholeMeasurement(m.outputTokens);
-      if (promptTokens === null && outputTokens === null) continue;
       // Without a stable request id even identical token counts can be separate calls.
-      const id = chatId(r.requestId);
+      const id = chatId(r?.requestId);
+      if (promptTokens === null && outputTokens === null) {
+        if (journal && stableSession && id && r.timestamp != null && !times.has(id)) {
+          const at = eventTimestamp(r.timestamp);
+          times.set(id, at);
+          journalTimes.set(sessionId, times);
+          const existing = seen.get(id);
+          if (existing && existing.created_at === undefined) existing.created_at = at;
+        }
+        continue;
+      }
       const details = r?.result?.details || null;
       // Only a standalone multiplier is pricing. A trailing fragment of a model
       // name, negative amount or malformed decimal must not create spend.
@@ -319,7 +336,9 @@ async function importVscodeChat(vscodeUserDir, out) {
       const row = {
         session_id: sessionId,
         request_id: id,
-        created_at: r.timestamp == null ? undefined : eventTimestamp(r.timestamp),
+        created_at: id && times.has(id) && (!journal || r.timestamp == null)
+          ? times.get(id)
+          : r.timestamp == null ? undefined : eventTimestamp(r.timestamp),
         model: m.resolvedModel || r.modelId || null,
         details,
         multiplier: mult ? measurement(Number(mult[1])) : null,
@@ -348,7 +367,7 @@ async function importVscodeChat(vscodeUserDir, out) {
         }
         // Only a missing time can be filled. A future journal time is deliberately
         // stored as null and must stay out of dated reports until a later rebuild.
-        if (previous.created_at === undefined && r.timestamp != null) {
+        if (previous.created_at === undefined && row.created_at !== undefined) {
           previous.created_at = row.created_at;
         }
         continue;
