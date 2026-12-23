@@ -773,3 +773,24 @@ test('chat tool rounds average only requests with a recorded list, including emp
   assert.equal(totals.toolRounds, 3);
   assert.equal(totals.toolRoundSamples, 2);
 });
+
+test('unmeasured token totals stay distinct from measured zero in both stores', async (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({
+    sessionId: 'one', requests: [{ requestId: 'a', result: { metadata: { outputTokens: 0 } } }],
+  }));
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (session_id, input_tokens, output_tokens, cache_write_tokens)
+    VALUES ('one', NULL, 0, 0);
+  ` });
+  const { totals, vscode } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.inputTokens, null);
+  assert.equal(totals.outputTokens, 0);
+  assert.equal(totals.cacheWriteTokens, 0);
+  assert.equal(totals.cacheReadTokens, null);
+  assert.equal(totals.reasoningTokens, null);
+  assert.equal(vscode.totals.promptTokens, null);
+  assert.equal(vscode.totals.outputTokens, 0);
+});

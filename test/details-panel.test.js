@@ -338,3 +338,16 @@ test('tool rounds show measured averages and distinguish missing lists from empt
   assert.ok((await render(0, 0)).includes('Tool rounds</div><div class="v">—</div>'));
   assert.ok((await render(0, 1)).includes('Tool rounds</div><div class="v">0</div>'));
 });
+
+test('missing context and token counts display a dash while measured zero remains visible', async () => {
+  const html = await renderDetails({
+    totals: { calls: 1, inputTokens: null, outputTokens: 0, avgContext: null, maxContext: null },
+    percentiles: { contextP50: null, contextP95: null },
+    vscode: { totals: { requests: 1, promptTokens: null, avgPrompt: null, outputTokens: 0 },
+      byModel: [], byWorkspace: [], daily: [] },
+  });
+  assert.ok(html.includes('Avg context</div><div class="v">—</div><div class="s">p50 — · p95 — · max —'));
+  assert.ok(html.includes('Tokens in / out</div><div class="v">— / 0</div>'));
+  assert.ok(html.includes('Prompt tokens</div><div class="v">—</div>'));
+  assert.ok(html.includes('Output tokens</div><div class="v">0</div>'));
+});

@@ -65,9 +65,9 @@ function usd(credits, cfg, compact = false) {
   return compact && value >= 100 ? usdWhole.format(value) : usdFull.format(value);
 }
 
-/** @param {number} n */
+/** @param {number|null|undefined} n */
 function tokens(n) {
-  n = Number(n || 0);
+  if (n == null) return '—';
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(0)}K`;
@@ -374,7 +374,7 @@ function activate(context) {
     md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
     if (last) {
       md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${formatCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
-      md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${last.contextTokens == null ? '—' : tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
+      md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
       if (warnContext(last.contextTokens)) md.appendMarkdown(`\n\n$(warning) Context reached the configured threshold of ${int.format(cfg.warnContextTokens)} tokens.`);
     }

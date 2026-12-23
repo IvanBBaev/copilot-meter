@@ -273,13 +273,13 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     q(`WITH ${P} SELECT
         COUNT(*) AS calls,
         COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits,
-        COALESCE(SUM(e.input_tokens), 0) AS inputTokens,
-        COALESCE(SUM(e.output_tokens), 0) AS outputTokens,
-        COALESCE(SUM(e.cache_read_tokens), 0) AS cacheReadTokens,
+        SUM(e.input_tokens) AS inputTokens,
+        SUM(e.output_tokens) AS outputTokens,
+        SUM(e.cache_read_tokens) AS cacheReadTokens,
         SUM(e.input_tokens) ${cacheSample} AS cacheMeasuredInput,
         SUM(e.cache_read_tokens) ${cacheSample} AS cacheMeasuredReads,
-        COALESCE(SUM(e.cache_write_tokens), 0) AS cacheWriteTokens,
-        COALESCE(SUM(e.reasoning_tokens), 0) AS reasoningTokens,
+        SUM(e.cache_write_tokens) AS cacheWriteTokens,
+        SUM(e.reasoning_tokens) AS reasoningTokens,
         COUNT(DISTINCT e.session_id) AS sessions,
         AVG(e.input_tokens) AS avgContext,
         MAX(e.input_tokens) AS maxContext,
@@ -394,7 +394,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
       FROM ${datedCalls} GROUP BY month ORDER BY month DESC`),
     q(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
-        COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
+        SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COUNT(v.tool_rounds) AS toolRoundSamples,
         COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, ${timeRange('v.created_at')}
