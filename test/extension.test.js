@@ -431,6 +431,14 @@ test('extension wiring', async (t) => {
     assert.match(lamp('stop').tooltip, /Warning: The usage cannot be read, so Copilot may be blocked until it can be read again/);
     assert.equal(lamp('stop').color.id, 'charts.yellow');
     assert.equal(warnings.filter((w) => /Hard stops are not enforced/.test(w.m)).length, 1);
+    // The hook failed as well. It blocks then, unless that is turned off.
+    fs.writeFileSync(path.join(paths.state, 'last-error'), `${at}\n`);
+    await commands['copilotMeter.refresh']();
+    assert.match(lamp('stop').tooltip, /^Hard stops are armed.*Warning: Copilot may be blocked until the usage can be read again\. The hook could not check usage/);
+    await setSettings({ hardStopFailClosed: false });
+    assert.match(lamp('stop').tooltip, /^Hard stops are not enforced: The hook could not check usage/);
+    await setSettings({ hardStopFailClosed: undefined });
+    fs.rmSync(path.join(paths.state, 'last-error'));
     failWith = null;
     await commands['copilotMeter.refresh']();
     assert.match(lamp('stop').tooltip, /^Hard stops are armed/);

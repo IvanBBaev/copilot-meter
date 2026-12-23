@@ -350,8 +350,10 @@ function activate(context) {
    */
   function limitProblem(unreadable = '') {
     const problem = hookProblem();
-    if (problem && problem.level === 'error') return problem;
     const warn = (/** @type {string} */ text) => ({ level: /** @type {const} */ ('warning'), text, fix: /** @type {const} */ ('') });
+    // Failed checks of a hook that blocks in that case: Copilot is stopped, not unlimited.
+    if (problem && hook && hook.state === 'failing' && !hook.blocking && hook.lastError > hook.lastOk && cfg.hardStopFailClosed) return warn(`Copilot may be blocked until the usage can be read again. ${problem.text}`);
+    if (problem && problem.level === 'error') return problem;
     if (unreadable) return warn(`The usage cannot be read, so Copilot ${cfg.hardStopFailClosed ? 'may be blocked until it can be read again' : 'may not be stopped at a limit'}. ${unreadable}`);
     if (problem || !cfg.importHistory) return problem;
     if (!chatNow && lastChatError) return warn(`The cost of Local chats could not be read, so it does not count: ${lastChatError}`);
