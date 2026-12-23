@@ -28,6 +28,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   /** @type {Array<{period: string, resolve: (value: unknown) => void, reject: (error: string) => void}>} */
   const pending = [];
   const webview = {
+    disposed: false,
     html: '',
     onDidReceiveMessage(/** @type {Function} */ listener) { commands.set('message', listener); },
   };
@@ -51,7 +52,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
         items.set(id, item);
         return item;
       },
-      createWebviewPanel: () => ({ webview, onDidDispose() {} }),
+      createWebviewPanel: () => ({ webview, onDidDispose() {}, dispose() { webview.disposed = true; } }),
       onDidChangeWindowState() {},
     },
   };
@@ -446,3 +447,32 @@ test('unattributed spend stays in period totals without inflating prompt or sess
   assert.ok(html.includes('Cost per prompt</div><div class="v">$0.05</div>'));
   assert.ok(html.includes('2 calls per prompt · 1 matched'));
 });
+
+test('deactivation prevents a pending details query from repopulating the panel', async () => {
+  const { commands, subscriptions, pending, webview } = fixture();
+  const opened = commands.get('copilotMeter.showDetails')();
+  for (const item of subscriptions) item?.dispose();
+  pending[0].resolve(detailsData());
+  await opened;
+  assert.equal(webview.html.length, 0);
+  assert.equal(webview.disposed, true);
+});
+
+for (const deactivate of [false, true]) {
+  test(`a queued history rebuild after a store change ${deactivate ? 'stops on deactivation' : 'runs while active'}`, async () => {
+    const { commands, config, history, subscriptions } = fixture({ importHistory: true });
+    const build = history.buildHistory;
+    let runs = 0;
+    history.buildHistory = async () => {
+      runs++;
+      return build();
+    };
+    const first = commands.get('copilotMeter.rebuildHistory')();
+    config.set('dbPath', '/other/session-store.db');
+    commands.get('configuration')({ affectsConfiguration: () => true });
+    if (deactivate) for (const item of subscriptions) item?.dispose();
+    await first;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runs, deactivate ? 1 : 2);
+  });
+}

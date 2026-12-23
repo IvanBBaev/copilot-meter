@@ -176,12 +176,12 @@ function activate(context) {
   const queryOpts = () => ({ cycleStartDay: cfg.billingCycleStartDay, topN: cfg.topN });
 
   async function rebuildHistory() {
-    if (rebuilding || !cfg.importHistory) return;
+    if (disposed || rebuilding || !cfg.importHistory) return;
     rebuilding = true;
     const { dbPath } = cfg;
     try {
       const stats = await buildHistory({ dbPath, copilotDir: path.dirname(dbPath), outPath: historyPath });
-      if (cfg.dbPath !== dbPath || !cfg.importHistory) return;
+      if (disposed || cfg.dbPath !== dbPath || !cfg.importHistory) return;
       historyFailed = false;
       historyStats = stats;
       await refresh();
@@ -415,7 +415,7 @@ function activate(context) {
     const d = highestLevel(status.dayPct, DAY_LEVELS);
     const mPrev = context.globalState.get(monthKey, 0);
     const dPrev = context.globalState.get(dayKey, 0);
-    const openDetails = (/** @type {string|undefined} */ a) => a && vscode.commands.executeCommand('copilotMeter.showDetails');
+    const openDetails = (/** @type {string|undefined} */ a) => !disposed && a && vscode.commands.executeCommand('copilotMeter.showDetails');
     if (m > mPrev) {
       context.globalState.update(monthKey, m);
       if (d > dPrev) context.globalState.update(dayKey, d);
@@ -427,6 +427,7 @@ function activate(context) {
   }
 
   async function showDetails() {
+    if (disposed) return;
     if (panel) {
       panel.reveal();
     } else {
@@ -471,7 +472,7 @@ function activate(context) {
     const source = cfg;
     // Period changes and history refreshes can overlap even with the same configuration.
     const version = ++renderVersion;
-    const current = () => version === renderVersion && source === cfg && panel === p;
+    const current = () => !disposed && version === renderVersion && source === cfg && panel === p;
     try {
       const [summary, details] = await Promise.all([
         getSummary(cfg.dbPath, history(), queryOpts()),
@@ -530,6 +531,8 @@ function activate(context) {
       stopRefresh?.();
       stopHistory?.();
       clearTimeout(startup);
+      panel?.dispose();
+      panel = undefined;
       item.dispose();
       for (const it of Object.values(lamps)) it.dispose();
     } }
