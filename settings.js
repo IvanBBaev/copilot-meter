@@ -94,8 +94,12 @@ function validateSetting(key, value) {
     case 'boolean':
       return typeof value === 'boolean' ? { ok: true, value } : { ok: false };
     case 'number': {
+      if (typeof value !== 'number' &&
+          (typeof value !== 'string' || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()))) {
+        return { ok: false };
+      }
       const n = Number(value);
-      if (value === '' || value === null || !Number.isFinite(n)) return { ok: false };
+      if (!Number.isFinite(n)) return { ok: false };
       if (def.integer && !Number.isInteger(n)) return { ok: false };
       if (def.min !== undefined && n < def.min) return { ok: false };
       if (def.max !== undefined && n > def.max) return { ok: false };
