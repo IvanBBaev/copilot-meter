@@ -167,6 +167,10 @@ function activate(context) {
   const warnedContext = new Set();
   const PAUSE_KEY = 'hardStopPausedUntil';
   const pausedUntil = () => Number(context.globalState.get(PAUSE_KEY, 0));
+  /** @param {number|null} count @returns {count is number} */
+  function warnContext(count) {
+    return count !== null && cfg.warnContextTokens > 0 && count >= cfg.warnContextTokens;
+  }
   const history = () => (cfg.importHistory ? historyPath : '');
   const queryOpts = () => ({ cycleStartDay: cfg.billingCycleStartDay, topN: cfg.topN });
 
@@ -256,7 +260,7 @@ function activate(context) {
 
     const costly = [];
     if (last && last.effort === 'max') costly.push('reasoning effort is max, the most expensive setting');
-    if (last && cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens) costly.push(`context is ${tokens(last.contextTokens)} tokens per call`);
+    if (last && warnContext(last.contextTokens)) costly.push(`context is ${tokens(last.contextTokens)} tokens per call`);
     setLamp(lamps.effort, 'spend-guard-warning', costly.length ? LAMP_COLORS.warning : LAMP_COLORS.off,
       costly.length ? `Live session: ${costly.join('; ')}` : 'No expensive settings in the live session');
 
@@ -370,9 +374,9 @@ function activate(context) {
     md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
     if (last) {
       md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${formatCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
-      md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
+      md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${last.contextTokens == null ? '—' : tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
-      if (Number(last.contextTokens) >= 400000) md.appendMarkdown('\n\n$(warning) Context of at least 400K tokens: every call in this session is expensive.');
+      if (warnContext(last.contextTokens)) md.appendMarkdown(`\n\n$(warning) Context reached the configured threshold of ${int.format(cfg.warnContextTokens)} tokens.`);
     }
     md.appendMarkdown('\n\n_Click for all metrics_');
     return md;
@@ -385,7 +389,7 @@ function activate(context) {
       warnedMaxEffort.add(session);
       vscode.window.showWarningMessage('Copilot: the running session uses reasoning effort "max", the most expensive setting. Consider High or Auto.');
     }
-    if (cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens && !warnedContext.has(session)) {
+    if (warnContext(last.contextTokens) && !warnedContext.has(session)) {
       warnedContext.add(session);
       vscode.window.showWarningMessage(`Copilot: the running session sends ${tokens(last.contextTokens)} tokens of context per call. A new session or /compact makes every later call cheaper.`);
     }

@@ -33,7 +33,10 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   };
   const vscode = {
     ThemeColor: class {}, StatusBarAlignment: {}, ViewColumn: {},
-    MarkdownString: class { appendMarkdown() {} },
+    MarkdownString: class {
+      value = '';
+      appendMarkdown(/** @type {string} */ text) { this.value += text; }
+    },
     commands: {
       registerCommand(/** @type {string} */ name, /** @type {Function} */ run) { commands.set(name, run); },
     },
@@ -298,4 +301,22 @@ test('cache rate distinguishes missing measurements from measured misses', async
   assert.match(await rendered(totals) ?? '', /^20(?:\.0)?%$/);
   assert.match(await rendered({ ...totals, cacheMeasuredReads: 0 }) ?? '', /^0(?:\.0)?%$/);
   assert.equal(await rendered({ cacheMeasuredInput: null, cacheMeasuredReads: null }), '—');
+});
+
+test('context tooltip, lamp and notification honor the same configured threshold', async () => {
+  for (const [limit, count, warn] of /** @type {Array<[number, number|null, boolean]>} */ ([
+    [0, 500000, false], [600000, 500000, false], [50000, 50000, true],
+    [50000, 49999, false], [50000, null, false], [50000, 0, false],
+  ])) {
+    const { items, warnings } = fixture({ warnContextTokens: limit }, {
+      lastSession: { id: 'one', lastAt: new Date().toISOString(), contextTokens: count },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    const text = items.get('copilotMeter.cost').tooltip.value;
+    assert.equal(text.includes('$(warning)'), warn, JSON.stringify({ limit, count }));
+    assert.equal(items.get('copilotMeter.lamp.effort').tooltip.includes('context is'), warn);
+    assert.equal(warnings.length, Number(warn));
+    if (count === null) assert.match(text, /context —/);
+    if (count === 0) assert.match(text, /context 0/);
+  }
 });

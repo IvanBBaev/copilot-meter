@@ -144,7 +144,7 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {number} calls
  * @property {string|null} effort Reasoning effort of the latest call.
  * @property {string|null} model Model of the latest call.
- * @property {number} contextTokens Input tokens of the latest call (current context size).
+ * @property {number|null} contextTokens Input tokens of the latest call (current context size).
  */
 
 /**
