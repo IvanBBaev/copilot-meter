@@ -78,18 +78,17 @@ async function readJsonl(file, onObject) {
  * Usage of Copilot CLI sessions that are not in session-store.db.
  * @param {string} copilotDir
  * @param {Set<string>} knownSessions
- * @param {string[]} out SQL statements are appended here.
  */
-async function importCliSessions(copilotDir, knownSessions, out) {
+async function* importCliSessions(copilotDir, knownSessions) {
   const stateDir = path.join(copilotDir, 'session-state');
-  if (!fs.existsSync(stateDir)) return { sessions: 0, calls: 0 };
-  let sessions = 0;
-  let calls = 0;
+  if (!fs.existsSync(stateDir)) return;
   for (const id of fs.readdirSync(stateDir)) {
     const file = path.join(stateDir, id, 'events.jsonl');
     if (knownSessions.has(id) || !fs.existsSync(file)) continue;
 
-    const sessionStart = out.length;
+    // Buffer only this session until we know it has usage worth importing.
+    /** @type {string[]} */
+    const out = [];
     let turn = -1;
     /** @type {string|null} */
     let effort = null;
@@ -146,11 +145,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
         default:
       }
     });
-    if (sessionCalls === 0) {
-      // Discard pending prompts until their session has usage to import.
-      out.length = sessionStart;
-      continue;
-    }
+    if (sessionCalls === 0) continue;
     out.push(insert('extra_sessions', {
       id,
       cwd: start.cwd || null,
@@ -160,10 +155,8 @@ async function importCliSessions(copilotDir, knownSessions, out) {
       summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
       created_at: eventTimestamp(start.startTime),
     }));
-    sessions += 1;
-    calls += sessionCalls;
+    yield { statements: out, calls: sessionCalls };
   }
-  return { sessions, calls };
 }
 
 /**
@@ -382,26 +375,38 @@ async function importVscodeChat(vscodeUserDir) {
 }
 
 /**
- * Serialize one statement at a time after chat deduplication. Split large rows
- * as bytes so a chunk boundary cannot corrupt a Unicode character.
- * @param {string[]} statements
- * @param {ChatRow[]} rows
+ * Stream CLI sessions before collecting chat rows for deduplication.
+ * Split large statements as bytes to preserve Unicode across chunk boundaries.
+ * @param {Parameters<typeof buildHistory>[0]} opts
+ * @param {Set<string>} known
+ * @param {HistoryStats} stats
  */
-function* historySql(statements, rows) {
+async function* historySql(opts, known, stats) {
   yield `PRAGMA journal_mode = OFF;\n${SCHEMA}\nBEGIN;\n`;
   /** @param {string} statement */
   function* line(statement) {
     const bytes = Buffer.from(statement + '\n');
     for (let i = 0; i < bytes.length; i += 65536) yield bytes.subarray(i, i + 65536);
   }
-  for (const statement of statements) yield* line(statement);
-  for (const row of rows) yield* line(insert('vscode_requests', row));
+  for await (const session of importCliSessions(opts.copilotDir, known)) {
+    for (const statement of session.statements) yield* line(statement);
+    stats.cliSessions++;
+    stats.cliCalls += session.calls;
+  }
+  const vscodeUserDir = opts.vscodeUserDir || path.join(os.homedir(), 'Library', 'Application Support', 'Code', 'User');
+  const vsc = await importVscodeChat(vscodeUserDir);
+  for (const row of vsc.rows) yield* line(insert('vscode_requests', row));
+  stats.vscodeSessions = vsc.sessions;
+  stats.vscodeRequests = vsc.requests;
+  stats.builtAt = new Date().toISOString();
+  yield* line(insert('meta', { key: 'stats', value: JSON.stringify(stats) }));
+  yield* line(insert('meta', { key: 'cliStore', value: path.resolve(opts.dbPath) }));
   yield 'COMMIT;\n';
 }
 
 /**
  * @param {string} dbFile
- * @param {Iterable<string | Buffer>} script
+ * @param {AsyncIterable<string | Buffer>} script
  */
 function execScript(dbFile, script) {
   return new Promise((resolve, reject) => {
@@ -435,29 +440,21 @@ function execScript(dbFile, script) {
  * @returns {Promise<HistoryStats>}
  */
 async function buildHistory(opts) {
-  const vscodeUserDir = opts.vscodeUserDir || path.join(os.homedir(), 'Library', 'Application Support', 'Code', 'User');
   const known = new Set(
     fs.existsSync(opts.dbPath)
       ? (await runQuery(opts.dbPath, 'SELECT DISTINCT session_id AS id FROM assistant_usage_events')).map((r) => r.id)
       : []
   );
 
-  /** @type {string[]} */
-  const stmts = [];
-  const cli = await importCliSessions(opts.copilotDir, known, stmts);
-  const vsc = await importVscodeChat(vscodeUserDir);
-  const builtAt = new Date().toISOString();
   /** @type {HistoryStats} */
-  const stats = { cliSessions: cli.sessions, cliCalls: cli.calls, vscodeSessions: vsc.sessions, vscodeRequests: vsc.requests, builtAt };
-  stmts.push(insert('meta', { key: 'stats', value: JSON.stringify(stats) }));
-  stmts.push(insert('meta', { key: 'cliStore', value: path.resolve(opts.dbPath) }));
+  const stats = { cliSessions: 0, cliCalls: 0, vscodeSessions: 0, vscodeRequests: 0, builtAt: '' };
 
   fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
   // Keep each build on the destination filesystem for an atomic rename.
   const staging = fs.mkdtempSync(`${opts.outPath}.tmp-`);
   try {
     const tmp = path.join(staging, 'history.db');
-    await execScript(tmp, historySql(stmts, vsc.rows));
+    await execScript(tmp, historySql(opts, known, stats));
     fs.renameSync(tmp, opts.outPath);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });

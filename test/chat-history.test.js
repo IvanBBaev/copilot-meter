@@ -1003,18 +1003,37 @@ test('history writes a large import incrementally and preserves every Unicode ti
     sessionId: 'two', customTitle: longTitle, requests: requests.slice(0, 1),
   }));
 
+  const root = path.dirname(f.dbPath);
+  for (const id of ['one', 'two', 'three']) {
+    const dir = path.join(root, 'session-state', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const usage = JSON.stringify({ type: 'session.usage_record', data: { usage: { model: longTitle } } });
+    fs.writeFileSync(path.join(dir, 'events.jsonl'), usage + '\n');
+  }
+  let opened = 0;
+  let openedAtFirstUsage = 0;
   // Observe input chunks on their way to the real SQLite child process.
   let largest = 0;
   const sandbox = {
     Buffer, module: { exports: /** @type {typeof import('../history')} */ ({}) },
     require(/** @type {string} */ name) {
       if (name === './usage') return require('../usage');
+      if (name === 'fs') return {
+        ...fs,
+        createReadStream(/** @type {string} */ file, /** @type {object} */ options) {
+          opened++;
+          return fs.createReadStream(file, options);
+        },
+      };
       if (name !== 'child_process') return require(name);
       return {
         spawn(/** @type {string} */ command, /** @type {string[]} */ args) {
           const child = require('node:child_process').spawn(command, args);
           const input = new (require('node:stream').PassThrough)({ highWaterMark: 1024 });
-          input.on('data', chunk => { largest = Math.max(largest, chunk.length); });
+          input.on('data', chunk => {
+            largest = Math.max(largest, chunk.length);
+            if (chunk.includes('INSERT INTO extra_usage')) openedAtFirstUsage ||= opened;
+          });
           input.pipe(child.stdin);
           return { stdin: input, stderr: child.stderr, on: child.on.bind(child) };
         },
@@ -1022,10 +1041,13 @@ test('history writes a large import incrementally and preserves every Unicode ti
     },
   };
   require('node:vm').runInNewContext(fs.readFileSync(require.resolve('../history'), 'utf8'), sandbox);
-  const root = path.dirname(f.dbPath);
-  await sandbox.module.exports.buildHistory({ dbPath: f.dbPath, copilotDir: root, outPath: f.outPath, vscodeUserDir: root });
+  const stats = await sandbox.module.exports.buildHistory({ dbPath: f.dbPath, copilotDir: root, outPath: f.outPath, vscodeUserDir: root });
   const result = await runQuery(f.outPath, 'SELECT title, COUNT(*) AS n FROM vscode_requests GROUP BY title ORDER BY n DESC');
   assert.deepEqual(result, [{ title, n: requests.length }, { title: longTitle, n: 1 }]);
+  assert.equal(stats.cliSessions, 3);
+  assert.equal(stats.cliCalls, 3);
+  assert.equal(openedAtFirstUsage, 1, 'write the first CLI session before reading the rest');
+  assert.deepEqual(await runQuery(f.outPath, 'SELECT DISTINCT model FROM extra_usage'), [{ model: longTitle }]);
   assert.ok(largest <= 65536, 'largest write: ' + largest);
 });
 
@@ -1069,4 +1091,19 @@ test('CLI reports an unpriced last session separately from a free one', async (t
   assert.match(report(), /Last session\s+—\s+1 call ·/);
   execFileSync('sqlite3', [db, 'UPDATE assistant_usage_events SET total_nano_aiu = 0']);
   assert.match(report(), /Last session\s+\$0\.00\s+1 call ·/);
+});
+
+test('a source error after streaming CLI usage preserves the previous history', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  const previous = fs.readFileSync(f.outPath);
+  const root = path.dirname(f.outPath);
+  const dir = path.join(root, 'session-state', 'one');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), JSON.stringify({ type: 'session.usage_record' }));
+  fs.writeFileSync(path.join(root, 'workspaceStorage'), 'not a directory');
+  const before = fs.readdirSync(root);
+  await assert.rejects(f.rebuild(), { code: 'ENOTDIR' });
+  assert.deepEqual(fs.readFileSync(f.outPath), previous);
+  assert.deepEqual(fs.readdirSync(root), before);
 });
