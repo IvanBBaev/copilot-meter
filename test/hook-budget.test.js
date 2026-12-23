@@ -372,3 +372,12 @@ test('a monthly hook warning cannot lower the daily warning already shown', opti
   hook.run('agentStop');
   assert.match(fs.readFileSync(hook.log, 'utf8'), /day 300% reached/);
 });
+
+test('the hook report includes the local date of a pause expiry', options, (t) => {
+  const hook = fixture(t, 0, '10', '1');
+  const until = Math.floor(Date.now() / 1000) + 86400;
+  fs.writeFileSync(path.join(path.dirname(hook.dbPath), 'config.env'),
+    'TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=' + until);
+  const local = execFileSync('/bin/date', ['-r', String(until), '+%Y-%m-%d %H:%M'], { encoding: 'utf8' });
+  assert.ok(hook.run('report').includes('Hard stops: paused until ' + local.trim()));
+});

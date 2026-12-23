@@ -285,7 +285,7 @@ function activate(context) {
     const stopLamp = setLamp.bind(null, lamps.stop, 'spend-guard-stop');
     if (!cfg.hardStopEnabled) stopLamp(LAMP_COLORS.off, 'Hard stops are off');
     else if (!hasLimits) stopLamp(LAMP_COLORS.off, 'Hard stops enabled with no limits configured');
-    else if (paused) stopLamp(LAMP_COLORS.warning, `Hard stops paused until ${new Date(pausedUntil() * 1000).toLocaleTimeString()}`);
+    else if (paused) stopLamp(LAMP_COLORS.warning, `Hard stops paused until ${new Date(pausedUntil() * 1000).toLocaleString()}`);
     else if (reached.length) stopLamp(LAMP_COLORS.error, `Hard stop reached (${reached.join(', ')}). Configured to ${action}.`);
     else stopLamp(undefined, 'Hard stops are armed');
 
@@ -751,7 +751,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   const groups = [...new Set(SETTINGS.map((def) => def.group))];
   const nowSec = Date.now() / 1000;
   const pauseHtml = pausedUntil > nowSec
-    ? `<div class="pause">Hard stops are paused until ${escapeHtml(new Date(pausedUntil * 1000).toLocaleTimeString())}. <button data-pause="0">Resume now</button></div>`
+    ? `<div class="pause">Hard stops are paused until ${escapeHtml(new Date(pausedUntil * 1000).toLocaleString())}. <button data-pause="0">Resume now</button></div>`
     : `<div class="pause">Pause hard stops for <button data-pause="60">1 hour</button> <button data-pause="240">4 hours</button> <button data-pause="1440">24 hours</button></div>`;
   const settingsHtml = `<details id="settings"><summary>Settings</summary>
     <div class="setgroups">${groups.map((g) => `<fieldset><legend>${escapeHtml(g)}</legend>

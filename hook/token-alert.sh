@@ -320,7 +320,7 @@ summary() {
   fi
   if [ "$HARD_STOP" = "1" ]; then
     if (( HARD_PAUSED_UNTIL > now )); then
-      printf 'Hard stops: paused until %s\n' "$(date -r "$HARD_PAUSED_UNTIL" '+%H:%M')"
+      printf 'Hard stops: paused until %s\n' "$(date -r "$HARD_PAUSED_UNTIL" '+%Y-%m-%d %H:%M')"
     else
       printf 'Hard stops: session %s · day %s · month %s credits (0 = off)\n' "$HARD_SESSION" "$HARD_DAY" "$HARD_MONTH"
     fi

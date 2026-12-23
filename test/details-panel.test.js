@@ -539,3 +539,21 @@ test('a late pause cannot overwrite a shared hook directory after switching data
   assert.match(hookFiles.get('/one/hooks/token-alert/config.env') ?? '', /^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=0$/m);
   pending.at(-1)?.resolve(detailsData());
 });
+
+test('a 24-hour pause shows the local expiry date in the lamp and settings', async () => {
+  const { commands, items, pending, state, webview } = fixture({
+    hardStopEnabled: true, hardStopDailyCredits: 1,
+  }, { dayCredits: 1, monthCredits: 1 });
+  const open = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await open;
+  const pause = commands.get('message')({ type: 'pauseHardStops', minutes: 1440 });
+  await new Promise(resolve => setImmediate(resolve));
+  pending[1].resolve(detailsData());
+  await pause;
+  await commands.get('copilotMeter.refresh')();
+  const key = [...state.keys()].find(k => k.endsWith('-hardStopPausedUntil'));
+  const expiry = new Date(state.get(key) * 1000).toLocaleString();
+  assert.ok(webview.html.includes('paused until ' + expiry));
+  assert.ok(items.get('copilotMeter.lamp.stop').tooltip.includes('paused until ' + expiry));
+});
