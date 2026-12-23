@@ -309,3 +309,12 @@ for (const impl of /** @type {const} */ (['node', 'bash'])) {
     assert.equal(alerts.hookNotifiedEffort(h.state, sid), true);
   });
 }
+
+test('budget alerts of one session store do not silence those of another', () => {
+  const a = /** @type {any} */ (input({ live: false }));
+  const other = { ...a, cfg: { ...cfg, dbPathRaw: '~/secret-name/session-store.db', dbPath: '/home/u/secret-name/session-store.db' } };
+  assert.deepEqual(alerts.collect(a).map((n) => n.kind), ['month']);
+  assert.deepEqual(alerts.collect(other).map((n) => n.kind), ['month']);
+  assert.deepEqual([...alerts.collect(a), ...alerts.collect(other)], [], 'each once');
+  assert.doesNotMatch(fs.readdirSync(a.dir).join(' '), /secret-name/, 'marker names do not contain the path');
+});

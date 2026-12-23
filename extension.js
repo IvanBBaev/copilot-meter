@@ -965,7 +965,7 @@ function activate(context) {
   function migrateAlertState() {
     const keys = typeof context.globalState.keys === 'function' ? context.globalState.keys() : [];
     try {
-      const legacy = alerts.migrateLegacy(alertDir, keys.map((k) => [k, Number(context.globalState.get(k, 0))]), new Date(), cfg.billingCycleStartDay, cfg.monthlyBudget);
+      const legacy = alerts.migrateLegacy(alertDir, keys.map((k) => [k, Number(context.globalState.get(k, 0))]), new Date(), cfg.billingCycleStartDay, cfg.monthlyBudget, alerts.storeKey(cfg));
       for (const k of legacy) context.globalState.update(k, undefined);
     } catch (err) {
       logError('Could not migrate the alert state', err);
