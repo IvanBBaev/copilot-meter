@@ -133,7 +133,7 @@ function answerAsk(stateDir, id, answer, now) {
 
 /**
  * The dialog for a question: what was reached, the amounts, and what continuing means, each in its
- * own paragraph. Stop comes first: it is the default button and what Escape means.
+ * own paragraph. Stop comes first: it is the default button, and Escape and Cancel mean the same.
  * @param {Ask} a
  * @returns {{ title: string, detail: string, buttons: Array<{ title: string, answer: Answer }> }}
  */

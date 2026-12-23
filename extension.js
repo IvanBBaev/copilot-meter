@@ -381,7 +381,9 @@ function activate(context) {
     for (const a of asks) {
       // A dialog in the middle of the window: a notification is easily missed while the hook waits.
       const d = hookAsk.dialogOf(a);
-      const buttons = d.buttons.map((b) => ({ title: b.title, isCloseAffordance: b.answer === 'stop' }));
+      // Stop is first and has no isCloseAffordance: VS Code would then focus the first Continue, and
+      // Enter would go past the limit. VS Code adds a Cancel button, which is Stop as well.
+      const buttons = d.buttons.map((b) => ({ title: b.title }));
       vscode.window.showWarningMessage(d.title, { modal: true, detail: d.detail }, ...buttons).then((/** @type {vscode.MessageItem|undefined} */ choice) => {
         const answer = d.buttons.find((b) => b.title === choice?.title)?.answer || 'stop';
         const allowed = answer !== 'stop';

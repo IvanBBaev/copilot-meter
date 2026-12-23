@@ -597,7 +597,7 @@ test('extension wiring', async (t) => {
     const [title, options, ...buttons] = asked[0];
     assert.deepEqual([title, options.modal], ['Copilot Spend Guard: hard stop', true]);
     assert.match(options.detail, /^Daily limit reached\n\nNo answer by .+ stops Copilot\.$/);
-    assert.deepEqual(buttons, [{ title: 'Stop', isCloseAffordance: true }, { title: 'Allow $20 more', isCloseAffordance: false }]);
+    assert.deepEqual(buttons, [{ title: 'Stop' }, { title: 'Allow $20 more' }], 'Stop is the default button, so Enter does not continue');
     assert.ok(Date.now() / 1000 - Number(fs.readFileSync(path.join(paths.state, 'vscode-alive'), 'utf8')) < 30);
     click = false;
     put('question-that-is-closed');

@@ -220,8 +220,8 @@ stops need the hook.
 The hook checks the limits before every Copilot CLI tool call. At a limit it holds the call and VS
 Code asks in a dialog:
 
-- **Stop** refuses the call and tells the agent to stop and report to you. It is the default button, and
-  Escape means the same. The session stays stopped until **you send it a new prompt**. Raising the limit,
+- **Stop** refuses the call and tells the agent to stop and report to you. It is the default button;
+  **Cancel** and Escape mean the same. The session stays stopped until **you send it a new prompt**. Raising the limit,
   pausing hard stops, or a new day or billing month also lifts it.
 - **Continue this session** lets only this session go on.
 - **Continue all sessions** lets every session go on: today for a session or daily limit, this billing month
