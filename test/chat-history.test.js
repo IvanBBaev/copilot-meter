@@ -484,6 +484,31 @@ test('partial journal measurements retain the other token count from the same sn
   ]);
 });
 
+test('a missing journal timestamp can use the matching snapshot without moving dated requests', async (t) => {
+  const f = fixture(t);
+  const now = Date.now();
+  const old = Date.UTC(2001, 0, 1);
+  const requests = ['missing', 'dated', 'future'].map((requestId) => ({
+    requestId, timestamp: now, result: { metadata: { promptTokens: 10 } },
+  }));
+  const snapshot = { sessionId: 'one', requests };
+  const journal = { sessionId: 'one', requests: [
+    { requestId: 'missing', result: { metadata: { promptTokens: 12 } } },
+    { ...requests[1], timestamp: old },
+    { ...requests[2], timestamp: now + 86400000 },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  await f.rebuild();
+  f.createStore();
+  const recent = (await getDetails(f.dbPath, 'week', f.outPath)).vscode;
+  assert.equal(recent.totals.requests, 1);
+  assert.equal(recent.totals.promptTokens, 12);
+  const all = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
+  assert.equal(all.totals.requests, 3);
+  assert.equal(all.daily.length, 2);
+});
+
 test('large journal splices retain every entry and later edits', async (t) => {
   const f = fixture(t);
   const file = path.join(f.chats, 'large.jsonl');

@@ -283,6 +283,11 @@ async function importVscodeChat(vscodeUserDir, out) {
         // Fill missing measurements without overwriting journal values, including zero.
         previous.prompt_tokens ??= promptTokens;
         previous.output_tokens ??= outputTokens;
+        // Only a missing time can be filled. A future journal time is deliberately
+        // stored as null and must stay out of dated reports until a later rebuild.
+        if (previous.created_at === undefined && r.timestamp != null) {
+          previous.created_at = eventTimestamp(r.timestamp);
+        }
         continue;
       }
       const details = r?.result?.details || null;
@@ -290,7 +295,7 @@ async function importVscodeChat(vscodeUserDir, out) {
       const row = {
         session_id: sessionId,
         request_id: r.requestId || null,
-        created_at: eventTimestamp(r.timestamp),
+        created_at: r.timestamp == null ? undefined : eventTimestamp(r.timestamp),
         model: m.resolvedModel || r.modelId || null,
         details,
         multiplier: mult ? Number(mult[1]) : null,
