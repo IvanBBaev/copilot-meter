@@ -33,8 +33,8 @@ const PERIOD_OPTIONS = [
 /** @type {SettingDef[]} */
 const SETTINGS = [
   // Budget
-  { key: 'monthlyBudget', group: 'Budget', type: 'number', default: 1900, min: 1, step: 100, label: 'Monthly budget (AI credits)', description: 'AI credits included per user per month.' },
-  { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0, step: 0.001, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD.' },
+  { key: 'monthlyBudget', group: 'Budget', type: 'number', default: 1900, min: 1, label: 'Monthly budget (AI credits)', description: 'AI credits included per user per month.' },
+  { key: 'usdPerCredit', group: 'Budget', type: 'number', default: 0.01, min: 0, label: 'Price per AI credit (USD)', description: 'Price of one AI credit in USD.' },
   { key: 'workdays', group: 'Budget', type: 'number', default: 21, min: 1, max: 31, step: 1, label: 'Working days per month', description: 'Used to derive the daily budget from the monthly budget.' },
   { key: 'billingCycleStartDay', group: 'Budget', type: 'number', integer: true, default: 1, min: 1, max: 28, step: 1, label: 'Billing cycle starts on day', description: 'Day of the month on which the billing month starts. "This month" and the forecast follow it.' },
 
@@ -42,8 +42,8 @@ const SETTINGS = [
   { key: 'statusBarPeriod', group: 'Status bar', type: 'enum', default: 'month', options: PERIOD_OPTIONS, label: 'Main amount', description: 'Which total the status bar shows.' },
   { key: 'statusBarSecondPeriod', group: 'Status bar', type: 'enum', default: 'none', options: [{ value: 'none', label: 'None' }, ...PERIOD_OPTIONS], label: 'Second amount', description: 'An optional second total shown before the main one, e.g. today next to the month.' },
   { key: 'colorBy', group: 'Status bar', type: 'enum', default: 'month', options: [{ value: 'month', label: 'Monthly budget' }, { value: 'day', label: 'Daily budget' }, { value: 'off', label: 'No colour' }], label: 'Colour follows', description: 'Which budget turns the status bar item yellow and red.' },
-  { key: 'warningAtPercent', group: 'Status bar', type: 'number', default: 75, min: 1, step: 5, label: 'Yellow at (% of budget)', description: 'Percent of the chosen budget at which the item turns yellow.' },
-  { key: 'errorAtPercent', group: 'Status bar', type: 'number', default: 100, min: 1, step: 5, label: 'Red at (% of budget)', description: 'Percent of the chosen budget at which the item turns red.' },
+  { key: 'warningAtPercent', group: 'Status bar', type: 'number', default: 75, min: 1, label: 'Yellow at (% of budget)', description: 'Percent of the chosen budget at which the item turns yellow.' },
+  { key: 'errorAtPercent', group: 'Status bar', type: 'number', default: 100, min: 1, label: 'Red at (% of budget)', description: 'Percent of the chosen budget at which the item turns red.' },
   { key: 'statusBarLamps', group: 'Status bar', type: 'boolean', default: true, label: 'Show warning lamps', description: 'Four lamps left of the amount: budget (green, yellow, red), expensive settings in the live session, hard stops (off, armed, paused, reached) and live session. Replaces the pulse icon.' },
   { key: 'showLiveIndicator', group: 'Status bar', type: 'boolean', default: true, label: 'Pulse icon while a session is running', description: 'Show a pulse icon while a Copilot CLI session is making model calls.' },
   { key: 'refreshSeconds', group: 'Status bar', type: 'number', default: 30, min: 5, step: 5, label: 'Refresh every (seconds)', description: 'How often the status bar re-reads the usage data.' },
@@ -62,11 +62,11 @@ const SETTINGS = [
 
   // Hard stops: the hook denies tool calls, which ends the agent's run. Off unless enabled.
   { key: 'hardStopEnabled', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Enable hard stops', description: 'Let the token-alert hook block Copilot CLI tool calls once a limit below is reached. A blocked session cannot continue working until the limit is raised, hard stops are paused, or the period resets.' },
-  { key: 'hardStopSessionCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 50, label: 'Stop a session at (AI credits, 0 = off)', description: 'Block further tool calls in a session once it has used this many AI credits.' },
-  { key: 'hardStopDailyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 50, label: 'Stop for the day at (AI credits, 0 = off)', description: 'Block tool calls in every session once today\'s usage reaches this many AI credits.' },
-  { key: 'hardStopMonthlyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, step: 100, label: 'Stop for the month at (AI credits, 0 = off)', description: 'Block tool calls in every session once this billing month\'s usage reaches this many AI credits.' },
+  { key: 'hardStopSessionCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, label: 'Stop a session at (AI credits, 0 = off)', description: 'Block further tool calls in a session once it has used this many AI credits.' },
+  { key: 'hardStopDailyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, label: 'Stop for the day at (AI credits, 0 = off)', description: 'Block tool calls in every session once today\'s usage reaches this many AI credits.' },
+  { key: 'hardStopMonthlyCredits', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 0, min: 0, label: 'Stop for the month at (AI credits, 0 = off)', description: 'Block tool calls in every session once this billing month\'s usage reaches this many AI credits.' },
   { key: 'hardStopAskToContinue', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: true, label: 'Ask whether to continue', description: 'When a limit is reached, hold the tool call and show a dialog with Stop / Continue this session / Continue all sessions. No answer within 60 seconds stops. When off, the call is blocked without asking.' },
-  { key: 'hardStopRepeatUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 1000, min: 0, step: 100, label: 'After Continue, ask again every (USD, 0 = never)', description: 'After you choose Continue, the dialog comes back each time this much more has been spent.' },
+  { key: 'hardStopRepeatUsd', group: 'Hard stops (Copilot CLI hook)', type: 'number', default: 1000, min: 0, label: 'After Continue, ask again every (USD, 0 = never)', description: 'After you choose Continue, the dialog comes back each time this much more has been spent.' },
   { key: 'hardStopMaxEffort', group: 'Hard stops (Copilot CLI hook)', type: 'boolean', default: false, label: 'Block sessions running on max effort', description: 'Block tool calls in a session whose latest model call used reasoning effort "max".' },
 
   // Details view
@@ -77,7 +77,7 @@ const SETTINGS = [
 
   // Data
   { key: 'importHistory', group: 'Data', type: 'boolean', default: true, label: 'Import older sessions and VS Code Chat', description: 'Import Copilot CLI sessions that exist only as events.jsonl, and VS Code Chat requests, into the extension\'s own history database.' },
-  { key: 'historyRebuildMinutes', group: 'Data', type: 'number', default: 15, min: 1, step: 5, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
+  { key: 'historyRebuildMinutes', group: 'Data', type: 'number', default: 15, min: 1, label: 'Re-import every (minutes)', description: 'How often the history database is rebuilt.' },
   { key: 'dbPath', group: 'Data', type: 'string', default: '', label: 'Path to session-store.db', description: 'Path to the Copilot CLI session-store.db. Empty uses $COPILOT_HOME or ~/.copilot.' },
 ];
 

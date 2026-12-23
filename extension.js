@@ -632,7 +632,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     } else if (def.type === 'enum') {
       input = `<select id="${id}" data-key="${def.key}" data-type="enum">${(def.options || []).map((o) => `<option value="${escapeHtml(o.value)}" ${o.value === value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}</select>`;
     } else if (def.type === 'number') {
-      input = `<input type="number" id="${id}" data-key="${def.key}" data-type="number" value="${escapeHtml(value)}" ${def.min !== undefined ? `min="${def.min}"` : ''} ${def.max !== undefined ? `max="${def.max}"` : ''} step="${def.step ?? 'any'}">`;
+      input = `<input type="number" id="${id}" data-key="${def.key}" data-type="number" required value="${escapeHtml(value)}" ${def.min !== undefined ? `min="${def.min}"` : ''} ${def.max !== undefined ? `max="${def.max}"` : ''} step="${def.step ?? 'any'}">`;
     } else {
       input = `<input type="text" id="${id}" data-key="${def.key}" data-type="string" value="${escapeHtml(value)}" placeholder="default">`;
     }
@@ -733,7 +733,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     settings.addEventListener('toggle', () => vscode.setState({ settingsOpen: settings.open }));
     settings.querySelectorAll('[data-key]').forEach((el) => el.addEventListener('change', () => {
       if (!el.checkValidity()) return;
-      const value = el.dataset.type === 'boolean' ? el.checked : el.dataset.type === 'number' ? Number(el.value) : el.value;
+      const value = el.dataset.type === 'boolean' ? el.checked : el.value;
       vscode.postMessage({ type: 'setting', key: el.dataset.key, value });
     }));
     settings.querySelectorAll('[data-pause]').forEach((b) => b.addEventListener('click', () => vscode.postMessage({ type: 'pauseHardStops', minutes: Number(b.dataset.pause) })));

@@ -29,7 +29,8 @@ function fixture() {
     },
   };
   const usage = {
-    PERIOD_LABELS: require('../usage').PERIOD_LABELS,
+    ...require('../usage'),
+    insights: () => [],
     getSummary: async () => ({}),
     getDetails: (/** @type {string} */ db, /** @type {string} */ period) =>
       new Promise((resolve, reject) => pending.push({ period, resolve, reject })),
@@ -48,6 +49,27 @@ function fixture() {
 
   return { commands, config, pending, webview };
 }
+
+test('numeric controls require explicit values and accept their defaults', async () => {
+  const { commands, pending, webview } = fixture();
+  const opened = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve({
+    period: 'month', totals: {}, percentiles: {}, vscode: {}, refs: [], files: [],
+    byTokenType: [], byInitiator: [], byEffort: [], byModel: [], byContext: [], byFinish: [],
+    byRepo: [], topSessions: [], topPrompts: [], hourly: [], weekday: [], daily: [], weekly: [], monthly: [],
+  });
+  await opened;
+  for (const def of require('../settings').SETTINGS.filter((item) => item.type === 'number')) {
+    const tag = webview.html.match(new RegExp('<input type="number" id="set-' + def.key + '"[^>]*>'))?.[0];
+    assert.ok(tag, def.key);
+    const step = tag.match(/step="([^"]+)"/)?.[1];
+    if (step !== 'any') {
+      const count = (def.default - (def.min ?? def.default)) / Number(step);
+      assert.ok(Math.abs(count - Math.round(count)) < 1e-8, def.key);
+    }
+    assert.match(tag, /\brequired\b/, def.key);
+  }
+});
 
 test('only the latest details request can render a result or error', async () => {
   const { commands, pending, webview } = fixture();
