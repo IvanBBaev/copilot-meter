@@ -834,3 +834,25 @@ test('journal replay supports append, truncation and deletion without creating a
     { requestId: 'keep' }, { requestId: 'new', result: { metadata: { outputTokens: 0 } } },
   ] });
 });
+
+test('unattributed calls contribute spend without inventing a session or prompt', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, turn_index, created_at, total_nano_aiu) VALUES
+      (1, 'known', 0, datetime('now', '-10 seconds'), 1000000000),
+      (2, '  ', 0, datetime('now', '-5 seconds'), 2000000000),
+      (3, NULL, 0, datetime('now'), 3000000000);
+  ` });
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  assert.equal(summary.hourCredits, 6);
+  assert.equal(summary.lastSession?.id, 'known');
+  const details = await getDetails(f.dbPath, 'all', f.outPath, { topN: 1 });
+  assert.equal(details.totals.calls, 3);
+  assert.equal(details.totals.credits, 6);
+  assert.equal(details.totals.sessions, 1);
+  assert.equal(details.byRepo[0].sessions, 1);
+  assert.equal(details.topSessions[0].id, 'known');
+  assert.equal(details.topPrompts[0].sid, 'known');
+});
