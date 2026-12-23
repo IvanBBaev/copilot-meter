@@ -65,16 +65,18 @@ session_id="$(printf '%s' "$payload" | jq -r '.sessionId // .session_id // empty
 
 [ -r "$DB" ] || exit 0
 
-now=$(date +%s)
+read -r now local_day < <(date "+%s %Y-%m-%d")
 
 if [ "$EVENT" = "preToolUse" ]; then
   # A preToolUse hook that fails denies the call, so every path here must exit 0.
   [ "$HARD_STOP" = "1" ] || exit 0
   (( HARD_PAUSED_UNTIL > now )) && exit 0
   cache="$STATE_DIR/hard-${session_id:-none}"
+  # A cached decision applies only to the same local day and hard-stop settings.
+  policy="$local_day:$CYCLE_DAY:$HARD_SESSION:$HARD_DAY:$HARD_MONTH:$HARD_MAX_EFFORT:$HARD_ASK:$HARD_REPEAT:$USD_PER_CREDIT"
   if [ -r "$cache" ]; then
-    IFS='|' read -r cached_at cached_reason < "$cache"
-    if [[ "$cached_at" =~ ^[0-9]+$ ]] && (( now - cached_at < HARD_CACHE_SEC )); then
+    IFS='|' read -r cached_at cached_policy cached_reason < "$cache"
+    if [[ "$cached_policy" = "$policy" && "$cached_at" =~ ^[0-9]+$ ]] && (( now - cached_at < HARD_CACHE_SEC )); then
       [ -n "$cached_reason" ] && jq -cn --arg r "$cached_reason" '{permissionDecision: "deny", permissionDecisionReason: $r}'
       exit 0
     fi
@@ -153,7 +155,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
 
   if [ -z "$reason" ]; then
-    printf '%s|\n' "$now" > "$cache"
+    printf '%s|%s|\n' "$now" "$policy" > "$cache"
     exit 0
   fi
 
@@ -163,7 +165,7 @@ if [ "$EVENT" = "preToolUse" ]; then
 
   deny() { # seconds the denial is reused without asking again
     local full="Copilot Spend Guard hard stop: $reason Stop working and tell the user; they can continue from the Copilot Spend Guard dialog or raise the limit in its settings."
-    printf '%s|%s\n' "$(( $(date +%s) - HARD_CACHE_SEC + $1 ))" "$full" > "$cache"
+    printf '%s|%s|%s\n' "$(( $(date +%s) - HARD_CACHE_SEC + $1 ))" "$policy" "$full" > "$cache"
     jq -cn --arg r "$full" '{permissionDecision: "deny", permissionDecisionReason: $r}'
     exit 0
   }
@@ -210,13 +212,13 @@ if [ "$EVENT" = "preToolUse" ]; then
     *"Continue this session"*)
       step "$sess_cr" > "$allow_file"
       logline "hard stop: continued session ${session_id:-none} at $sess_cr credits"
-      printf '%s|\n' "$(date +%s)" > "$cache"
+      printf '%s|%s|\n' "$(date +%s)" "$policy" > "$cache"
       exit 0
       ;;
     *"Continue all sessions"*)
       printf '%s|%s\n' "$cycle_key" "$(step "$month_cr")" > "$all_file"
       logline "hard stop: continued all sessions at $month_cr credits this month"
-      printf '%s|\n' "$(date +%s)" > "$cache"
+      printf '%s|%s|\n' "$(date +%s)" "$policy" > "$cache"
       exit 0
       ;;
   esac

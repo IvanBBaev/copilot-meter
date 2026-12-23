@@ -133,12 +133,9 @@ test('a continuation for all sessions is scoped to the configured cycle', option
   const hook = fixture(t, 1000000000, '1', '1');
   const root = path.dirname(hook.dbPath);
   const config = path.join(root, 'config.env');
-  const cache = path.join(root, 'state', 'hard-sample');
   fs.writeFileSync(config, 'TOKEN_ALERT_CYCLE_START_DAY=2\n');
   assert.equal(hook.checkStop('MONTH', false, true), '');
-  fs.unlinkSync(cache);
   assert.equal(hook.checkStop('MONTH'), '');
-  fs.unlinkSync(cache);
   fs.writeFileSync(config, 'TOKEN_ALERT_CYCLE_START_DAY=3\n');
   assert.equal(JSON.parse(hook.checkStop('MONTH')).permissionDecision, 'deny');
 });
@@ -163,4 +160,15 @@ test('a future call in the same session cannot trigger its hard stop', options, 
 test('hard stops read the literal store path when COPILOT_HOME contains URI delimiters', options, (t) => {
   const hook = fixture(t, 1000000000, '1', '1', 'copilot #1?%20-');
   assert.equal(JSON.parse(hook.checkStop('MONTH')).permissionDecision, 'deny');
+});
+
+test('a limit change invalidates both cached approvals and denials', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  const config = path.join(path.dirname(hook.dbPath), 'config.env');
+  fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_SESSION=2\n');
+  assert.equal(hook.checkStop('SESSION'), '');
+  fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_SESSION=1\n');
+  assert.equal(JSON.parse(hook.checkStop('SESSION')).permissionDecision, 'deny');
+  fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_SESSION=2\n');
+  assert.equal(hook.checkStop('SESSION'), '');
 });
