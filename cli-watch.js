@@ -27,7 +27,8 @@ function clock(d) {
 }
 
 /**
- * The watch line.
+ * The watch line. The percentage is rounded down: 100% means that the budget is used up. A session
+ * whose calls have no recorded cost shows a dash, not $0.00.
  * @param {Summary} summary
  * @param {CliBudget} budget
  * @param {Date} [now]
@@ -36,13 +37,13 @@ function watchLine(summary, budget, now = new Date()) {
   const status = computeStatus(summary, budget, now);
   const last = summary.lastSession;
   const session = last
-    ? `session ${usd(last.credits, budget)} (${int(last.calls)} call${last.calls === 1 ? '' : 's'}${isLive(summary, now.getTime()) ? ', live' : ''})`
+    ? `session ${last.credits == null ? '—' : usd(last.credits, budget)} (${int(last.calls)} call${last.calls === 1 ? '' : 's'}${isLive(summary, now.getTime()) ? ', live' : ''})`
     : 'session -';
   return [
     clock(now),
     session,
     `today ${usd(summary.dayCredits, budget)}`,
-    `month ${usd(summary.monthCredits, budget)} (${int(status.monthPct)}%)`,
+    `month ${usd(summary.monthCredits, budget)} (${int(Math.floor(Number(status.monthPct.toFixed(9))))}%)`,
     `last hour ${usd(summary.hourCredits, budget)}/h`,
   ].join('  ·  ');
 }

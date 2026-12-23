@@ -9,7 +9,7 @@ const { ROOT, tempDir, sqlite } = require('./helpers');
 const { BASH_OK } = require('./hook-helpers');
 const { billingCycle } = require('../usage');
 const { parseOptions, parseDay, periodStart, readHookConfig, budgetFrom, parseReportArgs, clip, formatSummary } = require('../cli-report');
-const { parseWatchArgs } = require('../cli-watch');
+const { parseWatchArgs, watchLine } = require('../cli-watch');
 const { runChecks } = require('../cli-doctor');
 
 const CLI = path.join(ROOT, 'bin', 'cli.js');
@@ -417,6 +417,16 @@ test('watch prints a live line per interval without clearing a non-terminal, and
   const lines = r.stdout.trim().split('\n');
   assert.ok(lines.length >= 2);
   assert.match(lines[0], /^\d\d:\d\d:\d\d {2}· {2}session \$0\.05 \(1 call, live\) {2}· {2}today \$0\.45 {2}· {2}month \$0\.45 \(2%\) {2}· {2}last hour \$0\.45\/h$/);
+});
+
+test('watch: 100% only when the budget is used up, and a dash for a session without a recorded cost', () => {
+  const line = (/** @type {number} */ month, /** @type {number|null} */ session) => watchLine(/** @type {any} */ ({
+    monthCredits: month, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 1, dayCalls: 1,
+    lastSession: { id: 'sess-1', lastAt: new Date().toISOString(), credits: session, calls: 1 },
+  }), budgetFrom({ TOKEN_ALERT_MONTHLY_BUDGET: 100 }));
+  assert.match(line(99.6, 0), /\(99%\)/);
+  assert.match(line(29, 0), /session \$0\.00 .*\(29%\)/);
+  assert.match(line(100, null), /session — .*\(100%\)/);
 });
 
 test('P4-11: watch ends quietly when its reader goes away', async () => {
