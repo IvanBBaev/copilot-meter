@@ -172,3 +172,12 @@ test('a limit change invalidates both cached approvals and denials', options, (t
   fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_SESSION=2\n');
   assert.equal(hook.checkStop('SESSION'), '');
 });
+
+test('hard stops read CRLF settings and an unterminated final line', options, (t) => {
+  for (const ending of ['\r\n', '']) {
+    const hook = fixture(t, 1000000000, '1', '1');
+    const config = path.join(path.dirname(hook.dbPath), 'config.env');
+    fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_SESSION=2' + ending);
+    assert.equal(hook.checkStop('SESSION'), '');
+  }
+});

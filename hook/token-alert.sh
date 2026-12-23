@@ -22,7 +22,8 @@ LOG="$STATE_DIR/alerts.log"
 
 # config.env holds only TOKEN_ALERT_<NAME>=<number> lines; anything else is ignored.
 if [ -r "$SELF_DIR/config.env" ]; then
-  while IFS='=' read -r name value; do
+  while IFS='=' read -r name value || [ -n "$name" ]; do
+    value="${value%$'\r'}"
     [[ "$name" =~ ^TOKEN_ALERT_[A-Z_]+$ && "$value" =~ ^[0-9]+(\.[0-9]+)?$ ]] && export "$name=$value"
   done < "$SELF_DIR/config.env"
 fi
