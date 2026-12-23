@@ -65,9 +65,14 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   };
   // Exercise the extension's message handler without starting VS Code or touching a store.
   const history = { buildHistory: async () => ({ cliCalls: 1, cliSessions: 1, vscodeRequests: 1, vscodeSessions: 1, builtAt: new Date().toISOString() }) };
+  /** @type {Map<string, string>} */
+  const hookFiles = new Map();
   const modules = new Map(Object.entries({
     vscode, './usage': usage, './history': { buildHistory: () => history.buildHistory() }, './settings': require('../settings'),
-    fs: { existsSync: (/** @type {string} */ file) => !!summary && file.endsWith('session-store.db') },
+    fs: {
+      existsSync: (/** @type {string} */ file) => !!summary && file.endsWith('session-store.db') || hookFiles.has(file),
+      writeFileSync: hookFiles.set.bind(hookFiles),
+    },
     'node:crypto': require('node:crypto'), path: require('node:path'), os: { homedir: () => '/fixture' },
   }));
   const sandbox = {
@@ -80,7 +85,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   const subscriptions = [];
   sandbox.module.exports.activate({ subscriptions, globalStorageUri: { fsPath: '/fixture' }, globalState });
 
-  return { history, warnings, state, commands, config, pending, webview, timers, subscriptions, items };
+  return { hookFiles, history, warnings, state, commands, config, pending, webview, timers, subscriptions, items };
 }
 
 test('the hard-stop lamp describes the configured action and distinguishes an empty policy', async () => {
@@ -496,3 +501,41 @@ for (const key of ['showVscodeChat', 'importHistory']) {
     assert.doesNotMatch(webview.html, /SampleWorkspace/);
   });
 }
+
+test('a pause stays with the original store during an asynchronous configuration change', async () => {
+  const { commands, config, pending, hookFiles, state } = fixture({ dbPath: '/one/session-store.db' });
+  for (const root of ['/one', '/two']) hookFiles.set(root + '/hooks/token-alert', '');
+  const open = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await open;
+  const change = (/** @type {string} */ root) => {
+    config.set('dbPath', root + '/session-store.db');
+    commands.get('configuration')({ affectsConfiguration: () => true });
+  };
+  const pause = commands.get('message')({ type: 'pauseHardStops', minutes: 60 });
+  change('/two');
+  await new Promise(resolve => setImmediate(resolve));
+  for (const read of pending) read.resolve(detailsData());
+  await pause;
+  const written = (/** @type {string} */ root) => hookFiles.get(root + '/hooks/token-alert/config.env') ?? '';
+  assert.match(written('/two'), /^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=0$/m);
+  assert.match(written('/one'), /^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=[1-9]\d+$/m);
+  change('/one');
+  assert.match(written('/one'), /^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=[1-9]\d+$/m);
+  assert.ok([...state.keys()].every(key => !key.includes('/one')));
+  pending.at(-1)?.resolve(detailsData());
+});
+
+test('a late pause cannot overwrite a shared hook directory after switching database files', async () => {
+  const { commands, config, pending, hookFiles } = fixture({ dbPath: '/one/previous.db' });
+  hookFiles.set('/one/hooks/token-alert', '');
+  const open = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await open;
+  const pause = commands.get('message')({ type: 'pauseHardStops', minutes: 60 });
+  config.set('dbPath', '/one/current.db');
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  await pause;
+  assert.match(hookFiles.get('/one/hooks/token-alert/config.env') ?? '', /^TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=0$/m);
+  pending.at(-1)?.resolve(detailsData());
+});

@@ -166,8 +166,9 @@ function activate(context) {
   /** Sessions already warned about, so each warning shows once per session. */
   const warnedMaxEffort = new Set();
   const warnedContext = new Set();
-  const PAUSE_KEY = 'hardStopPausedUntil';
-  const pausedUntil = () => Number(context.globalState.get(PAUSE_KEY, 0));
+  // Legacy unscoped pauses cannot be attributed to a specific store.
+  const pauseKey = () => `${alertScope()}-hardStopPausedUntil`;
+  const pausedUntil = () => Number(context.globalState.get(pauseKey(), 0));
   /** @param {number|null} count @returns {count is number} */
   function warnContext(count) {
     return count !== null && cfg.warnContextTokens > 0 && count >= cfg.warnContextTokens;
@@ -457,7 +458,17 @@ function activate(context) {
         }
         if (msg && msg.type === 'pauseHardStops') {
           const minutes = Math.min(1440, Math.max(0, Number(msg.minutes) || 0));
-          await context.globalState.update(PAUSE_KEY, minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0);
+          const source = cfg;
+          const key = pauseKey();
+          await context.globalState.update(key, minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0);
+          if (disposed) return;
+          if (key !== pauseKey()) {
+            // Two database filenames can share one hook directory. Keep the active settings there.
+            if (path.dirname(path.resolve(source.dbPath)) !== path.dirname(path.resolve(cfg.dbPath))) {
+              writeHookConfig(source, Number(context.globalState.get(key, 0)));
+            }
+            return;
+          }
           writeHookConfig(cfg, pausedUntil());
         }
         if (panel) await renderSafe(panel);
