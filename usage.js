@@ -16,6 +16,10 @@ const { execFile } = require('child_process');
 const NANO_PER_CREDIT = 1e9;
 // SQLite truncates division when both operands are integers.
 const CR = `/ ${NANO_PER_CREDIT}.0`;
+// SQLite trim() only removes spaces by default. Match JavaScript String.trim()
+// when deciding whether a call has a session, without changing valid IDs.
+const SESSION_WHITESPACE = 'char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)';
+
 // SQLite treats zone-less timestamps as UTC. JavaScript needs an explicit zone.
 const UTC_FORMAT = "'%Y-%m-%dT%H:%M:%fZ'";
 /** @param {string} column */
@@ -187,7 +191,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
     runQuery(
       dbPath,
       `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
-                  FROM assistant_usage_events WHERE trim(session_id) <> '' AND julianday(created_at) <= julianday('now')
+                  FROM assistant_usage_events WHERE trim(session_id, ${SESSION_WHITESPACE}) <> '' AND julianday(created_at) <= julianday('now')
                   ORDER BY julianday(created_at) DESC, id DESC LIMIT 1)
       SELECT l.session_id AS id, strftime(${UTC_FORMAT}, l.created_at) AS lastAt, s.summary AS summary, s.cwd AS cwd,
         (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) ${CR} AS credits,
@@ -256,7 +260,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const refFilter = period === 'all' ? 'r.created_at IS NOT NULL' : inPeriod('r.created_at');
   const E = `ev e, p WHERE ${callFilter}`;
   // Unattributed calls still count towards spend, but cannot identify a session or turn.
-  const identified = "trim(e.session_id) <> ''";
+  const identified = `trim(e.session_id, ${SESSION_WHITESPACE}) <> ''`;
   const sessionCount = `COUNT(DISTINCT e.session_id) FILTER (WHERE ${identified})`;
   const datedCalls = `ev e, p WHERE ${datedFilter}`;
   // Both sums must describe the same calls. Use full duration when first-token timing is absent.

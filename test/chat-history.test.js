@@ -845,14 +845,16 @@ test('unattributed calls contribute spend without inventing a session or prompt'
     INSERT INTO assistant_usage_events (id, session_id, turn_index, created_at, total_nano_aiu) VALUES
       (1, 'known', 0, datetime('now', '-10 seconds'), 1000000000),
       (2, '  ', 0, datetime('now', '-5 seconds'), 2000000000),
-      (3, NULL, 0, datetime('now'), 3000000000);
+      (3, NULL, 0, datetime('now'), 3000000000),
+      (4, char(9, 10, 13, 32), 0, datetime('now'), 4000000000),
+      (5, char(160, 8195), 0, datetime('now'), 5000000000);
   ` });
   const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
-  assert.equal(summary.hourCredits, 6);
+  assert.equal(summary.hourCredits, 15);
   assert.equal(summary.lastSession?.id, 'known');
   const details = await getDetails(f.dbPath, 'all', f.outPath, { topN: 1 });
-  assert.equal(details.totals.calls, 3);
-  assert.equal(details.totals.credits, 6);
+  assert.equal(details.totals.calls, 5);
+  assert.equal(details.totals.credits, 15);
   assert.equal(details.totals.sessions, 1);
   assert.equal(details.byRepo[0].sessions, 1);
   assert.equal(details.topSessions[0].id, 'known');
