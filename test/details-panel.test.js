@@ -623,3 +623,22 @@ test('detail rows keep missing prices distinct from zero and floor historical bu
     assert.doesNotMatch(row(label), /\$0\.00|>0%|>0\.0%/);
   }
 });
+
+test('unpriced live sessions never borrow the monthly amount or imply zero spend', async () => {
+  for (const credits of [null, 0]) {
+    const { items, commands, config } = fixture({ statusBarPeriod: 'session' }, {
+      dayCredits: 1, monthCredits: 100,
+      lastSession: { id: 'one', lastAt: new Date().toISOString(), credits, calls: 1, contextTokens: 10 },
+    });
+    await commands.get('copilotMeter.refresh')();
+    const item = items.get('copilotMeter.cost');
+    const amount = credits === null ? '—' : '$0.00';
+    assert.equal(item.text, amount);
+    assert.ok(item.tooltip.value.includes('Live session | ' + amount + ' | ' + (credits === null ? '—' : '0') + ' |'));
+    config.set('statusBarPeriod', 'month');
+    config.set('statusBarSecondPeriod', 'session');
+    commands.get('configuration')({ affectsConfiguration: () => true });
+    await commands.get('copilotMeter.refresh')();
+    assert.equal(item.text, amount + ' · $1.00');
+  }
+});

@@ -116,7 +116,8 @@ async function report(asJson) {
   console.log(`Forecast    ${usd(status.forecastCredits).padStart(12)}  at the current pace`);
   const last = summary.lastSession;
   if (last) {
-    console.log(`Last session ${usd(last.credits).padStart(11)}  ${n(last.calls)} calls · ${last.model || '?'} · effort ${last.effort || '-'} · ${new Date(last.lastAt).toLocaleString()}`);
+    const cost = last.credits == null ? '—' : usd(last.credits);
+    console.log(`Last session ${cost.padStart(11)}  ${n(last.calls)} ${last.calls === 1 ? 'call' : 'calls'} · ${last.model || '?'} · effort ${last.effort || '-'} · ${new Date(last.lastAt).toLocaleString()}`);
   }
 }
 

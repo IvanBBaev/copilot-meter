@@ -278,7 +278,7 @@ function activate(context) {
     const action = cfg.hardStopAskToContinue ? 'ask whether to continue' : 'block without asking';
     const reached = [];
     if (cfg.hardStopEnabled) {
-      if (last && cfg.hardStopSessionCredits > 0 && last.credits >= cfg.hardStopSessionCredits) reached.push('session');
+      if (last && last.credits != null && cfg.hardStopSessionCredits > 0 && last.credits >= cfg.hardStopSessionCredits) reached.push('session');
       if (cfg.hardStopDailyCredits > 0 && summary.dayCredits >= cfg.hardStopDailyCredits) reached.push('daily');
       if (cfg.hardStopMonthlyCredits > 0 && summary.monthCredits >= cfg.hardStopMonthlyCredits) reached.push('monthly');
       if (last && cfg.hardStopMaxEffort && last.effort === 'max') reached.push('max effort');
@@ -328,7 +328,7 @@ function activate(context) {
       const last = summary.lastSession;
       const live = !!last && isLiveCall(last.lastAt);
 
-      /** @type {Record<string, number>} */
+      /** @type {Record<string, number|null>} */
       const byPeriod = {
         month: summary.monthCredits,
         week: summary.weekCredits,
@@ -337,9 +337,9 @@ function activate(context) {
         session: live && last ? last.credits : 0,
       };
       const second = cfg.statusBarSecondPeriod !== 'none' && cfg.statusBarSecondPeriod !== cfg.statusBarPeriod
-        ? `${usd(byPeriod[cfg.statusBarSecondPeriod] ?? 0, cfg, true)} · `
+        ? `${usd(byPeriod[cfg.statusBarSecondPeriod], cfg, true)} · `
         : '';
-      item.text = `${live && cfg.showLiveIndicator && !cfg.statusBarLamps ? '$(pulse) ' : ''}${second}${usd(byPeriod[cfg.statusBarPeriod] ?? summary.monthCredits, cfg, true)}`;
+      item.text = `${live && cfg.showLiveIndicator && !cfg.statusBarLamps ? '$(pulse) ' : ''}${second}${usd(byPeriod[cfg.statusBarPeriod], cfg, true)}`;
       item.backgroundColor =
         status.level === 'error'
           ? new vscode.ThemeColor('statusBarItem.errorBackground')
@@ -381,7 +381,7 @@ function activate(context) {
     }
     md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
     if (last) {
-      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${formatCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
+      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
       md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
       if (warnContext(last.contextTokens)) md.appendMarkdown(`\n\n$(warning) Context reached the configured threshold of ${int.format(cfg.warnContextTokens)} tokens.`);

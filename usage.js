@@ -144,7 +144,7 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {string} lastAt UTC ISO timestamp of the session's latest model call.
  * @property {string|null} summary
  * @property {string|null} cwd
- * @property {number} credits
+ * @property {number|null} credits Null when no call has a recorded price.
  * @property {number} calls
  * @property {string|null} effort Reasoning effort of the latest call.
  * @property {string|null} model Model of the latest call.

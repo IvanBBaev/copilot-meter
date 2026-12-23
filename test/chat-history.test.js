@@ -1051,3 +1051,22 @@ test('unpriced calls keep activity counts without lowering cost averages', async
   assert.equal(priced.totals.sessionCredits, 2);
   assert.equal(priced.totals.promptCredits, 2);
 });
+
+test('CLI reports an unpriced last session separately from a free one', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  const db = path.join(root, 'session-store.db');
+  fs.renameSync(f.dbPath, db);
+  execFileSync('sqlite3', [db, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    VALUES (1, 'sample', datetime('now'), NULL);
+  `]);
+  const report = () => execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report'], {
+    env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
+  });
+  assert.match(report(), /Last session\s+—\s+1 call ·/);
+  execFileSync('sqlite3', [db, 'UPDATE assistant_usage_events SET total_nano_aiu = 0']);
+  assert.match(report(), /Last session\s+\$0\.00\s+1 call ·/);
+});
