@@ -794,3 +794,43 @@ test('unmeasured token totals stay distinct from measured zero in both stores', 
   assert.equal(vscode.totals.promptTokens, null);
   assert.equal(vscode.totals.outputTokens, 0);
 });
+
+test('invalid journal edits cannot truncate measured chat requests or displace later edits', async (t) => {
+  const f = fixture(t);
+  const file = path.join(f.chats, 'one.jsonl');
+  const ops = [
+    { kind: 0, v: { sessionId: 'one', requests: [
+      { requestId: 'first', result: { metadata: { promptTokens: 10 } } },
+      { requestId: 'second', result: { metadata: { promptTokens: 20 } } },
+    ] } },
+    { kind: 0 },
+    { kind: 1, k: ['requests'] },
+    { kind: 2, k: ['requests'], i: 0, v: { invalid: true } },
+    { kind: 2, k: ['requests'], i: '0', v: [{ requestId: 'extra', result: { metadata: { promptTokens: 50 } } }] },
+    { kind: 1, k: ['requests', 1, 'result', 'metadata', 'outputTokens'], v: 5 },
+  ];
+  fs.writeFileSync(file, ops.map(op => JSON.stringify(op)).join('\n'));
+  await f.rebuild();
+  const rows = await runQuery(f.outPath, 'SELECT request_id, prompt_tokens, output_tokens FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows, [
+    { request_id: 'first', prompt_tokens: 10, output_tokens: null },
+    { request_id: 'second', prompt_tokens: 20, output_tokens: 5 },
+  ]);
+});
+
+test('journal replay supports append, truncation and deletion without creating absent parents', async (t) => {
+  const f = fixture(t);
+  const file = path.join(f.chats, 'one.jsonl');
+  const ops = [
+    { kind: 0, v: { requests: [{ requestId: 'keep', draft: true }, { requestId: 'old' }] } },
+    { kind: 2, k: ['requests'], i: 1 },
+    { kind: 2, k: ['requests'], v: [{ requestId: 'new' }] },
+    { kind: 3, k: ['requests', 0, 'draft'] },
+    { kind: 3, k: ['absent', 'field'] },
+    { kind: 1, k: ['requests', 1, 'result', 'metadata', 'outputTokens'], v: 0 },
+  ];
+  fs.writeFileSync(file, ops.map(op => JSON.stringify(op)).join('\n'));
+  assert.deepEqual(await require('../history').loadChatSession(file), { requests: [
+    { requestId: 'keep' }, { requestId: 'new', result: { metadata: { outputTokens: 0 } } },
+  ] });
+});

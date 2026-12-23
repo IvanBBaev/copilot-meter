@@ -176,20 +176,37 @@ async function loadChatSession(file) {
   let state = null;
   await readJsonl(file, (op) => {
     if (op.kind === 0) {
-      state = op.v;
+      if (op.v && typeof op.v === 'object' && !Array.isArray(op.v)) state = op.v;
       return;
     }
-    if (!state || !Array.isArray(op.k)) return;
+    if (!state || !Array.isArray(op.k) || !op.k.length || ![1, 2, 3].includes(op.kind)) return;
+    if (op.kind === 1 && !Object.hasOwn(op, 'v')) return;
+    for (const key of op.k) {
+      if (typeof key !== 'string' && !(Number.isSafeInteger(key) && key >= 0)) return;
+      if (key === '__proto__') return;
+    }
+    // Validate before touching the destination. An omitted index appends,
+    // and an index without a replacement list is a truncation.
+    if (op.kind === 2) {
+      if (op.v !== undefined && !Array.isArray(op.v)) return;
+      if (op.i !== undefined && (!Number.isSafeInteger(op.i) || op.i < 0)) return;
+    }
     let target = state;
     for (let i = 0; i < op.k.length - 1; i++) {
-      if (target[op.k[i]] === undefined) target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
-      target = target[op.k[i]];
+      if (!target || typeof target !== 'object') return;
+      const key = op.k[i];
+      if (!Object.hasOwn(target, key)) {
+        if (op.kind === 3) return;
+        target[key] = typeof op.k[i + 1] === 'number' ? [] : {};
+      }
+      target = target[key];
     }
+    if (!target || typeof target !== 'object') return;
     const last = op.k[op.k.length - 1];
     if (op.kind === 1) {
       target[last] = op.v;
     } else if (op.kind === 2) {
-      if (!Array.isArray(target[last])) target[last] = [];
+      if (!Object.hasOwn(target, last) || !Array.isArray(target[last])) target[last] = [];
       const arr = target[last];
       if (typeof op.i === 'number') arr.length = Math.min(arr.length, op.i);
       // A spread call can exceed the engine's argument limit after truncation.
