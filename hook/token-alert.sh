@@ -148,7 +148,7 @@ calc() { awk "BEGIN { printf \"%.0f\", $1 }"; }
 usd()  { LC_ALL=en_US.UTF-8 awk -v c="$1" -v r="$USD_PER_CREDIT" 'BEGIN { printf "$%\047.2f", c * r }'; }
 num() {
   LC_ALL=en_US.UTF-8 awk -v n="$1" 'BEGIN {
-    value = sprintf(n < 1 ? "%\047.9f" : "%\047.4f", n)
+    value = sprintf("%\047.9f", n)
     sub(/0+$/, "", value)
     sub(/[.]$/, "", value)
     print value
@@ -273,7 +273,7 @@ read -r day_budget month_pct day_pct < <(
   LC_ALL=C awk -v m="$MONTHLY_BUDGET" -v w="$WORKDAYS" -v month="$month_nano" -v day="$day_nano" '
     BEGIN {
       if (m <= 0 || w <= 0) { print "0 0 0"; exit }
-      budget = sprintf("%.4f", m / w)
+      budget = sprintf(m / w < 1 ? "%.9f" : "%.4f", m / w)
       sub(/0+$/, "", budget)
       sub(/[.]$/, "", budget)
       # Match the extension: recover whole nano-credits when representable,

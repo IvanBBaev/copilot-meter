@@ -279,3 +279,12 @@ test('the hook recognizes exact fractional thresholds without rounding up earlie
   assert.match(half, /Today: .*100% of daily budget/);
   assert.match(half, /Month: .*50%/);
 });
+
+test('hook reports keep spend below a nearby limit and show small daily budgets', options, (t) => {
+  const below = fixture(t, 4999999999, '5', '1').run('report', JSON.stringify({ sessionId: 'sample' }));
+  assert.match(below, /Today: +4\.999999999 credits .*99% of daily budget 5,/);
+  assert.match(below, /Month: +4\.999999999 \/ 5 credits/);
+  assert.match(below, /Session: +4\.999999999 credits/);
+  const tiny = fixture(t, 1, '0.000000021', '21').run('report');
+  assert.match(tiny, /100% of daily budget 0\.000000001,/);
+});
