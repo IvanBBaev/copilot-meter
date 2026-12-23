@@ -41,6 +41,14 @@ const chatDecision = (stdout) => decision(stdout)?.hookSpecificOutput?.permissio
 for (const impl of /** @type {const} */ (['node', 'bash'])) {
   const t = (/** @type {string} */ name, /** @type {() => Promise<void>} */ fn) => test(`${impl}: ${name}`, { skip: impl === 'bash' && !BASH_OK && 'needs /bin/bash and /usr/bin/sqlite3' }, fn);
 
+  t('chat cost just under the daily limit does not reach it', () => {
+    for (const [credits, want] of /** @type {const} */ ([[99.6, undefined], [99.999999999, undefined], [100, 'deny']])) {
+      const { h } = setup(impl, credits, { hardStopAskToContinue: false });
+      assert.equal(chatDecision(h.run('preToolUse', chatCall).stdout), want, String(credits));
+    }
+    return Promise.resolve();
+  });
+
   t('chat cost alone reaches the daily limit; VS Code asks, and the answer decides', async () => {
     for (const [answer, chat, cli] of /** @type {const} */ ([['stop', 'deny', 'deny'], ['allow-session', undefined, undefined], ['allow-all', undefined, undefined]])) {
       for (const [payload, want] of /** @type {const} */ ([[chatCall, chat], [cliCall, cli]])) {

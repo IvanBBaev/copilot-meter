@@ -24,16 +24,17 @@ test('charts: chat days join the CLI rows, also on days without CLI calls', () =
   assert.deepEqual(rowsWithChat([{ month: '2026-12', calls: 3, credits: 15 }], chat, 'month').map((r) => [r.month, r.credits]), [['2026-12', 22]]);
 });
 
-test('config.env: chat values are whole, written together, and only when they grow or the day changes', () => {
+test('config.env: chat values are exact, written together, and only when they grow or the day changes', () => {
   const spend = chatSpend({ ...cli, chatMonthCredits: 40.4, chatDayCredits: 5.6 }, NOW);
-  assert.deepEqual(spend, { month: 40, day: 6, date: 20261222 });
+  assert.deepEqual(spend, { month: 40.4, day: 5.6, date: 20261222 });
   const base = hookConfigText(defaultValues(), 0);
   assert.equal(updateChatLines(base, { month: 0, day: 0, date: 20261222 }), null, 'nothing to say');
   const text = /** @type {string} */ (updateChatLines(base, spend));
-  assert.match(text, /\nTOKEN_ALERT_CHAT_MONTH=40\nTOKEN_ALERT_CHAT_DAY=6\nTOKEN_ALERT_CHAT_DATE=20261222\n$/);
+  assert.match(text, /\nTOKEN_ALERT_CHAT_MONTH=40\.4\nTOKEN_ALERT_CHAT_DAY=5\.6\nTOKEN_ALERT_CHAT_DATE=20261222\n$/);
   assert.equal(text.split('\n').length, base.split('\n').length, 'the other lines stay');
   assert.equal(updateChatLines(text, spend), null);
   assert.equal(updateChatLines(text, { ...spend, month: 30 }), null, 'another editor with less history');
+  assert.match(String(updateChatLines(base, chatSpend({ ...cli, chatDayCredits: 1e-7 }, NOW))), /DAY=0\.0000001\n/, 'no exponent: the hook would ignore it');
   assert.match(String(updateChatLines(text, { month: 41, day: 0, date: 20261223 })), /DAY=0\n/, 'a new day');
 });
 

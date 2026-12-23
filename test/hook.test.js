@@ -1738,7 +1738,7 @@ test('calls dated in the future count when their time comes, not before', async 
     h.addUsage(SESSION, 1);
     h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, [`HARD_STOP_${limit}`]: 100 });
     assert.equal(gate(h), 'allow');
-    h.addUsage(SESSION, 500, { at: new Date(Date.now() + 40 * DAY_MS).toISOString(), effort: 'max' });
+    for (const days of [1, 40]) h.addUsage(SESSION, 500, { at: new Date(Date.now() + days * DAY_MS).toISOString(), effort: 'max' });
     h.expireCache();
     assert.equal(gate(h), 'allow', limit);
     if (limit !== 'SESSION') continue;

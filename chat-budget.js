@@ -9,9 +9,10 @@
 
 const { num } = require('./format');
 const { billingCycle } = require('./usage');
+const { plainNumber } = require('./hook-lifecycle');
 
 /** @typedef {import('./usage').Summary} Summary */
-/** @typedef {{ month: number, day: number, date: number }} ChatSpend Whole credits, and the local date as YYYYMMDD. */
+/** @typedef {{ month: number, day: number, date: number }} ChatSpend Credits to nine decimals, as the hook reads them, and the local date as YYYYMMDD. */
 
 /** @param {Date} d Local date as the number YYYYMMDD. */
 const dateNumber = (d) => d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
@@ -56,16 +57,17 @@ function rowsWithChat(rows, chatDaily, key) {
 /**
  * What the hook is told about cost it cannot read itself: chat, and Copilot CLI sessions that exist
  * only as events.jsonl. The latter are already part of monthCredits and dayCredits, so withChat
- * must not add them.
+ * must not add them. Never rounded to whole credits: that could reach a limit the spend has not reached.
  * @param {Summary} summary
  * @param {Date} now
  * @returns {ChatSpend}
  */
 function chatSpend(summary, now) {
   const s = withChat(summary);
+  const exact = (/** @type {number} */ n) => Number(n.toFixed(9));
   return {
-    month: Math.round(s.chatMonthCredits + Math.max(0, num(summary.importedMonthCredits))),
-    day: Math.round(s.chatDayCredits + Math.max(0, num(summary.importedDayCredits))),
+    month: exact(s.chatMonthCredits + Math.max(0, num(summary.importedMonthCredits))),
+    day: exact(s.chatDayCredits + Math.max(0, num(summary.importedDayCredits))),
     date: dateNumber(now),
   };
 }
@@ -105,7 +107,7 @@ function updateChatLines(text, chat) {
   if (!same && !chat.month && !chat.day && !old('MONTH') && !old('DAY')) return null;
   const next = { MONTH: same ? Math.max(chat.month, old('MONTH')) : chat.month, DAY: same ? Math.max(chat.day, old('DAY')) : chat.day, DATE: chat.date };
   const rest = text.split('\n').filter((l) => l && !l.startsWith('TOKEN_ALERT_CHAT_'));
-  return `${[...rest, ...Object.entries(next).map(([k, v]) => `TOKEN_ALERT_CHAT_${k}=${v}`)].join('\n')}\n`;
+  return `${[...rest, ...Object.entries(next).map(([k, v]) => `TOKEN_ALERT_CHAT_${k}=${plainNumber(v)}`)].join('\n')}\n`;
 }
 
 module.exports = { withChat, rowsWithChat, chatSpend, chatFromConfig, updateChatLines, dateNumber };
