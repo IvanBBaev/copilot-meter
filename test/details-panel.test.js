@@ -435,3 +435,14 @@ test('premium requests distinguish unavailable pricing from a measured zero and 
   assert.ok(html.includes('Premium requests</div><div class="v">0</div>'));
   assert.ok(html.includes('Partial total · 2 missing multipliers'));
 });
+
+test('unattributed spend stays in period totals without inflating prompt or session averages', async () => {
+  const html = await renderDetails({ totals: {
+    credits: 21, calls: 6, sessions: 1, sessionCredits: 10, prompts: 2,
+    matchedPrompts: 1, promptCalls: 2, promptCredits: 5,
+  } });
+  assert.ok(html.includes('Cost</div><div class="v">$0.21</div>'));
+  assert.ok(html.includes('Cost per session</div><div class="v">$0.10</div>'));
+  assert.ok(html.includes('Cost per prompt</div><div class="v">$0.05</div>'));
+  assert.ok(html.includes('2 calls per prompt · 1 matched'));
+});

@@ -964,3 +964,26 @@ test('journal times govern dated reports even when only the snapshot has tokens'
   assert.equal(all.totals.promptTokens, 40);
   assert.equal(all.daily.length, 2);
 });
+
+test('session and prompt averages only include calls attributed to their denominators', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO turns (session_id, turn_index, user_message, timestamp)
+    VALUES ('known', 0, 'old', '2001-01-01'), ('known', 1, 'active', datetime('now')),
+           ('known', 2, 'pending', datetime('now'));
+    INSERT INTO assistant_usage_events (session_id, turn_index, created_at, total_nano_aiu)
+    VALUES ('known', 0, datetime('now'), 1000000000), ('known', 1, datetime('now'), 2000000000),
+           ('known', 1, datetime('now'), 3000000000), ('known', NULL, datetime('now'), 4000000000),
+           (NULL, 1, datetime('now'), 5000000000), (' ', 1, datetime('now'), 6000000000);
+  `]);
+  const { totals } = await getDetails(f.dbPath, 'week', f.outPath);
+  assert.equal(totals.credits, 21);
+  assert.equal(totals.sessions, 1);
+  assert.equal(totals.sessionCredits, 10);
+  assert.equal(totals.prompts, 2);
+  assert.equal(totals.matchedPrompts, 1);
+  assert.equal(totals.promptCalls, 2);
+  assert.equal(totals.promptCredits, 5);
+});

@@ -285,6 +285,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.cache_write_tokens) AS cacheWriteTokens,
         SUM(e.reasoning_tokens) AS reasoningTokens,
         ${sessionCount} AS sessions,
+        SUM(e.total_nano_aiu) FILTER (WHERE ${identified}) ${CR} AS sessionCredits,
         AVG(e.input_tokens) AS avgContext,
         MAX(e.input_tokens) AS maxContext,
         AVG(e.duration_ms) AS avgDurationMs,
@@ -392,8 +393,19 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       FROM session_files f, p WHERE ${fileFilter} GROUP BY tool ORDER BY files DESC`),
     q(`WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count
       FROM session_refs r, p WHERE ${refFilter} GROUP BY refType ORDER BY count DESC`),
-    q(`WITH ${P} SELECT COUNT(*) AS prompts
-      FROM trn t, p WHERE ${promptFilter} AND t.user_message <> ''`),
+    // Keep the prompt count independent of usage. For averages, match both
+    // sides in the selected period and count each active turn only once.
+    q(`WITH ${P}, submitted AS (
+        SELECT t.session_id, t.turn_index FROM trn t, p WHERE ${promptFilter} AND t.user_message <> ''
+      ), matched AS (
+        SELECT COUNT(*) AS calls, SUM(e.total_nano_aiu) AS cost
+        FROM ev e JOIN (SELECT DISTINCT session_id, turn_index FROM submitted) t
+          ON t.session_id = e.session_id AND t.turn_index = e.turn_index
+        CROSS JOIN p WHERE ${callFilter} AND ${identified}
+        GROUP BY e.session_id, e.turn_index
+      )
+      SELECT (SELECT COUNT(*) FROM submitted) AS prompts, COUNT(*) AS matchedPrompts,
+        COALESCE(SUM(calls), 0) AS promptCalls, SUM(cost) ${CR} AS promptCredits FROM matched`),
     q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, ${sessionCount} AS sessions,
         COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
@@ -417,7 +429,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
 
   return {
     period,
-    totals: { ...(totals[0] || {}), prompts: Number(prompts[0]?.prompts || 0) },
+    totals: { ...(totals[0] || {}), ...prompts[0] },
     percentiles: percentiles[0] || {},
     byTokenType, byInitiator, byEffort, byModel, byFinish, byContext, byRepo,
     topSessions, topPrompts, hourly, weekday, daily, weekly, files, refs, monthly,
@@ -527,9 +539,9 @@ function insights(d) {
   if (avgCtx >= 150000) {
     out.push(`The average call sends ${Math.round(avgCtx / 1000)}K tokens of context. Starting new sessions for new tasks, or /compact, keeps every later call cheaper.`);
   }
-  const prompts = Number(d.totals.prompts || 0);
+  const prompts = Number(d.totals.matchedPrompts || 0);
   if (prompts > 0) {
-    const callsPerPrompt = Number(d.totals.calls || 0) / prompts;
+    const callsPerPrompt = Number(d.totals.promptCalls || 0) / prompts;
     if (callsPerPrompt >= 20) {
       out.push(`Each prompt triggers ${Math.round(callsPerPrompt)} model calls on average. Long autonomous runs are where the cost accumulates.`);
     }

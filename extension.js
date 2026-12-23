@@ -597,6 +597,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   const maxOf = maximumFor('credits');
 
   const prompts = Number(t.prompts || 0);
+  const matched = Number(t.matchedPrompts || 0);
   const calls = Number(t.calls || 0);
   const cacheHit = Number(t.cacheMeasuredInput) > 0
     ? (Number(t.cacheMeasuredReads) / Number(t.cacheMeasuredInput)) * 100 : null;
@@ -631,9 +632,9 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   const periodTiles = [
     tile('Cost', $(total), `${formatCredits(total)} credits`),
     tile('Model calls', int.format(calls), `${int.format(t.sessions || 0)} sessions`),
-    tile('Prompts', int.format(prompts), prompts ? `${dec1.format(calls / prompts)} calls per prompt` : ''),
-    tile('Cost per prompt', prompts ? $(total / prompts) : '—', calls ? `${$(total / calls)} per call` : ''),
-    tile('Cost per session', t.sessions ? $(total / Number(t.sessions)) : '—', ''),
+    tile('Prompts', int.format(prompts), matched ? `${dec1.format(t.promptCalls / matched)} calls per prompt · ${int.format(matched)} matched` : ''),
+    tile('Cost per prompt', matched && t.promptCredits != null ? $(t.promptCredits / matched) : '—', calls ? `${$(total / calls)} per call` : ''),
+    tile('Cost per session', t.sessions && t.sessionCredits != null ? $(t.sessionCredits / Number(t.sessions)) : '—', ''),
     tile('Cost per active hour', activeHours > 0 ? $(t.timedCredits / activeHours) : '—',
       activeHours > 0 ? `${duration(t.pricedDurationMs)} of model time with recorded cost` : 'No paired measurements'),
     tile('Cache hit rate', cacheHit === null ? '—' : `${dec1.format(cacheHit)}%`,
