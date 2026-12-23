@@ -119,7 +119,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
           const cu = u.copilotUsage || {};
           out.push(insert('extra_usage', {
             session_id: id,
-            turn_index: Math.max(turn, 0),
+            turn_index: turn < 0 ? null : turn,
             model: u.model,
             input_tokens: u.inputTokens,
             output_tokens: u.outputTokens,

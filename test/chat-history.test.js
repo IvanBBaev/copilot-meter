@@ -442,3 +442,24 @@ test('session and prompt ranges order mixed timestamps by instant and report UTC
   const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
   assert.equal(summary.lastSession?.lastAt, last);
 });
+
+test('archived calls before the first prompt count only towards session spend', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'sample');
+  fs.mkdirSync(dir, { recursive: true });
+  const timestamp = new Date().toISOString();
+  const events = [
+    { type: 'session.usage_record', timestamp, data: { usage: { copilotUsage: { totalNanoAiu: 2000000000 } } } },
+    { type: 'user.message', timestamp, data: { content: 'First request' } },
+    { type: 'session.usage_record', timestamp, data: { usage: { copilotUsage: { totalNanoAiu: 1000000000 } } } },
+  ];
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.map((e) => JSON.stringify(e)).join('\n'));
+  await f.rebuild();
+  f.createStore();
+  const details = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(details.topSessions[0].credits, 3);
+  assert.equal(details.topPrompts.length, 1);
+  assert.equal(details.topPrompts[0].prompt, 'First request');
+  assert.equal(details.topPrompts[0].credits, 1);
+  assert.equal(details.topPrompts[0].calls, 1);
+});
