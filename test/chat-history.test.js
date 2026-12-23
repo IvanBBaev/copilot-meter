@@ -730,3 +730,16 @@ test('partial chat journals retain snapshot metrics without replacing zero value
     { model: 'retry', details: null, multiplier: null },
   ]);
 });
+
+test('chat pricing accepts explicit multipliers without extracting digits from malformed suffixes', async (t) => {
+  const f = fixture(t);
+  const values = ['Sample • 0.25x', 'Sample · 0.5×', '0x', 'Sample • -3x', '1e2x', '0,5x',
+    'Sample2x', '1.2.3x', '9'.repeat(320) + 'x', 'Sample • .5x'];
+  const requests = values.map((details, i) => ({
+    requestId: String(i), result: { details, metadata: { promptTokens: 1 } },
+  }));
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({ sessionId: 'one', requests }));
+  assert.equal((await f.rebuild()).vscodeRequests, values.length);
+  const rows = await runQuery(f.outPath, 'SELECT multiplier FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows.map(row => row.multiplier), [0.25, 0.5, 0, null, null, null, null, null, null, 0.5]);
+});

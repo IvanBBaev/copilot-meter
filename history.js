@@ -290,14 +290,17 @@ async function importVscodeChat(vscodeUserDir, out) {
       // Without a stable request id even identical token counts can be separate calls.
       const id = typeof r.requestId === 'string' && r.requestId.length > 0 ? r.requestId : null;
       const details = r?.result?.details || null;
-      const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
+      // Only a standalone multiplier is pricing. A trailing fragment of a model
+      // name, negative amount or malformed decimal must not create spend.
+      const mult = typeof details === 'string'
+        ? /(?:^|[\s•·])(\d+(?:\.\d+)?|\.\d+)[x×]\s*$/.exec(details) : null;
       const row = {
         session_id: sessionId,
         request_id: r.requestId || null,
         created_at: r.timestamp == null ? undefined : eventTimestamp(r.timestamp),
         model: m.resolvedModel || r.modelId || null,
         details,
-        multiplier: mult ? Number(mult[1]) : null,
+        multiplier: mult ? measurement(Number(mult[1])) : null,
         prompt_tokens: promptTokens,
         output_tokens: outputTokens,
         tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
