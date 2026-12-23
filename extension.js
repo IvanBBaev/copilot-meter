@@ -446,7 +446,12 @@ function activate(context) {
       const prevPriority = cfg.statusBarPriority;
       const previousStore = cfg.dbPath;
       const wasImporting = cfg.importHistory;
+      const promptsVisible = !cfg.hidePrompts;
       cfg = readConfig();
+      // Remove the previous view before waiting for the replacement SQLite queries.
+      if (panel && (cfg.dbPath !== previousStore || (promptsVisible && cfg.hidePrompts))) {
+        panel.webview.html = '<body><p role="status">Loading details…</p></body>';
+      }
       if (cfg.dbPath !== previousStore || cfg.importHistory !== wasImporting) {
         historyStats = null;
         if (cfg.importHistory) void rebuildHistory();

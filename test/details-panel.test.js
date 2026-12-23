@@ -5,8 +5,10 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-test('only the latest details request can render a result or error', async () => {
+function fixture() {
   const commands = new Map();
+  /** @type {Map<string, unknown>} */
+  const config = new Map([['importHistory', false]]);
   /** @type {Array<{period: string, resolve: (value: unknown) => void, reject: (error: string) => void}>} */
   const pending = [];
   const webview = {
@@ -17,8 +19,8 @@ test('only the latest details request can render a result or error', async () =>
     ThemeColor: class {}, StatusBarAlignment: {}, ViewColumn: {},
     commands: { registerCommand: commands.set.bind(commands) },
     workspace: {
-      getConfiguration: () => ({ get: (/** @type {string} */ key, /** @type {unknown} */ fallback) => fallback }),
-      onDidChangeConfiguration() {},
+      getConfiguration: () => ({ get: (/** @type {string} */ key, /** @type {unknown} */ fallback) => config.get(key) ?? fallback }),
+      onDidChangeConfiguration(/** @type {Function} */ listener) { commands.set('configuration', listener); },
     },
     window: {
       createStatusBarItem: () => ({ show() {}, hide() {} }),
@@ -39,11 +41,16 @@ test('only the latest details request can render a result or error', async () =>
   }));
   const sandbox = {
     module: { exports: /** @type {any} */ ({}) }, require: modules.get.bind(modules),
-    process: { platform: 'darwin', env: {} }, setInterval() {}, setTimeout() {},
+    process: { platform: 'darwin', env: {} }, setInterval() {}, setTimeout() {}, clearInterval() {},
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension'), 'utf8'), sandbox);
   sandbox.module.exports.activate({ subscriptions: [], globalStorageUri: { fsPath: '/fixture' }, globalState: new Map() });
 
+  return { commands, config, pending, webview };
+}
+
+test('only the latest details request can render a result or error', async () => {
+  const { commands, pending, webview } = fixture();
   const previous = commands.get('copilotMeter.showDetails')();
   const changed = commands.get('message')({ type: 'period', value: 'today' });
   const latest = commands.get('message')({ type: 'refresh' });
@@ -58,3 +65,19 @@ test('only the latest details request can render a result or error', async () =>
   await previous;
   assert.match(webview.html, /Today failed/);
 });
+
+for (const [key, value] of Object.entries({ hidePrompts: true, dbPath: '/fixture/other.db' })) {
+  test(`changing ${key} clears visible prompts before a slow refresh`, async () => {
+    const { commands, config, pending, webview } = fixture();
+    const previous = commands.get('copilotMeter.showDetails')();
+    webview.html = '<p>Previous prompt</p>';
+    config.set(key, value);
+    commands.get('configuration')({ affectsConfiguration: () => true });
+    assert.equal(pending.length, 2);
+    assert.doesNotMatch(webview.html, /Previous prompt/);
+    pending[0].reject('Previous prompt');
+    await previous;
+    assert.doesNotMatch(webview.html, /Previous prompt/);
+    pending[1].reject('Store unavailable');
+  });
+}
