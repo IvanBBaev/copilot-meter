@@ -157,7 +157,8 @@ ends after 5 minutes instead. To get the rest, install PowerShell 7 and then the
 - **Today's share** (the daily budget) is the monthly budget divided by the working days per month
   (21 by default).
 - **Forecast** is the spend so far plus the average per completed working day (Monday to Friday) for
-  each working day left. It is rough in the first days of a billing month.
+  each working day left. The hover and `report` also show a rough range, and say "not enough data yet"
+  until two working days of the billing month are complete.
 
 ## Status bar
 
@@ -169,7 +170,7 @@ The item sits just left of the Language Mode / Copilot icons.
 - **Colour** follows one budget, chosen by `colorBy`: yellow at 75%, red at 100%
   (`warningAtPercent`, `errorAtPercent`).
 - **Hover** shows every period, what is left of the budget, the forecast and the latest session with
-  its model, reasoning effort and context size.
+  its model, reasoning effort and context size. When several sessions are live it also shows their total.
 - **Click** for a menu: details, pause or resume hard stops, the hook, budget, setup and export.
 
 The data is read again every 30 seconds (`refreshSeconds`) and when the window gains focus.
@@ -183,9 +184,9 @@ icon marks a live session instead.
 | Lamp | Off (grey) | On |
 |---|---|---|
 | **Budget** ($) | never | green, yellow or red, by the same rule as the background colour |
-| **Expensive settings** (triangle) | nothing expensive | yellow: the live session runs on max effort, or its context reached `warnContextTokens` |
+| **Expensive settings** (triangle) | nothing expensive | yellow: a live session runs on max effort, or its context reached `warnContextTokens` |
 | **Hard stops** (stop sign) | hard stops are off | no colour: armed. Yellow: paused, limit lifted by Continue, the hook needs attention, or limits may not hold because usage cannot be read; the tooltip says which. Red: a limit is reached, or the hook is missing or failing |
-| **Live session** (clock) | no live session | blue: a session is live |
+| **Live session** (clock) | no live session | blue: at least one session is live; the tooltip has the number and total cost |
 
 A session is live while its latest model call is less than 2 minutes old.
 

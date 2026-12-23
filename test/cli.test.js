@@ -8,7 +8,7 @@ const { spawnSync, spawn } = require('child_process');
 const { ROOT, tempDir, sqlite } = require('./helpers');
 const { BASH_OK } = require('./hook-helpers');
 const { billingCycle } = require('../usage');
-const { parseOptions, parseDay, periodStart, readHookConfig, budgetFrom, parseReportArgs, clip } = require('../cli-report');
+const { parseOptions, parseDay, periodStart, readHookConfig, budgetFrom, parseReportArgs, clip, formatSummary } = require('../cli-report');
 const { parseWatchArgs } = require('../cli-watch');
 const { runChecks } = require('../cli-doctor');
 
@@ -160,8 +160,17 @@ test('report without options prints the summary; --json leaves out the summary a
   assert.ok(!('summary' in j.summary.lastSession) && !('cwd' in j.summary.lastSession));
 
   const verbose = h.json('report', '--json', '--verbose');
+  assert.ok(j.summary.liveSessions.length > 0);
+  for (const l of j.summary.liveSessions) assert.ok(!('summary' in l) && !('cwd' in l), 'SEC-10: live sessions are redacted too');
   assert.equal(verbose.summary.lastSession.summary, 'Other work');
   assert.equal(verbose.summary.lastSession.cwd, SECRET_CWD);
+});
+
+test('DATA-2: the summary shows the forecast range, or that there is not enough data', () => {
+  const summary = /** @type {any} */ ({ monthCredits: 700, weekCredits: 300, dayCredits: 50, hourCredits: 0, lastSession: null });
+  const line = (/** @type {Date} */ now) => /^Forecast.*/m.exec(formatSummary(summary, budgetFrom({}), now))?.[0];
+  assert.match(String(line(new Date(2026, 11, 22, 12))), /^Forecast +\$[\d.]+  at the current pace, range \$[\d.]+ to \$[\d.]+$/);
+  assert.match(String(line(new Date(2026, 11, 2, 12))), /^Forecast +-  not enough data yet$/);
 });
 
 test('report --by model prints a table sorted by cost with a total', () => {

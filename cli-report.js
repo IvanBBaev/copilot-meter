@@ -273,9 +273,12 @@ async function periodReport(db, req, budget, now = new Date()) {
  * @returns {Summary}
  */
 function redactSummary(summary) {
-  if (!summary.lastSession) return summary;
-  const { summary: _s, cwd: _c, ...rest } = summary.lastSession;
-  return { ...summary, lastSession: /** @type {any} */ (rest) };
+  const strip = (/** @type {import('./usage').LastSession} */ { summary: _s, cwd: _c, ...rest }) => /** @type {any} */ (rest);
+  return {
+    ...summary,
+    lastSession: summary.lastSession && strip(summary.lastSession),
+    ...(summary.liveSessions ? { liveSessions: summary.liveSessions.map(strip) } : {}),
+  };
 }
 
 /**
@@ -356,17 +359,20 @@ function formatPeriodReport(r, budget, verbose) {
  * The default report: last hour, today, last 7 days, billing month, forecast and the last session.
  * @param {Summary} summary
  * @param {CliBudget} budget
+ * @param {Date} [now]
  */
-function formatSummary(summary, budget) {
+function formatSummary(summary, budget, now = new Date()) {
   const chat = /** @type {any} */ (summary);
-  const status = computeStatus(summary, budget);
+  const status = computeStatus(summary, budget, now);
   const u = (/** @type {number} */ c) => usd(c, budget).padStart(12);
   const lines = [
     `Last hour   ${u(summary.hourCredits)}  ${int(summary.hourCredits)} credits`,
     `Today       ${u(summary.dayCredits)}  ${int(summary.dayCredits)} credits · ${int(status.dayPct)}% of the ${int(status.dayBudget)}-credit daily budget`,
     `Last 7 days ${u(summary.weekCredits)}  ${int(summary.weekCredits)} credits`,
     `This month  ${u(summary.monthCredits)}  ${int(summary.monthCredits)} / ${int(budget.monthlyBudget)} credits · ${int(status.monthPct)}%`,
-    `Forecast    ${u(status.forecastCredits)}  at the current pace`,
+    status.forecastInsufficientData
+      ? `Forecast    ${'-'.padStart(12)}  not enough data yet`
+      : `Forecast    ${u(status.forecastCredits)}  at the current pace, range ${usd(status.forecastLowCredits, budget)} to ${usd(status.forecastHighCredits, budget)}`,
   ];
   if (chat.chatMonthCredits > 0 || chat.chatDayCredits > 0) {
     lines.push(`Today and this month include usage that is not in the Copilot CLI store (Local chats in VS Code, and CLI sessions kept only as logs), as VS Code last reported it: ${usd(chat.chatDayCredits, budget)} today, ${usd(chat.chatMonthCredits, budget)} this month.`);

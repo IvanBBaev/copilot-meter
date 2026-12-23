@@ -93,13 +93,20 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
   it.
 - New commands to remove the hook and to show the log. After removal a script that does nothing stays in
   `~/.copilot/hooks/token-alert/` for sessions that are still open; delete the folder once they are closed.
-- The forecast uses the average per completed working day and follows the billing cycle.
+- The forecast uses the average per completed working day and follows the billing cycle. The hover shows it
+  with a range, or "not enough data yet" until two working days are complete.
+- The lamps and the hover cover every live session, not only the latest one.
+- **Prompts** counts the prompts with a model call in the chosen period, so calls and cost per prompt cover
+  the same time. "What drives the cost" gives the median number of calls per prompt, and the share of calls
+  that found little in the prompt cache.
+- Weeks have ISO numbers, and a week across New Year is one row.
 
 ### Command line
 
 - New: `hook-status`, `doctor` and `watch`.
 - `report` takes `--period`, `--by` and `--since`. `report --json` leaves out the session summary and the
   working directory unless you add `--verbose`.
+- `report` shows the forecast with a range, or "not enough data yet".
 - `install-hook` takes `--runtime`, `--bash` and `--shell`, and tests the hook after installing it.
 
 ### Fixed

@@ -42,7 +42,7 @@ const close = (/** @type {number} */ a, /** @type {number} */ b) => assert.ok(Ma
 test('an empty store gives zeros, not NaN or a rejection', async () => {
   const dbPath = createStore(tempDir());
   const s = await getSummary(dbPath);
-  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0, importedMonthCredits: 0, importedDayCredits: 0, lastSession: null });
+  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0, importedMonthCredits: 0, importedDayCredits: 0, lastSession: null, liveSessions: [] });
   const d = await getDetails(dbPath, 'all');
   assert.equal(d.totals.calls, 0);
   assert.equal(d.totals.credits, 0);
@@ -152,6 +152,25 @@ test('QA-14: a call without a context size is not counted as "> 400K"', async ()
   assert.equal(d.totals.maxContext, 1000);
   assert.equal(d.percentiles.contextP95, 1000);
   close(d.totals.credits, 3);
+});
+
+test('DATA-14: getSummary lists every session with a call in the last two minutes', async () => {
+  const ago = (/** @type {number} */ sec) => new Date(Date.now() - sec * 1000).toISOString();
+  const dbPath = createStore(tempDir(), {
+    events: [
+      { session_id: 'old', credits: 1, created_at: ago(600) },
+      { session_id: 'a', credits: 2, created_at: ago(500) },
+      { session_id: 'a', credits: 3, reasoning_effort: 'max', input_tokens: 7, created_at: ago(30) },
+      { session_id: 'b', credits: 4, created_at: ago(10) },
+    ],
+    sessions: [{ id: 'a', cwd: '/w/a' }],
+  });
+  const s = await getSummary(dbPath);
+  assert.equal(s.lastSession?.id, 'b');
+  assert.deepEqual(s.liveSessions?.map((l) => [l.id, l.credits, l.calls, l.effort, l.contextTokens, l.cwd]), [['b', 4, 1, null, 0, null], ['a', 5, 2, 'max', 7, '/w/a']]);
+  const idle = await getSummary(createStore(tempDir(), { events: [{ session_id: 'old', credits: 1, created_at: ago(600) }] }));
+  assert.equal(idle.lastSession?.id, 'old');
+  assert.deepEqual(idle.liveSessions, []);
 });
 
 test('DATA-12: prompts are the turns with a call in the period; calls per prompt has a median', async () => {

@@ -24,6 +24,11 @@ const NANO_PER_CREDIT = 1e9;
 // credit figure (DATA-10, QA-5).
 const CR = '/ 1e9';
 
+// A session counts as live while its latest model call is this recent.
+const LIVE_WINDOW_MS = 2 * 60 * 1000;
+// Rows from the end of the store searched for live sessions: far more calls than fit in the window.
+const LIVE_ROWS = 5000;
+
 /** @typedef {'today'|'week'|'month'|'30d'|'all'} Period */
 
 /** @type {Record<Period, string>} */
@@ -307,6 +312,7 @@ function runQuery(dbPath, sql, historyPath) {
  *   passes them the chat cost must add this to it. getSummary sets both; 0 without a usable history database.
  * @property {number} [importedDayCredits] The same part of dayCredits.
  * @property {LastSession|null} lastSession
+ * @property {LastSession[]} [liveSessions] Every session with a model call in the last LIVE_WINDOW_MS, latest first. getSummary sets it.
  */
 
 const NO_CHAT_CREDITS = { chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0 };
@@ -377,13 +383,17 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
       WHERE e.created_at >= min(b.m, b.w)`).get() || {});
     // The latest call is in the store, and the views take no history rows for a session the store
     // has, so the base table (and its session index) gives the same answer as ev, much faster.
-    const l = conn.prepare(`WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
-                  FROM main.assistant_usage_events ORDER BY id DESC LIMIT 1)
+    const liveSince = new Date(now.getTime() - LIVE_WINDOW_MS).toISOString();
+    const recent = conn.prepare(`WITH n AS (SELECT MAX(id) AS id FROM main.assistant_usage_events),
+        l AS (SELECT id AS row, session_id, created_at, reasoning_effort, model, input_tokens FROM main.assistant_usage_events
+          WHERE id = (SELECT id FROM n) OR id IN (SELECT MAX(u.id) FROM main.assistant_usage_events u
+            WHERE u.id > (SELECT id FROM n) - ${LIVE_ROWS} AND u.created_at >= '${liveSince}' GROUP BY u.session_id))
       SELECT l.session_id AS id, l.created_at AS lastAt, s.summary AS summary, s.cwd AS cwd,
         COALESCE((SELECT SUM(total_nano_aiu) FROM main.assistant_usage_events WHERE session_id = l.session_id), 0) ${CR} AS credits,
         (SELECT COUNT(*) FROM main.assistant_usage_events WHERE session_id = l.session_id) AS calls,
         l.reasoning_effort AS effort, l.model AS model, l.input_tokens AS contextTokens
-      FROM l LEFT JOIN ses s ON s.id = l.session_id`).get();
+      FROM l LEFT JOIN ses s ON s.id = l.session_id ORDER BY l.row DESC`).all().map((/** @type {any} */ l) => (
+      /** @type {LastSession} */ ({ ...l, credits: Number(l.credits || 0), calls: Number(l.calls || 0), contextTokens: Number(l.contextTokens || 0) })));
     return {
       monthCredits: Number(t.monthCredits || 0),
       weekCredits: Number(t.weekCredits || 0),
@@ -393,9 +403,8 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
       dayCalls: Number(t.dayCalls || 0),
       ...(hasHistory ? chatCredits(conn, bounds) : NO_CHAT_CREDITS),
       ...(hasHistory ? importedCredits(conn, bounds) : { importedMonthCredits: 0, importedDayCredits: 0 }),
-      lastSession: l
-        ? /** @type {LastSession} */ ({ ...l, credits: Number(l.credits || 0), calls: Number(l.calls || 0), contextTokens: Number(l.contextTokens || 0) })
-        : null,
+      lastSession: recent[0] || null,
+      liveSessions: recent.filter((/** @type {LastSession} */ l) => l.lastAt >= liveSince),
     };
   });
 }
@@ -755,5 +764,5 @@ function getDetails(dbPath, period, historyPath = '', opts = {}) {
 
 module.exports = {
   runQuery, getSummary, getDetails, querySync, summarySync, detailsSync, checkSchema, STORE_SCHEMA,
-  computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT,
+  computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT, LIVE_WINDOW_MS,
 };

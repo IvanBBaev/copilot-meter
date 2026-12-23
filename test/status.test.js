@@ -97,7 +97,7 @@ test('hookProblem: missing, outdated, failing, elsewhere, ok', () => {
 /** @param {Record<string, any>} c @param {Record<string, any>} [o] */
 const lamps = (c, o = {}) => {
   const sum = o.summary || summary();
-  return s.lampStates({ summary: sum, status: computeStatus(sum, toBudget(c), new Date(NOW)), cfg: c, live: o.live ?? true, now: NOW, pausedUntil: o.pausedUntil || 0, hook: o.hook === undefined ? okHook : o.hook, problem: o.problem || null, overrides: o.overrides });
+  return s.lampStates({ summary: sum, status: computeStatus(sum, toBudget(c), new Date(NOW)), cfg: c, live: o.live ?? true, now: NOW, pausedUntil: o.pausedUntil || 0, hook: o.hook === undefined ? okHook : o.hook, problem: o.problem || null, overrides: o.overrides, overridesFor: o.overridesFor });
 };
 
 test('lamps: budget colour, expensive settings, live session, labels', () => {
@@ -116,6 +116,47 @@ test('lamps: budget colour, expensive settings, live session, labels', () => {
   const idle = lamps(cfg(), { live: false });
   assert.equal(idle.live.color, 'off');
   assert.equal(idle.effort.color, 'off', 'a finished session has no expensive settings lamp');
+});
+
+/** Three live sessions; the latest is the cheap one. */
+const several = () => {
+  const sum = summary();
+  const other = (/** @type {Record<string, any>} */ o) => ({ ...sum.lastSession, ...o });
+  return { ...sum, liveSessions: [sum.lastSession, other({ id: 'sess-2', credits: 500, calls: 20, effort: 'max' }), other({ id: 'sess-3', credits: 8, calls: 3, contextTokens: 900000 })] };
+};
+
+test('DATA-14: the lamps and the hover cover every live session', () => {
+  const sum = /** @type {any} */ (several());
+  const l = lamps(cfg(), { summary: sum });
+  assert.equal(l.live.tooltip, '3 live sessions: $5.50 · 30 calls');
+  assert.equal(l.effort.color, 'warning');
+  assert.equal(l.effort.tooltip, 'Live sessions: reasoning effort is max in 1 of 3 sessions, the most expensive setting; context is 900K tokens per call in 1 of 3 sessions');
+  const st = computeStatus(sum, toBudget(cfg()), new Date(NOW));
+  const md = s.tooltipMarkdown(sum, st, cfg(), true);
+  assert.match(md, /\| \$\(pulse\) 3 live sessions \| \$5\.50 \| 550 \| 30 calls \|\n\| of it the latest \| \$0\.42 /);
+  assert.match(md, /Live sessions: reasoning effort is max in 1 of 3 sessions/);
+  const idle = s.tooltipMarkdown(sum, st, cfg(), false);
+  assert.match(idle, /\| Last session \|/);
+  assert.doesNotMatch(idle, /live sessions/i);
+});
+
+test('DATA-14: the session limit and the max-effort block are checked for every live session, each with its own lifts', () => {
+  const on = cfg({ hardStopEnabled: true, hardStopSessionCredits: 100, hardStopMaxEffort: true });
+  const sum = several();
+  const reached = lamps(on, { summary: sum, overridesFor: () => noOverrides() });
+  assert.equal(reached.stop.color, 'error');
+  assert.match(reached.stop.tooltip, /reached \(another session, max effort in another session\)/);
+  const lifted = lamps(on, { summary: sum, overridesFor: (/** @type {string} */ id) => ({ ...noOverrides(), session: id === 'sess-2' ? 2500 : null, effort: true }) });
+  assert.equal(lifted.stop.color, 'warning');
+  assert.match(lifted.stop.tooltip, /another session, allowed by Continue; max effort in another session, allowed by Continue/);
+  assert.match(lamps(on, { summary: sum }).stop.tooltip, /armed/, 'no lifts known: only the latest session is judged');
+});
+
+test('DATA-2: the hover shows the forecast range, or that there is not enough data', () => {
+  const sum = summary();
+  const row = (/** @type {Date} */ now) => /\| Forecast .*/.exec(s.tooltipMarkdown(sum, computeStatus(sum, toBudget(cfg()), now), cfg(), false))?.[0];
+  assert.match(String(row(new Date(2026, 11, 22, 12))), /^\| Forecast \| \$[\d.]+ \| [\d,]+ \| at month end, range \$[\d.]+ to \$[\d.]+ \|$/);
+  assert.equal(row(new Date(2026, 11, 2, 12)), '| Forecast | — | — | not enough data yet |');
 });
 
 test('stop lamp: armed, paused, reached, and every hook health state', () => {

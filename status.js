@@ -8,9 +8,7 @@
 
 const { num, int, usd, tokens, escapeMd, localTime } = require('./format');
 const { FOREVER_CREDITS, noOverrides } = require('./hook-state');
-
-// A session counts as live while its latest model call is this recent.
-const LIVE_WINDOW_MS = 2 * 60 * 1000;
+const { LIVE_WINDOW_MS } = require('./usage');
 
 /** @typedef {import('./usage').Summary} Summary */
 /** @typedef {import('./usage').Status} Status */
@@ -52,6 +50,7 @@ const PERIOD_WORDS = {
 };
 
 /**
+ * Whether the latest session is live.
  * @param {Summary} summary
  * @param {number} [now] Epoch milliseconds.
  */
@@ -60,6 +59,37 @@ function isLive(summary, now = Date.now()) {
   if (!last) return false;
   const at = new Date(String(last.lastAt)).getTime();
   return Number.isFinite(at) && now - at < LIVE_WINDOW_MS;
+}
+
+/**
+ * The live sessions, latest first; empty when `live` is false.
+ * @param {Summary} summary
+ * @param {boolean} live From isLive.
+ * @returns {import('./usage').LastSession[]}
+ */
+function liveSessions(summary, live) {
+  if (!live || !summary.lastSession) return [];
+  const { lastSession } = summary;
+  return [lastSession, ...(summary.liveSessions || []).filter((l) => l.id !== lastSession.id)];
+}
+
+/** Cost and calls of several sessions together. @param {import('./usage').LastSession[]} list */
+const together = (list) => ({ credits: list.reduce((a, l) => a + num(l.credits), 0), calls: list.reduce((a, l) => a + num(l.calls), 0) });
+
+/**
+ * What makes the live sessions expensive, in words.
+ * @param {import('./usage').LastSession[]} list
+ * @param {Record<string, any>} cfg
+ */
+function costlySettings(list, cfg) {
+  const limit = num(cfg.warnContextTokens);
+  const max = list.filter((l) => l.effort === 'max').length;
+  const large = limit > 0 ? list.filter((l) => num(l.contextTokens) >= limit) : [];
+  const where = (/** @type {number} */ n) => (list.length > 1 ? ` in ${n} of ${list.length} sessions` : '');
+  const out = [];
+  if (max) out.push(`reasoning effort is max${where(max)}, the most expensive setting`);
+  if (large.length) out.push(`context is ${large.length > 1 ? 'up to ' : ''}${tokens(Math.max(...large.map((l) => num(l.contextTokens))))} tokens per call${where(large.length)}`);
+  return out;
 }
 
 /**
@@ -152,13 +182,21 @@ function tooltipMarkdown(summary, status, cfg, live) {
   } else {
     md += `| Remaining | ${usd(budget - month, cfg)} | ${int(budget - month)} | this month |\n`;
   }
-  md += `| Forecast | ${usd(status.forecastCredits, cfg)} | ${int(status.forecastCredits)} | at month end |\n`;
+  md += status.forecastInsufficientData
+    ? '| Forecast | — | — | not enough data yet |\n'
+    : `| Forecast | ${usd(status.forecastCredits, cfg)} | ${int(status.forecastCredits)} | at month end, range ${usd(status.forecastLowCredits, cfg)} to ${usd(status.forecastHighCredits, cfg)} |\n`;
+  const running = liveSessions(summary, live);
   if (last) {
-    md += `| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${int(last.credits)} | ${int(last.calls)} calls |\n`;
+    if (running.length > 1) {
+      const all = together(running);
+      md += `| $(pulse) ${running.length} live sessions | ${usd(all.credits, cfg)} | ${int(all.credits)} | ${int(all.calls)} calls |\n`;
+    }
+    md += `| ${running.length > 1 ? 'of it the latest' : live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${int(last.credits)} | ${int(last.calls)} calls |\n`;
     md += `\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`;
-    if (last.effort === 'max') md += '\n\n$(warning) Max reasoning effort is the most expensive setting.';
+    if (running.length > 1) md += costlySettings(running, cfg).map((s) => `\n\n$(warning) Live sessions: ${s}.`).join('');
+    else if (last.effort === 'max') md += '\n\n$(warning) Max reasoning effort is the most expensive setting.';
     const limit = num(cfg.warnContextTokens);
-    if (limit > 0 && num(last.contextTokens) >= limit) {
+    if (running.length < 2 && limit > 0 && num(last.contextTokens) >= limit) {
       md += `\n\n$(warning) Context of ${tokens(last.contextTokens)} tokens is above your ${tokens(limit)} warning: every call in this session is expensive.`;
     }
   }
@@ -213,10 +251,12 @@ function hookView(hook, problem) {
  */
 
 /**
- * The hard-stop state as the hook would decide it for the latest session: every limit on its own,
+ * The hard-stop state as the hook would decide it for the live sessions: every limit on its own,
  * each lifted only by its own override, a Stop held only while a limit still blocks.
  * @param {{ cfg: Record<string, any>, summary: Summary, live: boolean, now?: number, pausedUntil?: number,
- *   overrides?: HookOverrides, hookVersion?: number | string }} o now in epoch ms, pausedUntil in epoch seconds.
+ *   overrides?: HookOverrides, overridesFor?: (id: string) => HookOverrides, hookVersion?: number | string }} o now in epoch ms,
+ *   pausedUntil in epoch seconds. overrides are those of the latest session; overridesFor reads another live session's,
+ *   and without it only the latest session is checked.
  * @returns {HardStopState}
  */
 function hardStopState(o) {
@@ -242,8 +282,8 @@ function hardStopState(o) {
    */
   const check = (name, reached, lifted, how) => {
     if (!reached) return;
-    if (lifted) allowed.push(`${name}, allowed ${how}`);
-    else blocking.push(name);
+    const [list, text] = lifted ? [allowed, `${name}, allowed ${how}`] : [blocking, name];
+    if (!list.includes(text)) list.push(text);
   };
   /** @param {number | null} until @param {string} where @param {string} rest */
   const until = (until, where, rest) => (until !== null && until >= FOREVER_CREDITS ? rest : `until ${usd(until, cfg)} ${where}`);
@@ -260,6 +300,14 @@ function hardStopState(o) {
   const monthLimit = num(cfg.hardStopMonthlyCredits);
   check('monthly', monthLimit > 0 && month >= monthLimit, ov.month !== null && month < ov.month, until(ov.month, 'this billing month', 'for the rest of this billing month') + (ov.monthOnlyHere ? ', in this session only' : ''));
   if (last) check('max effort', !!cfg.hardStopMaxEffort && last.effort === 'max', ov.effort, 'in this session');
+  // The other live sessions have limits and lifts of their own.
+  for (const l of o.overridesFor ? liveSessions(summary, o.live).slice(1) : []) {
+    const own = /** @type {NonNullable<typeof o.overridesFor>} */ (o.overridesFor)(l.id);
+    const credits = num(l.credits);
+    const limit = num(cfg.hardStopSessionCredits);
+    check('another session', limit > 0 && credits >= limit, own.session !== null && credits < own.session, 'by Continue');
+    check('max effort in another session', !!cfg.hardStopMaxEffort && l.effort === 'max', own.effort, 'by Continue');
+  }
 
   const allowedText = allowed.length ? `Hard stop reached (${allowed.join('; ')})` : '';
   if (blocking.length) {
@@ -283,13 +331,13 @@ const CHAT_STALE_MS = 10 * 60 * 1000;
 /**
  * The four lamps left of the amount.
  * @param {{ summary: Summary, status: Status, cfg: Record<string, any>, live: boolean, now?: number, pausedUntil?: number,
- *   hook: HookStatus | null, problem: HookProblem | null, overrides?: HookOverrides, chatAt?: number }} o
+ *   hook: HookStatus | null, problem: HookProblem | null, overrides?: HookOverrides, overridesFor?: (id: string) => HookOverrides, chatAt?: number }} o
  *   chatAt: epoch ms of the last read of the VS Code Chat cost, 0 when it is not read.
  * @returns {{ budget: LampModel, effort: LampModel, stop: LampModel, live: LampModel }}
  */
 function lampStates(o) {
   const { summary, status, cfg, live, problem } = o;
-  const last = live ? summary.lastSession : null;
+  const running = liveSessions(summary, live);
   const details = 'copilotMeter.showDetails';
 
   /** @type {LampColor} */
@@ -297,13 +345,10 @@ function lampStates(o) {
   const budgetTip = `Budget: ${int(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${int(status.dayPct)}% of today's share`;
   const budgetWord = budgetColor === 'error' ? 'over the red limit' : budgetColor === 'warning' ? 'above the yellow limit' : 'within budget';
 
-  const costly = [];
-  if (last && last.effort === 'max') costly.push('reasoning effort is max, the most expensive setting');
-  const ctxLimit = num(cfg.warnContextTokens);
-  if (last && ctxLimit > 0 && num(last.contextTokens) >= ctxLimit) costly.push(`context is ${tokens(last.contextTokens)} tokens per call`);
-  const effortTip = costly.length ? `Live session: ${costly.join('; ')}` : 'No expensive settings in the live session';
+  const costly = costlySettings(running, cfg);
+  const effortTip = costly.length ? `${running.length > 1 ? 'Live sessions' : 'Live session'}: ${costly.join('; ')}` : 'No expensive settings in the live session';
 
-  const hs = hardStopState({ cfg, summary, live, now: o.now, pausedUntil: o.pausedUntil, overrides: o.overrides, hookVersion: o.hook ? o.hook.installedVersion : '?' });
+  const hs = hardStopState({ cfg, summary, live, now: o.now, pausedUntil: o.pausedUntil, overrides: o.overrides, overridesFor: o.overridesFor, hookVersion: o.hook ? o.hook.installedVersion : '?' });
   // "Armed" only when a current, healthy hook is installed where config.env is written.
   const stopProblem = cfg.hardStopEnabled ? problem : null;
   const fixHint = stopProblem && stopProblem.fix ? ` Click to ${stopProblem.fix} the hook.` : '';
@@ -329,7 +374,8 @@ function lampStates(o) {
   }
   const stopWord = stopProblem && stopProblem.level === 'error' && hs.state !== 'off' ? 'not enforced' : hs.state;
 
-  const liveTip = last ? `Live session: ${usd(last.credits, cfg)} · ${int(last.calls)} calls` : 'No Copilot CLI session running';
+  const all = together(running);
+  const liveTip = running.length ? `${running.length > 1 ? `${running.length} live sessions` : 'Live session'}: ${usd(all.credits, cfg)} · ${int(all.calls)} calls` : 'No Copilot CLI session running';
 
   return {
     budget: { icon: 'spend-guard-dollar', color: budgetColor, tooltip: budgetTip, label: `Spend Guard budget lamp, ${budgetWord}. ${budgetTip}`, command: details },
@@ -341,7 +387,7 @@ function lampStates(o) {
       label: `Spend Guard hard stop lamp, ${stopWord}. ${stopTip}`,
       command: stopProblem && stopProblem.fix ? 'copilotMeter.installHook' : details,
     },
-    live: { icon: 'spend-guard-clock', color: last ? 'live' : 'off', tooltip: liveTip, label: `Spend Guard live session lamp, ${last ? 'on' : 'off'}. ${liveTip}`, command: details },
+    live: { icon: 'spend-guard-clock', color: running.length ? 'live' : 'off', tooltip: liveTip, label: `Spend Guard live session lamp, ${running.length ? 'on' : 'off'}. ${liveTip}`, command: details },
   };
 }
 
@@ -402,6 +448,7 @@ function failedItem(lastGood, message, now = Date.now()) {
 module.exports = {
   LIVE_WINDOW_MS,
   isLive,
+  liveSessions,
   periodCredits,
   statusText,
   statusBackground,
