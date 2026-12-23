@@ -1114,6 +1114,30 @@ test('VS Code question: files of killed hooks are removed, those of a running ho
   assert.deepEqual(fs.readdirSync(h.state).filter((f) => /^vscode-(ask|answer)-/.test(f)), ['vscode-ask-live0000live0000.json']);
 });
 
+test('UX-7: the question names the folder of the session, as plain text of limited length, and never its summary', async (impl) => {
+  const h = vscodeHome(impl);
+  h.addSession(SESSION, '/work/from-store');
+  const run = h.start('preToolUse', { sessionId: SESSION, cwd: '/work/Проект "a\\b" it\'s/' });
+  const [q] = await questions(h);
+  assert.equal(q.folder, 'Проект "a\\b" it\'s');
+  assert.equal(q.text, 'This session has used 500 AI credits ($5.00). Limit: 100 ($1.00). Session $5.00 · today $5.00 · month $5.00.');
+  answer(h, q.id, { id: q.id, answer: 'stop' });
+  await run.done;
+
+  const s = vscodeHome(impl, { SYSTEM_ALERTS: 1 });
+  for (const [cwd, line] of /** @type {Array<[string|undefined, string]>} */ ([
+    ['/work/copilot-meter', '\nFolder: copilot-meter'],
+    [`/work/${'ж'.repeat(61)}`, `\nFolder: ${'ж'.repeat(57)}...`],
+    [undefined, ''], ['/', ''], ['/work/a\nb', ''], ['/work/a\x1bb', ''], ['/work/a\u0085b', ''], ['/work/a\u202eb', ''], ['/work/<b>x', ''],
+  ])) {
+    fs.rmSync(path.join(s.state, `allow-session-${SESSION}`), { force: true });
+    s.expireCache();
+    assert.equal(s.run('preToolUse', { sessionId: SESSION, cwd }, { STUB_ANSWER: ALLOW }).stdout, '');
+    const message = s.calls().filter((c) => c.dialog).at(-1)?.args[3];
+    assert.equal(message, `This session has used 500 AI credits ($5.00). Limit: 100 ($1.00).\n\nSession $5.00 · today $5.00 · month $5.00.${line}\n\nAllowing applies to this session only. No answer in 60 seconds stops this session.`, JSON.stringify(cwd));
+  }
+});
+
 test('system alerts on: the system dialog asks, whether VS Code is open or not', (impl) => {
   const h = vscodeHome(impl, { SYSTEM_ALERTS: 1 });
   assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '');

@@ -218,7 +218,8 @@ Sub-agents, also those started by other sub-agents, count toward the session tha
 stops need the hook.
 
 The hook checks the limits before every Copilot CLI tool call. At a limit it holds the call and VS
-Code asks in a dialog:
+Code asks in a dialog. It shows what was reached, the amounts and, when known, the name of the session's
+folder, so you can tell which session is asking:
 
 - **Stop** refuses the call and tells the agent to stop and report to you. It is the default button;
   **Cancel** and Escape mean the same. The session stays stopped until **you send it a new prompt**. Raising the limit,

@@ -79,6 +79,10 @@ test('hard-stop question: malformed questions are ignored, texts are plain', () 
   s.put({ text: 'a\n[b](command:x)\x1b', allow: 'Allow\nmore' });
   const a = ask.readAsk(s.stateDir, ID, NOW);
   assert.deepEqual([a?.text, a?.allow], ['a [b] (command:x)', 'Allow more']);
+  for (const [folder, want] of [[undefined, ''], [7, ''], ['a\n\x1bb', 'a b'], ['x'.repeat(300), 'x'.repeat(120)]]) {
+    s.put({ folder });
+    assert.equal(ask.readAsk(s.stateDir, ID, NOW)?.folder, want, 'an older hook sends none; a bad one does not hide the question');
+  }
 });
 
 test('heartbeat: every ten seconds, and only next to an installed hook', () => {
@@ -103,6 +107,8 @@ test('the dialog has the reason, the amounts and what continuing means in paragr
   assert.deepEqual(p.slice(0, 2), ["Today's usage is 550 AI credits ($5.50). Limit: 200 ($2.00).", 'Session $1.00 · today $5.50 · month $5.50.']);
   assert.match(p[2], /^If you continue, this dialog comes back after another \$20\.00 of usage today\. No answer by .+ stops Copilot\.$/);
   assert.deepEqual(day.buttons.map((b) => [b.title, b.answer]), [['Stop', 'stop'], ['Continue all sessions', 'allow']]);
+  const named = ask.dialogOf({ ...base, folder: 'copilot-meter', text: "Today's usage is 550 AI credits ($5.50). Limit: 200 ($2.00). Session $1.00 · today $5.50 · month $5.50.", allow: 'Allow $20.00 more today' });
+  assert.deepEqual(named, { ...day, detail: day.detail.replace('month $5.50.', 'month $5.50.\nFolder: copilot-meter') }, 'the folder is the only difference');
   const label = (/** @type {string} */ allow) => { const d = ask.dialogOf({ ...base, text: 'x', allow }); return [d.buttons[1].title, d.detail.split('\n\n')[1].split(' No answer')[0]]; };
   assert.deepEqual(label('Allow $5.00 more in this session'), ['Continue this session', 'If you continue, this dialog comes back after another $5.00 of usage.']);
   assert.deepEqual(label('Allow for the rest of this month'), ['Continue all sessions', 'If you continue, this limit is off for the rest of this month.']);
