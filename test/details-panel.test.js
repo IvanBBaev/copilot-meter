@@ -6,7 +6,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 /** @param {Record<string, unknown>} [settings] @param {Record<string, unknown>} [summary] */
-function fixture(settings = {}, summary = undefined) {
+function fixture(settings = {}, summary = undefined, getSummary = async () => summary ?? {}) {
   const commands = new Map();
   const items = new Map();
   /** @type {Map<Function, number>} */
@@ -47,7 +47,7 @@ function fixture(settings = {}, summary = undefined) {
   const usage = {
     ...require('../usage'),
     insights: () => [],
-    getSummary: async () => summary ?? {},
+    getSummary,
     getDetails: (/** @type {string} */ db, /** @type {string} */ period) =>
       new Promise((resolve, reject) => pending.push({ period, resolve, reject })),
   };
@@ -211,3 +211,42 @@ for (const [key, value] of Object.entries({ hidePrompts: true, dbPath: '/fixture
     pending[1].reject('Store unavailable');
   });
 }
+
+test('overlapping manual refreshes await a single fresh query after the current read', async () => {
+  /** @type {Array<(value: Record<string, number>) => void>} */
+  const reads = [];
+  const { commands, items } = fixture({}, {}, () => new Promise(resolve => reads.push(resolve)));
+  const refresh = commands.get('copilotMeter.refresh');
+  let done = false;
+  const requests = Promise.all([refresh(), refresh()]).then(() => { done = true; });
+  assert.equal(reads.length, 1);
+  reads[0]({ dayCredits: 1, monthCredits: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 2);
+  assert.equal(done, false);
+  const oldCost = items.get('copilotMeter.cost').text;
+  reads[1]({ dayCredits: 20, monthCredits: 20 });
+  await requests;
+  assert.notEqual(items.get('copilotMeter.cost').text, oldCost);
+  assert.equal(reads.length, 2);
+});
+
+test('a slow read skips timer ticks and disposal cancels queued refreshes', async () => {
+  /** @type {Array<(value: Record<string, number>) => void>} */
+  const reads = [];
+  const { commands, items, timers, subscriptions } = fixture({}, {}, () => new Promise(resolve => reads.push(resolve)));
+  const tick = [...timers].find(([, delay]) => delay === 30000);
+  assert.ok(tick);
+  tick[0]();
+  reads[0]({ dayCredits: 1, monthCredits: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 1);
+  const oldCost = items.get('copilotMeter.cost').text;
+  const refresh = commands.get('copilotMeter.refresh');
+  const requests = Promise.all([refresh(), refresh()]);
+  for (const item of subscriptions) item?.dispose();
+  reads[1]({ dayCredits: 20, monthCredits: 20 });
+  await requests;
+  assert.equal(reads.length, 2);
+  assert.equal(items.get('copilotMeter.cost').text, oldCost);
+});

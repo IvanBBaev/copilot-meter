@@ -149,7 +149,10 @@ function activate(context) {
   /** @type {Period} */
   let panelPeriod = cfg.defaultDetailsPeriod;
   let renderVersion = 0;
-  let refreshing = false;
+  /** @type {Promise<void> | undefined} */
+  let refreshing;
+  let refreshRequested = false;
+  let disposed = false;
   const historyPath = path.join(context.globalStorageUri.fsPath, 'history.db');
   /** @type {import('./history').HistoryStats | null} */
   let historyStats = null;
@@ -276,9 +279,25 @@ function activate(context) {
       last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls` : 'No Copilot CLI session running');
   }
 
-  async function refresh() {
-    if (refreshing) return;
-    refreshing = true;
+  // A manual refresh or completed import can invalidate an in-flight read.
+  // Coalesce callers and let them await the follow-up read as well.
+  function refresh() {
+    refreshRequested = true;
+    return refreshing ??= drainRefreshes();
+  }
+
+  async function drainRefreshes() {
+    try {
+      while (refreshRequested && !disposed) {
+        refreshRequested = false;
+        await refreshOnce();
+      }
+    } finally {
+      refreshing = undefined;
+    }
+  }
+
+  async function refreshOnce() {
     const source = cfg;
     try {
       if (!fs.existsSync(cfg.dbPath)) {
@@ -289,7 +308,7 @@ function activate(context) {
         return;
       }
       const summary = await getSummary(cfg.dbPath, history(), queryOpts());
-      if (source !== cfg) return;
+      if (disposed || source !== cfg) return;
       const status = computeStatus(summary, cfg);
       const last = summary.lastSession;
       const live = !!last && isLiveCall(last.lastAt);
@@ -318,14 +337,11 @@ function activate(context) {
       if (cfg.notifyThresholds) notifyThresholds(summary, status);
       if (live && last) warnAboutSession(last);
     } catch (err) {
-      if (source !== cfg) return;
+      if (disposed || source !== cfg) return;
       item.text = '$ ⚠';
       item.tooltip = `Copilot Spend Guard: ${err instanceof Error ? err.message : String(err)}`;
       item.backgroundColor = undefined;
       hideLamps();
-    } finally {
-      refreshing = false;
-      if (source !== cfg) void refresh();
     }
   }
 
@@ -457,7 +473,7 @@ function activate(context) {
   function schedule() {
     stopRefresh?.();
     stopHistory?.();
-    stopRefresh = repeat(refresh, cfg.refreshSeconds * 1000);
+    stopRefresh = repeat(() => refreshing ?? refresh(), cfg.refreshSeconds * 1000);
     stopHistory = cfg.importHistory ? repeat(rebuildHistory, cfg.historyRebuildMinutes * 60000) : undefined;
   }
 
@@ -494,6 +510,7 @@ function activate(context) {
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
     { dispose: () => {
+      disposed = true;
       stopRefresh?.();
       stopHistory?.();
       clearTimeout(startup);
