@@ -139,7 +139,7 @@ ends after 5 minutes instead. To get the rest, install PowerShell 7 and then the
 
 1. Reload or close every VS Code window. A window still on 0.5.0 keeps writing its old limits.
 2. **Update the hook** with **Copilot Meter: Install / update Copilot CLI hook**. The current hook is
-   version 7. Until you update it, the old hook keeps its old behaviour and may still show system
+   version 8. Until you update it, the old hook keeps its old behaviour and may still show system
    notifications. The extension offers the update when hard stops are on, and also with hard stops off
    while `hookSystemAlerts` is off. Your settings are kept.
 3. Check your limits. The budget and the hard stops are now set in dollars; the old credit values are
@@ -218,13 +218,13 @@ session, per day or per billing month. You can also block sessions that run on m
 Sub-agents, also those started by other sub-agents, count toward the session that started them. Hard
 stops need the hook.
 
-The hook checks the limits before every Copilot CLI tool call. At a limit it holds the call and VS
-Code asks in a dialog. It shows what was reached, the amounts and, when known, the name of the session's
+The hook checks the limits when you send a prompt and before every Copilot CLI tool call. At a limit it holds the
+prompt or the call, before it costs anything more, and VS Code asks in a dialog. It shows what was reached, the amounts and, when known, the name of the session's
 folder, so you can tell which session is asking:
 
-- **Stop** refuses the call and tells the agent to stop and report to you. It is the default button;
-  **Cancel** and Escape mean the same. The session stays stopped until **you send it a new prompt**. Raising the limit,
-  pausing hard stops, or a new day or billing month also lifts it.
+- **Stop** does not send the prompt, or refuses the call and tells the agent to stop and report to you. It is the default button;
+  **Cancel** and Escape mean the same. The session stays stopped until **you send it a new prompt**. The new prompt asks again
+  while the limit is still reached. Raising the limit, pausing hard stops, or a new day or billing month also lifts it.
 - **Continue this session** lets only this session go on.
 - **Continue all sessions** lets every session go on: today for a session or daily limit, this billing month
   for the monthly limit.
@@ -234,10 +234,17 @@ Continuing lifts **only the limit that was reached**, and you are asked again af
 `hardStopRepeatUsd` sets that amount; 0 lifts the limit for the rest of the session, day or month. A block
 for max reasoning effort can be lifted for this session only.
 
+Some prompts are not held; their tool calls are still checked:
+
+- Slash commands, such as `/model`, and messages Copilot sends itself, such as "background agent finished".
+- Prompts sent while usage cannot be read.
+- After a prompt was held for max effort, the next one: the hook sees a switch with `/model` only after the next
+  model call.
+
 With several VS Code windows open, the dialog can appear in more than one and stay open in another window
 after you answered it. The first answer counts; later ones are ignored.
 
-**While VS Code is closed nobody can answer, so a call over the limit is refused at once.** The
+**While VS Code is closed nobody can answer, so a prompt or call over the limit is refused at once.** The
 refusal names a terminal command that turns hard stops off, in case you no longer use the extension. It
 changes the hook's settings only: if `hardStopEnabled` is still on, VS Code turns them on again when it opens.
 

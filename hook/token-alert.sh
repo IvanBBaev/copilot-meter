@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copilot CLI usage alert, bash implementation (macOS, Linux): reads per-call AI-credit usage from
 # the local session store and warns (desktop notification / popup) when spend crosses budget
-# thresholds. Warnings never add context for the model (that would cost tokens). Blocking tool
-# calls is opt-in ("hard stops") and only happens on preToolUse.
+# thresholds. Warnings never add context for the model (that would cost tokens). Blocking is
+# opt-in ("hard stops"): prompts on userPromptSubmitted, tool calls on preToolUse.
 #
 # token-alert.js next to it is the Node.js implementation of the same hook. When the installer
 # recorded a runtime (file "runtime" next to this script: line 1 its absolute path, line 2 "node" or
@@ -36,7 +36,10 @@
 # the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the session and
 # max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
 # could then not stop), and any other failure allows. So every event exits 0, and only a deny on
-# preToolUse prints anything.
+# preToolUse and a block on userPromptSubmitted print anything.
+#
+# Both hosts block a prompt on {"decision":"block","reason"}, and show the reason to the user, not to
+# the model. A prompt that is let through by a failure is still guarded at its first tool call.
 #
 # Needs bash 3.2 or later and /usr/bin/sqlite3 (3.38 or later, for its JSON functions). Dialogs:
 # osascript on macOS; zenity or kdialog (notify-send for notifications) on Linux with a desktop
@@ -47,7 +50,7 @@
 
 set -u
 
-HOOK_VERSION=7
+HOOK_VERSION=8
 
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
@@ -196,7 +199,7 @@ HARD_REPEAT="${TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS:-}";         dec HARD_REPEAT
 HARD_ASK_TIMEOUT="${TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT:-}";       int HARD_ASK_TIMEOUT 60 5 90  # unanswered dialog counts as Stop
 HARD_FAIL_CLOSED="${TOKEN_ALERT_HARD_STOP_FAIL_CLOSED:-}";       flag HARD_FAIL_CLOSED 1   # 1: block when usage cannot be read
 HARD_CACHE_SEC=15          # preToolUse runs before every tool call
-HOOK_BUDGET_SEC=110        # preToolUse timeoutSec in the registration is 120
+HOOK_BUDGET_SEC=110        # timeoutSec of preToolUse and userPromptSubmitted in the registration is 120
 AGENT_LOOKUP_ROWS=20000    # a sub-agent without a map file is looked up in this many recent rows
 LOCK_HEARTBEAT_SEC=2       # the owner of a dialog lock renews it this often
 NOTICE_MERGE_SEC=60        # sessions that end this close together share one notice
@@ -384,6 +387,9 @@ dialog_program() {
 read -r -d '' PARSE_SQL <<'SQL'
 '),
 j(j) AS (SELECT CASE WHEN json_valid(x) AND json_type(x) = 'object' THEN x END FROM p),
+w(w) AS (SELECT replace(replace(replace(CASE WHEN json_type(j, '$.prompt') = 'text' THEN json_extract(j, '$.prompt') ELSE '' END,
+  char(10), ' '), char(13), ' '), char(9), ' ') || ' ' FROM j),
+c(w, first) AS (SELECT w, substr(w, 1, instr(w, ' ') - 1) FROM w),
 v(sid, aid, pid, cwd, host) AS (SELECT
   CASE WHEN COALESCE(json_type(j, '$.sessionId'), 'null') <> 'null'
        THEN CASE WHEN json_type(j, '$.sessionId') = 'text' THEN json_extract(j, '$.sessionId') END
@@ -404,8 +410,16 @@ SELECT
   CASE WHEN aid GLOB '*[^A-Za-z0-9-]*' OR length(aid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(aid, '') END,
   CASE WHEN pid GLOB '*[^A-Za-z0-9-]*' OR length(pid) NOT BETWEEN 1 AND 64 THEN '' ELSE COALESCE(pid, '') END,
   COALESCE(hex(cwd), ''),
-  host
-FROM v;
+  host,
+  -- Who wrote the submitted prompt. auto: the host sent it on its own, without an agent id: Copilot CLI
+  -- when a background agent or shell has finished and when autopilot goes on, VS Code for its background
+  -- terminals. command: /model, /compact and the like, but not a path such as /usr/bin.
+  CASE WHEN w GLOB '<system_notification>*' OR w GLOB '[[]Terminal * notification: *'
+         OR w GLOB 'You have not yet marked the task as complete using the task_complete tool*'
+         OR w GLOB 'This is an internal autopilot control message*' THEN 'auto'
+       WHEN first GLOB '/[A-Za-z]*' AND instr(substr(first, 2), '/') = 0 THEN 'command'
+       ELSE 'user' END
+FROM v, c;
 SQL
 
 case "$EVENT" in
@@ -416,13 +430,14 @@ raw_id=""
 agent_field=""    # agentId: the new sub-agent on subagentStart, the caller itself on its tool calls
 parent_field=""   # parentAgentId: the agent, or for a direct sub-agent the session, that started it
 cwd_hex=""
+prompt_kind=user   # user, command or auto: who wrote the submitted prompt
 host=""   # who sent the payload: cli, chat (VS Code Chat's field names), or empty when it is unreadable
 chat=0    # 1: a VS Code Chat session, after looking in the store: no session numbers exist for it
 if [ -n "$payload" ] && [ -x "$SQLITE" ]; then
   q="'"
   parsed="$( { printf '%s' "WITH p(x) AS (SELECT '"; printf '%s' "${payload//$q/$q$q}"; printf '%s\n' "$PARSE_SQL"; } \
     | "$SQLITE" -safe -batch -noheader -list -separator '|' :memory: 2>/dev/null)"
-  IFS='|' read -r raw_id agent_field parent_field cwd_hex host <<< "$parsed"
+  IFS='|' read -r raw_id agent_field parent_field cwd_hex host prompt_kind <<< "$parsed"
   [[ "$raw_id" =~ $ID_RE ]] || raw_id=""
   [[ "$agent_field" =~ $ID_RE ]] || agent_field=""
   [[ "$parent_field" =~ $ID_RE ]] || parent_field=""
@@ -488,7 +503,7 @@ follow() { # START BELOW
   done
 }
 
-# Events that only maintain state: no usage query.
+# Events that only maintain state: no usage query. A user's prompt goes on when its limits must be checked.
 case "$EVENT" in
   subagentStart)
     # Sub-agent tool calls carry the agent id as sessionId; remember which session it belongs to.
@@ -508,9 +523,9 @@ case "$EVENT" in
     ;;
   userPromptSubmitted)
     # The user is back at the keyboard: a Stop chosen earlier in this session is answered.
-    # Prompts that sub-agents receive carry an agentId and do not count.
+    # Prompts that sub-agents receive carry an agentId and do not count, nor do the host's own.
     # A chat without a session id is kept under "none", like its Stop.
-    if [ -z "$agent_field" ] && { [ -n "$raw_id" ] || [ "$host" = chat ]; }; then
+    if [ -z "$agent_field" ] && { [ -n "$raw_id" ] || [ "$host" = chat ]; } && [ "$prompt_kind" != auto ]; then
       rm -f "$STATE_DIR/stopped-$raw_key" "$cache"
       # So is a dialog whose hook was killed: take_lock must not record it as Stop after this prompt.
       for name in "$raw_key" day month; do
@@ -518,8 +533,13 @@ case "$EVENT" in
         read_owner "$lock"
         [ -n "$raw_id" ] && [ "$owner_sid" = "$raw_id" ] && lock_stale "$lock" && rm -rf "$lock"
       done
+      # A command is the way out of a limit (/model), and may cost nothing.
+      [ "$prompt_kind" = command ] && exit 0
+    else
+      exit 0
     fi
-    exit 0
+    # Before Copilot CLI has a store there is no usage.
+    [ "$HARD_STOP" = 1 ] && (( HARD_PAUSED_UNTIL <= now )) && { [ -e "$DB" ] || [ -L "$DB" ]; } || exit 0
     ;;
 esac
 
@@ -540,6 +560,8 @@ if [ -n "$raw_id" ]; then
     session_id="$top"; agent_id="$raw_id"
   fi
 fi
+# A prompt of an id known as a sub-agent's is left to preToolUse.
+[ "$EVENT" = userPromptSubmitted ] && [ -n "$agent_id" ] && exit 0
 
 # sessionEnd: drop the session's state.
 end_session() {
@@ -547,7 +569,7 @@ end_session() {
   local s
   session_file_key; s="$state_key"
   rm -f "$STATE_DIR/max-$s" "$STATE_DIR/hard-$s" "$STATE_DIR/hard-notified-$s" "$STATE_DIR/allow-session-$s" \
-    "$STATE_DIR/allow-day-$s" "$STATE_DIR/allow-month-$s" "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
+    "$STATE_DIR/allow-day-$s" "$STATE_DIR/allow-month-$s" "$STATE_DIR/allow-effort-$s" "$STATE_DIR/stopped-$s" "$STATE_DIR/effort-blocked-$s" "$STATE_DIR/sess-$s.json" "$STATE_DIR/last-check-$s"
 }
 # Questions and answers left by hooks that were killed; two minutes is past any HARD_ASK_TIMEOUT.
 drop_ask_leftovers() {
@@ -560,7 +582,7 @@ cleanup() { # today
   : > "$STATE_DIR/cleaned-$1"
   drop_ask_leftovers
   find "$STATE_DIR" -maxdepth 1 -type f \( -name 'day-*' -o -name 'hard-*' -o -name 'max-*' -o -name 'allow-*' \
-    -o -name 'month-*' -o -name 'agent-*' -o -name 'unknown-*' -o -name 'stopped-*' -o -name 'sess-*' -o -name 'last-check-*' \
+    -o -name 'month-*' -o -name 'agent-*' -o -name 'unknown-*' -o -name 'stopped-*' -o -name 'effort-blocked-*' -o -name 'sess-*' -o -name 'last-check-*' \
     -o -name '.sqlite-err.*' -o -name '.answer.*' \) -mtime +40 -exec rm -f {} + 2>/dev/null
   find "$STATE_DIR" -maxdepth 1 -type f -name '*.tmp' -mmin +60 -exec rm -f {} + 2>/dev/null
   if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 2000 ]; then
@@ -570,7 +592,7 @@ cleanup() { # today
 }
 
 case "$EVENT" in
-  report|popup|preToolUse) ;;
+  report|popup|preToolUse|userPromptSubmitted) ;;
   *)
     # Nothing to show: no usage query (HOOK-8).
     if { [ "$SYSTEM_ALERTS" = 0 ] || { [ "$POPUPS" = 0 ] && [ "$MAX_EFFORT_NOTICE" = 0 ]; }; } && { [ "$EVENT" != sessionEnd ] || [ "$SESSION_SUMMARY" = 0 ]; }; then
@@ -600,6 +622,13 @@ emit_deny() {
   # Copilot CLI reads the top level, VS Code Chat only hookSpecificOutput.
   if [ "$host" = cli ]; then printf '{%s}\n' "$d"
   else printf '{%s,"hookSpecificOutput":{"hookEventName":"PreToolUse",%s}}\n' "$d" "$d"; fi
+}
+
+# Blocks the submitted prompt. The text is shown to the user.
+emit_block() {
+  local s="$1"
+  while [[ "$s" == *' ' ]]; do s="${s% }"; done
+  printf '{"decision":"block","reason":"%s"}\n' "$(json_str "$s")"
 }
 
 # notice KIND TITLE MESSAGE: with system alerts off, leaves a message for VS Code in
@@ -881,6 +910,9 @@ case "$EVENT" in
   *) write_state "$STATE_DIR/last-ok" "$now" ;;
 esac
 
+# So is a prompt of an id the store knows as a sub-agent's.
+[ "$EVENT" = userPromptSubmitted ] && [ -n "$agent_id" ] && exit 0
+
 # Numbers as C printf prints them (an exact tie rounds to even), with en_US digit grouping.
 fixed() { LC_ALL=C awk -v x="$1" "BEGIN { printf \"%.${2}f\", x }"; }
 group() {
@@ -900,7 +932,9 @@ spent_text() { if below "$1" 1; then plain "$1"; else num "$1"; fi; }
 reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
 below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
 
-if [ "$EVENT" = "preToolUse" ]; then
+if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
+  at_prompt=0
+  [ "$EVENT" = userPromptSubmitted ] && at_prompt=1
   sid="${session_id:-none}"
   session_file_key; key="$state_key"   # sid in file names
   stopped="$STATE_DIR/stopped-$key"
@@ -937,6 +971,11 @@ if [ "$EVENT" = "preToolUse" ]; then
     esac
   }
 
+  # The store knows the effort of the last call, not what /model has set since. So a prompt is blocked
+  # for max effort only once until the session makes another call: this file holds its number of calls.
+  effort_blocked="$STATE_DIR/effort-blocked-$key"
+  effort_seen() { [ "$at_prompt" = 1 ] && [ "$(read_num "$effort_blocked")" = "${sess_calls:-0}" ]; }
+
   # Every limit is checked on its own, so lifting one never hides another.
   scope=""; reason=""
   if [ -n "$session_id" ] && reached "$sess_cr" "$HARD_SESSION" && ! allowed session; then
@@ -945,8 +984,10 @@ if [ "$EVENT" = "preToolUse" ]; then
     scope=day; reason="Today's usage is $(spent_text "$day_cr") AI credits ($(usd "$day_cr")). Limit: $(amount "$HARD_DAY") ($(usd "$HARD_DAY"))."
   elif reached "$month_cr" "$HARD_MONTH" && ! allowed month; then
     scope=month; reason="This month's usage is $(spent_text "$month_cr") AI credits ($(usd "$month_cr")). Limit: $(amount "$HARD_MONTH") ($(usd "$HARD_MONTH"))."
-  elif [ "$HARD_MAX_EFFORT" = "1" ] && [ "$effort" = "max" ] && ! allowed effort; then
-    scope=effort; reason="This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model."
+  elif [ "$HARD_MAX_EFFORT" = "1" ] && [ "$effort" = "max" ] && ! allowed effort && ! effort_seen; then
+    scope=effort; who="This session runs"
+    [ "$at_prompt" = 1 ] && who="The last call of this session ran"
+    reason="$who on reasoning effort max, which is blocked. Switch to High or Auto with /model."
   fi
   if [ "$chat" = 1 ]; then
     # Once per chat session: which of the limits that are on cannot be checked for it.
@@ -959,30 +1000,40 @@ if [ "$EVENT" = "preToolUse" ]; then
       log "VS Code Chat session ${raw_id:-(no id)}: the $off limit cannot be checked for chat; only the day and month limits apply"
     fi
   elif [ -z "$session_id" ] && awk -v b="$HARD_SESSION" 'BEGIN { exit !(b > 0) }'; then
-    log_error "preToolUse without a session id: the session limit cannot apply"
+    log_error "$EVENT without a session id: the session limit cannot apply"
   fi
 
-  if [ -z "$reason" ]; then
-    write_state "$cache" "$(( now + HARD_CACHE_SEC ))|$policy|"
+  # At a prompt nothing is cached: the first tool call sees what the prompt's own calls have cost.
+  allow_now() {
+    [ "$at_prompt" = 1 ] || write_state "$cache" "$(( $(date +%s) + HARD_CACHE_SEC ))|$policy|"
     exit 0
-  fi
+  }
+  [ -n "$reason" ] || allow_now
 
   spent="Session $(usd "$sess_cr") · today $(usd "$day_cr") · month $(usd "$month_cr")."
   [ "$chat" = 1 ] && spent="Today $(usd "$day_cr") · month $(usd "$month_cr")."
-  deny() { # model-facing text, seconds the denial is reused without querying again
-    write_state "$cache" "$(( $(date +%s) + $2 ))|$policy|$1"
-    emit_deny "$1"
+  # deny TEXT SECONDS FOR_USER. Tool calls: TEXT is for the model, which must not retry, and is reused for
+  # SECONDS without querying again. Prompts: FOR_USER is for the user.
+  deny() {
+    if [ "$at_prompt" = 1 ]; then
+      [ "$scope" = effort ] && write_state "$effort_blocked" "${sess_calls:-0}"
+      emit_block "$TITLE: $reason This prompt was not sent. $3"
+      exit 0
+    fi
+    write_state "$cache" "$(( $(date +%s) + $2 ))|$policy|$TITLE hard stop: $reason $1"
+    emit_deny "$TITLE hard stop: $reason $1"
     exit 0
   }
-  msg_busy="$TITLE hard stop: $reason A confirmation dialog is open. Stop working and tell the user."
-  msg_no_time="$TITLE hard stop: $reason There was no time left to ask the user during this call. Stop working and tell the user."
+  deny_busy() { deny "A confirmation dialog is open. Stop working and tell the user." 5 "A question about this limit is still open: answer it, then send the prompt again."; }
+  deny_no_time() { deny "There was no time left to ask the user during this call. Stop working and tell the user." 5 "There was no time left to ask you. Send it again to be asked."; }
   # stopped-<sid> is empty when the user chose Stop and holds "unanswered" when nobody answered. Both
   # block alike; only the words differ.
   deny_stopped() {
-    local who="The user chose Stop." line=""
+    local who="The user chose Stop." you="You chose Stop." again="Send it again to be asked again." line=""
     { read -r line < "$stopped"; } 2>/dev/null
-    [ "$line" = unanswered ] && who="Nobody answered the confirmation question in time."
-    deny "$TITLE hard stop: $reason $who Do not retry; stop working and tell the user." "$HARD_CACHE_SEC"
+    [ "$line" = unanswered ] && { who="Nobody answered the confirmation question in time."; you="Nobody answered the question in time."; }
+    [ "$scope" = effort ] && again="Send it again after the switch."
+    deny "$who Do not retry; stop working and tell the user." "$HARD_CACHE_SEC" "$you $again"
   }
 
   # A Stop holds until the user sends the next prompt in this session (or the limit no longer applies).
@@ -1091,7 +1142,11 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
 
   # Blocks without an answer from the user: nothing is recorded as their choice.
-  block_unasked() { # why (may be empty, else ends with a space), seconds the denial is reused
+  way_out="raise the limit"
+  [ "$scope" = effort ] && way_out="send it again after the switch"
+  way_out="To go on, $way_out, or pause hard stops from the $TITLE item in the VS Code status bar. "
+  # why (may be empty, else ends with a space), seconds the denial is reused, the text for the user
+  block_unasked() {
     local marker="$STATE_DIR/hard-notified-$key"
     if [ ! -e "$marker" ]; then
       : > "$marker"
@@ -1099,19 +1154,22 @@ if [ "$EVENT" = "preToolUse" ]; then
       if [ "$SYSTEM_ALERTS" = 1 ]; then popup "$TITLE: hard stop" "$reason $spent" 1
       else notice hard-stop "$TITLE: hard stop" "$reason $spent"; fi
     fi
-    deny "$TITLE hard stop: $reason ${1}Stop working and tell the user." "${2:-$HARD_CACHE_SEC}"
+    deny "${1}Stop working and tell the user." "$2" "$3"
   }
   # For a denial nobody can lift from VS Code (it is closed, or the extension is gone while the hook
   # stayed): the command that turns hard stops off. Nothing when config.env is not what turns them on.
   off_hint() {
-    local file="$SELF_DIR/config.env" q="'" esc="'\\''"
+    local file="$SELF_DIR/config.env" q="'" esc="'\\''" intro
     grep -q '^TOKEN_ALERT_HARD_STOP=[0-9]' "$file" 2>/dev/null || return 0
-    printf '%s' "If $TITLE is no longer used in VS Code, the user can turn hard stops off with this command in a terminal (do not run it yourself): \`sed -i.bak 's/^TOKEN_ALERT_HARD_STOP=.*/TOKEN_ALERT_HARD_STOP=0/' '${file//$q/$esc}'\` "
+    intro="If $TITLE is no longer used in VS Code, the user can turn hard stops off with this command in a terminal (do not run it yourself)"
+    [ "$at_prompt" = 1 ] && intro="If you no longer use $TITLE in VS Code, turn hard stops off with this command in a terminal"
+    printf '%s' "$intro: \`sed -i.bak 's/^TOKEN_ALERT_HARD_STOP=.*/TOKEN_ALERT_HARD_STOP=0/' '${file//$q/$esc}'\` "
   }
   # Cached briefly: the user may open VS Code at any moment.
-  block_no_vscode() { block_unasked "VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. $(off_hint)" 5; }
+  block_no_vscode() { block_unasked "VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. $(off_hint)" 5 \
+    "VS Code is not open, so nobody could be asked. Open VS Code and send it again. $(off_hint)"; }
   # Without a dialog (asking is off, or this system has none) the call is blocked without asking.
-  [ -n "$program" ] || block_unasked "$(off_hint)"
+  [ -n "$program" ] || block_unasked "$(off_hint)" "$HARD_CACHE_SEC" "$way_out$(off_hint)"
   [ "$in_vscode" = 0 ] || vscode_alive || block_no_vscode
 
   # One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
@@ -1158,11 +1216,10 @@ if [ "$EVENT" = "preToolUse" ]; then
       take_lock && { owned=1; break; }
     done
   fi
-  allow_now() { write_state "$cache" "$(( $(date +%s) + HARD_CACHE_SEC ))|$policy|"; exit 0; }
   if [ "$owned" != 1 ]; then
     allowed "$scope" && allow_now
     [ -e "$stopped" ] && deny_stopped
-    deny "$msg_busy" 5
+    deny_busy
   fi
 
   child=""
@@ -1195,7 +1252,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   allowed "$scope" && allow_now
   [ -e "$stopped" ] && deny_stopped
   # Not enough time left before Copilot CLI's hook timeout to show a full dialog.
-  (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny "$msg_no_time" 5
+  (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny_no_time
   [ "$in_vscode" = 0 ] || vscode_alive || block_no_vscode
 
   folder="$(folder_name)"
@@ -1272,7 +1329,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
   if [ "$answer" = failed ]; then
     log "hard stop: the dialog could not be shown ($code); blocking without asking ($scope, session $sid)"
-    block_unasked "The confirmation dialog could not be shown. "
+    block_unasked "The confirmation dialog could not be shown. " "$HARD_CACHE_SEC" "The question could not be shown. $way_out"
   fi
   if [ "$answer" = unanswered ]; then
     echo unanswered > "$stopped"

@@ -5,8 +5,8 @@
 /**
  * Copilot CLI usage alert: reads per-call AI-credit usage from the local session store and warns
  * (desktop notification / popup) when spend crosses budget thresholds. Warnings never add context
- * for the model (that would cost tokens). Blocking tool calls is opt-in ("hard stops") and only
- * happens on preToolUse.
+ * for the model (that would cost tokens). Blocking is opt-in ("hard stops"): prompts on
+ * userPromptSubmitted, tool calls on preToolUse.
  *
  * Runs on macOS, Windows and Linux under any runtime that has node:sqlite: Node >= 22.13, or VS
  * Code's Electron started with ELECTRON_RUN_AS_NODE=1. No dependencies.
@@ -41,10 +41,12 @@
  * the session store: the day and month limits apply to them (with TOKEN_ALERT_CHAT_*), the session and
  * max-effort limits cannot be checked yet. There an exit code of 2 blocks, on agentStop too (the chat
  * could then not stop), and any other failure allows. So every event exits 0, and only a deny on
- * preToolUse prints anything.
+ * preToolUse and a block on userPromptSubmitted print anything.
  *
  * Copilot CLI denies the tool call when a preToolUse hook exits non-zero, and allows it when the
- * hook times out. So every preToolUse path exits 0, and a hard stop is a JSON deny on stdout.
+ * hook times out. So every preToolUse path exits 0, and a hard stop is a JSON deny on stdout. Both
+ * hosts block a prompt on {"decision":"block","reason"}, and show the reason to the user, not to the
+ * model. A prompt that is let through by a failure is still guarded at its first tool call.
  *
  * Hard stops are a guard-rail against runaway cost, not a security boundary: an agent that runs as
  * the same user can edit this script, its config and its state.
@@ -55,7 +57,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = 7;
+const HOOK_VERSION = 8;
 
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
@@ -67,7 +69,14 @@ const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
 const stateId = (/** @type {string} */ id) =>
   (/[A-Z]|^(all|none|day|month)$|^notified-/.test(id) ? `.${Buffer.from(id).toString('hex')}` : id);
 const HARD_CACHE_SEC = 15; // preToolUse runs before every tool call
-const HOOK_BUDGET_SEC = 110; // preToolUse timeoutSec in token-alert.json is 120
+const HOOK_BUDGET_SEC = 110; // timeoutSec of preToolUse and userPromptSubmitted in token-alert.json is 120
+/**
+ * Prompts the host sends on its own, without an agent id: Copilot CLI when a background agent or shell
+ * has finished and when autopilot goes on, VS Code for its background terminals.
+ */
+const AUTO_PROMPT_RE = /^(<system_notification>|\[Terminal .* notification: |You have not yet marked the task as complete using the task_complete tool|This is an internal autopilot control message)/;
+/** /model, /compact and the like, but not a path such as /usr/bin. */
+const SLASH_COMMAND_RE = /^\/[A-Za-z][^/\s]*(\s|$)/;
 const CHAT_STOP_SEC = 300; // how long a Stop holds in a chat whose prompts the hook never sees (see stopHeld)
 const MONTH_LEVELS = [50, 75, 90, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
 const DAY_LEVELS = [100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000, 50000];
@@ -908,6 +917,8 @@ class Hook {
     this.host = '';
     /** A VS Code Chat session, after looking in the store: no session numbers exist for it. */
     this.chat = false;
+    /** Who wrote the submitted prompt. The text itself is not kept. @type {'user'|'command'|'auto'} */
+    this.promptKind = 'user';
     /** cwd of the payload, used to place a sub-agent that has no mapping yet. */
     this.cwd = '';
     /** The session the call belongs to, and the sub-agent id when it comes from one. */
@@ -1004,6 +1015,10 @@ class Hook {
     // Copilot CLI reads the top level, VS Code Chat only hookSpecificOutput.
     this.out = `${JSON.stringify(this.host === 'cli' ? d : { ...d, hookSpecificOutput: { hookEventName: 'PreToolUse', ...d } })}\n`;
   }
+  /** Blocks the submitted prompt. @param {string} reason Shown to the user. */
+  blockPrompt(reason) {
+    this.out = `${JSON.stringify({ decision: 'block', reason: reason.replace(/[\r\n\t]+/g, ' ').trim() })}\n`;
+  }
   usd(/** @type {number} */ c) {
     return usdOf(c, this.cfg.usdPerCredit);
   }
@@ -1039,9 +1054,11 @@ class Hook {
     this.agentField = id(o.agentId ?? o.agent_id);
     this.parentField = id(o.parentAgentId ?? o.parent_agent_id);
     if (typeof o.cwd === 'string' && o.cwd.length <= 4096) this.cwd = o.cwd;
+    const prompt = typeof o.prompt === 'string' ? o.prompt : '';
+    this.promptKind = AUTO_PROMPT_RE.test(prompt) ? 'auto' : SLASH_COMMAND_RE.test(prompt) ? 'command' : 'user';
   }
 
-  /** Events that only maintain state: no usage query. @returns {boolean} handled */
+  /** Events that only maintain state: no usage query. @returns {boolean} handled; false for a prompt whose limits must be checked */
   stateEvent() {
     const { raw, agentField: agent, state } = this;
     switch (this.event) {
@@ -1057,15 +1074,17 @@ class Hook {
         return true;
       case 'userPromptSubmitted':
         // The user is back at the keyboard: a Stop chosen earlier in this session is answered.
-        // Prompts that sub-agents receive carry an agentId and do not count.
+        // Prompts that sub-agents receive carry an agentId and do not count, nor do the host's own.
         // A chat without a session id is kept under 'none', like its Stop.
-        if (!agent && (raw || this.host === 'chat')) {
+        if (!agent && (raw || this.host === 'chat') && this.promptKind !== 'auto') {
           rm(path.join(state, `stopped-${raw ? stateId(raw) : 'none'}`), this.cacheFile());
           // So is a dialog whose hook was killed: takeLock must not record it as Stop after this prompt.
           for (const name of [stateId(raw), 'day', 'month']) {
             const lock = path.join(state, `ask-${name}.lock`);
             if (raw && lockOwner(lock)?.sid === raw && lockStale(lock)) rm(lock);
           }
+          // A command is the way out of a limit (/model), and may cost nothing.
+          return this.promptKind === 'command';
         }
         return true;
       default:
@@ -1300,6 +1319,14 @@ class Hook {
     this.resolveFromMap();
     const { cfg, event } = this;
 
+    if (event === 'userPromptSubmitted') {
+      // Before Copilot CLI has a store there is no usage. An id known as a sub-agent's is left to preToolUse.
+      if (!cfg.hardStop || cfg.pausedUntil > this.now || this.agentId || this.noStore()) return;
+      const u = this.query();
+      if (u && !this.agentId) await this.hardStop(u);
+      return;
+    }
+
     if (event === 'preToolUse') {
       // A preToolUse hook that fails denies the call, so every path here must end normally.
       if (!cfg.hardStop) return;
@@ -1481,6 +1508,7 @@ class Hook {
    * stayed): the command that turns hard stops off. '' when config.env is not what turns them on.
    */
   offHint() {
+    const forUser = this.event === 'userPromptSubmitted';
     const file = path.join(this.dir, 'config.env');
     if (!/^TOKEN_ALERT_HARD_STOP=[0-9]/m.test(readText(file))) return '';
     const win = this.platform === 'win32';
@@ -1488,15 +1516,21 @@ class Hook {
     const command = win
       ? `(Get-Content -LiteralPath ${q}) -replace '^TOKEN_ALERT_HARD_STOP=.*', 'TOKEN_ALERT_HARD_STOP=0' | Set-Content -LiteralPath ${q}`
       : `sed -i.bak 's/^TOKEN_ALERT_HARD_STOP=.*/TOKEN_ALERT_HARD_STOP=0/' ${q}`;
-    return `If ${TITLE} is no longer used in VS Code, the user can turn hard stops off with this command in ${win ? 'PowerShell' : 'a terminal'} (do not run it yourself): \`${command}\` `;
+    const where = win ? 'PowerShell' : 'a terminal';
+    if (forUser) return `If you no longer use ${TITLE} in VS Code, turn hard stops off with this command in ${where}: \`${command}\` `;
+    return `If ${TITLE} is no longer used in VS Code, the user can turn hard stops off with this command in ${where} (do not run it yourself): \`${command}\` `;
   }
   chatStopExpires() {
     return this.host === 'chat' && process.env.TOKEN_ALERT_CHAT_STOP_EXPIRES === '1';
   }
 
-  /** @param {NonNullable<ReturnType<Hook['query']>>} u */
+  /**
+   * preToolUse and userPromptSubmitted: blocks at a limit that is not lifted, after asking when it can.
+   * @param {NonNullable<ReturnType<Hook['query']>>} u
+   */
   async hardStop(u) {
     const { cfg, state } = this;
+    const atPrompt = this.event === 'userPromptSubmitted';
     const sid = this.sessionId || 'none';
     const key = this.sessionKey(); // sid in file names
     const stopped = path.join(state, `stopped-${key}`);
@@ -1530,6 +1564,11 @@ class Hook {
       return false;
     };
 
+    // The store knows the effort of the last call, not what /model has set since. So a prompt is blocked
+    // for max effort only once until the session makes another call: this file holds its number of calls.
+    const effortBlocked = path.join(state, `effort-blocked-${key}`);
+    const effortSeen = () => atPrompt && readText(effortBlocked).trim() === String(u.sessCalls);
+
     // Every limit is checked on its own, so lifting one never hides another.
     let scope = '';
     let reason = '';
@@ -1542,31 +1581,40 @@ class Hook {
     } else if (reached(u.month, cfg.hardMonth) && !allowed('month')) {
       scope = 'month';
       reason = `This month's usage is ${spentText(u.month)} AI credits (${this.usd(u.month)}). Limit: ${amount(cfg.hardMonth)} (${this.usd(cfg.hardMonth)}).`;
-    } else if (cfg.hardMaxEffort && u.effort === 'max' && !allowed('effort')) {
+    } else if (cfg.hardMaxEffort && u.effort === 'max' && !allowed('effort') && !effortSeen()) {
       scope = 'effort';
-      reason = 'This session runs on reasoning effort max, which is blocked. Switch to High or Auto with /model.';
+      reason = `${atPrompt ? 'The last call of this session ran' : 'This session runs'} on reasoning effort max, which is blocked. Switch to High or Auto with /model.`;
     }
     if (this.chat) this.logChatLimits();
-    else if (!this.sessionId && cfg.hardSession > 0) this.logError('preToolUse without a session id: the session limit cannot apply');
+    else if (!this.sessionId && cfg.hardSession > 0) this.logError(`${this.event} without a session id: the session limit cannot apply`);
 
-    if (!reason) {
-      this.writeCache('', HARD_CACHE_SEC);
-      return;
-    }
+    // At a prompt nothing is cached: the first tool call sees what the prompt's own calls have cost.
+    const allowNow = () => {
+      if (!atPrompt) this.writeCache('', HARD_CACHE_SEC);
+    };
+    if (!reason) return allowNow();
 
     const spent = `${this.chat ? 'Today' : `Session ${this.usd(u.sess)} · today`} ${this.usd(u.day)} · month ${this.usd(u.month)}.`;
-    const denyFor = (/** @type {string} */ text, /** @type {number} */ seconds) => {
-      this.writeCache(text, seconds);
-      this.deny(text);
+    // Tool calls: `text` is for the model, which must not retry. Prompts: `forUser` is for the user.
+    const denyFor = (/** @type {string} */ text, /** @type {number} */ seconds, /** @type {string} */ forUser) => {
+      if (atPrompt) {
+        if (scope === 'effort') writeAtomic(effortBlocked, `${u.sessCalls}\n`);
+        this.blockPrompt(`${TITLE}: ${reason} This prompt was not sent. ${forUser}`);
+        return;
+      }
+      this.writeCache(`${TITLE} hard stop: ${reason} ${text}`, seconds);
+      this.deny(`${TITLE} hard stop: ${reason} ${text}`);
     };
-    const msgBusy = `${TITLE} hard stop: ${reason} A confirmation dialog is open. Stop working and tell the user.`;
-    const msgNoTime = `${TITLE} hard stop: ${reason} There was no time left to ask the user during this call. Stop working and tell the user.`;
+    const denyBusy = () => denyFor('A confirmation dialog is open. Stop working and tell the user.', 5, 'A question about this limit is still open: answer it, then send the prompt again.');
+    const denyNoTime = () => denyFor('There was no time left to ask the user during this call. Stop working and tell the user.', 5, 'There was no time left to ask you. Send it again to be asked.');
     // stopped-<sid> is empty when the user chose Stop and holds UNANSWERED when nobody answered. Both
     // block alike; only the words differ.
     const denyStopped = () => {
-      const who = readText(stopped).startsWith(UNANSWERED) ? 'Nobody answered the confirmation question in time.' : 'The user chose Stop.';
+      const unanswered = readText(stopped).startsWith(UNANSWERED);
+      const who = unanswered ? 'Nobody answered the confirmation question in time.' : 'The user chose Stop.';
       const again = this.chatStopExpires() ? ` The user can be asked again ${CHAT_STOP_SEC / 60} minutes later.` : '';
-      return denyFor(`${TITLE} hard stop: ${reason} ${who} Do not retry; stop working and tell the user.${again}`, HARD_CACHE_SEC);
+      return denyFor(`${who} Do not retry; stop working and tell the user.${again}`, HARD_CACHE_SEC,
+        `${unanswered ? 'Nobody answered the question in time.' : 'You chose Stop.'} ${scope === 'effort' ? 'Send it again after the switch.' : 'Send it again to be asked again.'}`);
     };
 
     // A Stop holds until the user sends the next prompt in this session (or the limit no longer applies).
@@ -1605,7 +1653,8 @@ class Hook {
     }
 
     // Blocks without an answer from the user: nothing is recorded as their choice.
-    const blockUnasked = (why = '', seconds = HARD_CACHE_SEC) => {
+    const wayOut = `To go on, ${scope === 'effort' ? 'send it again after the switch' : 'raise the limit'}, or pause hard stops from the ${TITLE} item in the VS Code status bar. `;
+    const blockUnasked = (why = '', seconds = HARD_CACHE_SEC, forUser = wayOut) => {
       const marker = path.join(state, `hard-notified-${key}`);
       if (!exists(marker)) {
         touch(marker);
@@ -1613,11 +1662,12 @@ class Hook {
         if (cfg.systemAlerts) this.popup(`${TITLE}: hard stop`, `${reason} ${spent}`, true);
         else this.notice('hard-stop', `${TITLE}: hard stop`, `${reason} ${spent}`);
       }
-      return denyFor(`${TITLE} hard stop: ${reason} ${why}Stop working and tell the user.`, seconds);
+      return denyFor(`${why}Stop working and tell the user.`, seconds, forUser);
     };
-    if (!dialog && !inVsCode) return blockUnasked(this.offHint());
+    if (!dialog && !inVsCode) return blockUnasked(this.offHint(), HARD_CACHE_SEC, wayOut + this.offHint());
     // Cached briefly: the user may open VS Code at any moment.
-    const blockNoVsCode = () => blockUnasked(`VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. ${this.offHint()}`, 5);
+    const blockNoVsCode = () => blockUnasked(`VS Code is not open, so nobody could be asked: tell the user to open VS Code to allow more. ${this.offHint()}`, 5,
+      `VS Code is not open, so nobody could be asked. Open VS Code and send it again. ${this.offHint()}`);
     if (inVsCode && this.vscodeAlive() !== 'yes') return blockNoVsCode();
 
     // One dialog per session for session-scoped limits, one for each shared limit. Sub-agents of the
@@ -1671,11 +1721,10 @@ class Hook {
       await sleep(1000);
       owned = takeLock();
     }
-    const allowNow = () => this.writeCache('', HARD_CACHE_SEC);
     if (!owned) {
       if (allowed(scope)) return allowNow();
       if (this.stopHeld(stopped)) return denyStopped();
-      return denyFor(msgBusy, 5);
+      return denyBusy();
     }
 
     /** @type {import('child_process').ChildProcess|null} */
@@ -1720,7 +1769,7 @@ class Hook {
       if (allowed(scope)) return allowNow();
       if (this.stopHeld(stopped)) return denyStopped();
       // Not enough time left before Copilot CLI's hook timeout to show a full dialog.
-      if (!(HOOK_BUDGET_SEC - this.elapsed() > cfg.askTimeout)) return denyFor(msgNoTime, 5);
+      if (!(HOOK_BUDGET_SEC - this.elapsed() > cfg.askTimeout)) return denyNoTime();
 
       if (inVsCode && this.vscodeAlive() !== 'yes') return blockNoVsCode();
 
@@ -1790,7 +1839,7 @@ class Hook {
       if (answer === 'failed') {
         if (inVsCode) failure = 'the question file cannot be written';
         this.log(`hard stop: the dialog could not be shown (${failure}); blocking without asking (${scope}, session ${sid})`);
-        return blockUnasked('The confirmation dialog could not be shown. ');
+        return blockUnasked('The confirmation dialog could not be shown. ', HARD_CACHE_SEC, `The question could not be shown. ${wayOut}`);
       }
       touch(stopped, answer === 'unanswered' ? UNANSWERED : '');
       this.log(`hard stop: ${answer === 'unanswered' ? 'no answer, ' : ''}stopped (${scope}, session ${sid})`);
@@ -1888,7 +1937,7 @@ class Hook {
     if (this.event !== 'sessionEnd' || !this.sessionId || this.agentId) return;
     const s = this.sessionKey();
     const f = (/** @type {string} */ n) => path.join(this.state, n);
-    rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-day-${s}`), f(`allow-month-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
+    rm(f(`max-${s}`), f(`hard-${s}`), f(`hard-notified-${s}`), f(`allow-session-${s}`), f(`allow-day-${s}`), f(`allow-month-${s}`), f(`allow-effort-${s}`), f(`stopped-${s}`), f(`effort-blocked-${s}`), f(`sess-${s}.json`), f(`last-check-${s}`));
   }
 
   /** Once a day: drop state files older than 40 days, files of 0.5.0 and earlier, and trim the log. */
@@ -1904,7 +1953,7 @@ class Hook {
     for (const n of names) if (n.startsWith('cleaned-')) rm(path.join(this.state, n));
     rm(path.join(this.state, 'allow-all'), path.join(this.state, 'last-check'), path.join(this.state, 'no-dialog'));
     touch(marker);
-    const prefixes = ['day-', 'hard-', 'max-', 'allow-', 'month-', 'agent-', 'unknown-', 'stopped-', 'sess-', 'last-check-', '.sqlite-err.', '.answer.'];
+    const prefixes = ['day-', 'hard-', 'max-', 'allow-', 'month-', 'agent-', 'unknown-', 'stopped-', 'effort-blocked-', 'sess-', 'last-check-', '.sqlite-err.', '.answer.'];
     this.dropAskLeftovers();
     const old = Date.now() - 40 * 86400 * 1000;
     for (const n of names) {

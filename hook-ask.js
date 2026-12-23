@@ -3,7 +3,7 @@
 'use strict';
 
 /**
- * The hard-stop question in VS Code. At a limit the Copilot CLI hook holds the tool call, leaves
+ * The hard-stop question in VS Code. At a limit the Copilot CLI hook holds the prompt or tool call, leaves
  * the question in <hook dir>/state/vscode-ask-<id>.json and waits for vscode-answer-<id>.json. It
  * asks only while state/vscode-alive is fresh, so this module also writes that heartbeat. No
  * answer, or one the hook does not understand, is Stop. No dependency on the `vscode` module.

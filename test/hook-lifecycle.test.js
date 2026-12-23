@@ -40,6 +40,7 @@ test('install writes the hook, the runtime and a shell registration with absolut
   const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
   assert.deepEqual(Object.keys(reg.hooks), ['preToolUse', 'postToolUse', 'agentStop', 'sessionEnd', 'subagentStart', 'subagentStop', 'userPromptSubmitted']);
   assert.equal(reg.hooks.preToolUse[0].timeoutSec, 120);
+  assert.equal(reg.hooks.userPromptSubmitted[0].timeoutSec, 120);
   assert.doesNotMatch(JSON.stringify(reg), /COPILOT_HOOK_DIR|\{\{/);
   if (unix) {
     assert.deepEqual(reg.hooks.preToolUse[0], { type: 'command', bash: `exec /bin/bash ${lifecycle.shellQuote(p.script)} preToolUse`, timeoutSec: 120 });
@@ -925,7 +926,7 @@ const bashOnly = { skip: BASH_OK ? false : 'the bash hook needs /bin/bash and /u
 
 test('both hook scripts declare the same version', () => {
   assert.equal(lifecycle.scriptVersion(BUNDLED_BASH_SCRIPT), BUNDLED_VERSION);
-  assert.equal(BUNDLED_VERSION, 7);
+  assert.equal(BUNDLED_VERSION, 8);
 });
 
 test('install --node: both scripts, a recorded runtime, status ok with impl and nodePath', { skip: !unix && 'POSIX layout' }, () => {
@@ -942,7 +943,7 @@ test('install --node: both scripts, a recorded runtime, status ok with impl and 
   assert.equal(s.state, 'ok', s.reason);
   assert.equal(s.impl, 'node');
   assert.equal(s.nodePath, process.execPath);
-  assert.match(s.reason, /version 7, Node\.js/);
+  assert.match(s.reason, /version 8, Node\.js/);
 });
 
 test('the registered command runs the Node.js hook; SIGTERM reaches it through token-alert.sh', { skip: !unix && 'POSIX signals' }, async () => {
@@ -1184,9 +1185,9 @@ test('a recorded runtime that fails to start: token-alert.sh exits 0 and runs th
   assert.equal(fs.existsSync(path.join(h.state, 'runtime-failed')), false);
 });
 
-test('the hook\'s own dialog deadline stays below the preToolUse timeoutSec (a hook timeout allows the call)', () => {
+test('the hook\'s own dialog deadline stays below the timeoutSec of the events that ask (a hook timeout allows the call)', () => {
   const reg = JSON.parse(fs.readFileSync(path.join(ROOT, 'hook', 'token-alert.json'), 'utf8'));
-  const timeoutSec = reg.hooks.preToolUse[0].timeoutSec;
+  const timeoutSec = Math.min(reg.hooks.preToolUse[0].timeoutSec, reg.hooks.userPromptSubmitted[0].timeoutSec);
   const { settings: read } = require('../hook/token-alert');
   const ask = (/** @type {string} */ v) => read({}, { TOKEN_ALERT_HARD_STOP_ASK_TIMEOUT: v }).askTimeout;
   const maxAsk = ask('90');

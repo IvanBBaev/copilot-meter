@@ -121,8 +121,8 @@ for (const impl of /** @type {const} */ (['node', 'bash'])) {
     s.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
     s.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP });
     assert.equal(readOverrides(s.state, SESSION).stopped, true);
-    s.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
-    assert.equal(readOverrides(s.state, SESSION).stopped, false, 'a new prompt releases the Stop');
+    s.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' }, { STUB_ANSWER: ALLOW });
+    assert.equal(readOverrides(s.state, SESSION).stopped, false, 'a new prompt that is allowed releases the Stop');
 
     // Ids that need another file name than themselves.
     for (const id of ['Sample-1', 'all', 'notified-x']) {

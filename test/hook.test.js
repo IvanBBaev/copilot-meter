@@ -189,9 +189,9 @@ test('nested sub-agents, 2 and 3 deep: the session limit, a held Stop and Allow 
     assert.match(reasonOf(h.run('preToolUse', agentCall(depth), { STUB_ANSWER: ALLOW })), /The user chose Stop/);
   }
   assert.equal(h.dialogs(), 1, 'a held Stop asks nobody again');
-  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+  assert.equal(h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' }, { STUB_ANSWER: ALLOW }).stdout, '');
   h.expireCache();
-  assert.equal(h.run('preToolUse', agentCall(2), { STUB_ANSWER: ALLOW }).stdout, '');
+  assert.equal(h.run('preToolUse', agentCall(2), { STUB_ANSWER: STOP }).stdout, '');
   assert.equal(h.stateFile(`allow-session-${SESSION}`), '550|100:50\n');
   assert.equal(h.run('preToolUse', agentCall(3), { STUB_ANSWER: STOP }).stdout, '', 'the Allow counts at every depth');
   assert.equal(h.dialogs(), 2);
@@ -322,9 +322,10 @@ test('HOOK-7: Stop holds until the next user prompt, without a new dialog', (imp
   h.run('preToolUse', { sessionId: SESSION }, env);
   assert.equal(h.dialogs(), 1, 'a sub-agent prompt does not release the Stop');
 
-  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' }, env);
+  assert.equal(h.dialogs(), 2, 'the user prompt asks again');
   h.run('preToolUse', { sessionId: SESSION }, env);
-  assert.equal(h.dialogs(), 2, 'asks again after the user prompt');
+  assert.equal(h.dialogs(), 2, 'and its tool calls do not');
 });
 
 test('HS-4: an unanswered dialog blocks like Stop, but is not called the user\'s choice', (impl) => {
@@ -684,9 +685,9 @@ test('WIN-12: a hook killed while it asks counts as Stop, until the next prompt'
   assert.match(d.permissionDecisionReason, /Nobody answered the confirmation question in time/);
   assert.equal(h.dialogs(), 1, 'not asked again in the same turn');
   assert.match(h.log(), /was ended before an answer; recorded as Stop/);
-  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
-  assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '');
+  assert.equal(h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' }, { STUB_ANSWER: ALLOW }).stdout, '');
   assert.equal(h.dialogs(), 2);
+  assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP }).stdout, '');
 });
 
 /** A dialog lock whose owner is dead. */
@@ -708,16 +709,16 @@ test('WIN-12: a dead owner of a shared lock is recorded for its own session only
   assert.equal(h.stateFile('stopped-sess-other'), null);
 });
 
-test('WIN-12: a prompt sent after the hook was killed answers it: the next call asks', (impl) => {
+test('WIN-12: a prompt sent after the hook was killed answers it: the prompt asks', (impl) => {
   const h = hookHome({ impl });
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   const mine = deadLock(h, 'day', SESSION);
   const other = deadLock(h, 'month', 'sess-other');
-  h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' });
+  assert.equal(h.run('userPromptSubmitted', { sessionId: SESSION, prompt: 'go on' }, { STUB_ANSWER: ALLOW }).stdout, '');
   assert.equal(fs.existsSync(mine), false);
   assert.equal(fs.existsSync(other), true, 'another session\'s lock stays');
-  assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout, '');
+  assert.doesNotMatch(h.log(), /recorded as Stop/);
   assert.equal(h.dialogs(), 1);
 });
 
@@ -1313,7 +1314,7 @@ test('chat: an unreadable payload is denied in both forms when a limit applies',
   assert.match(chatReads(h.run('preToolUse', 'not json')), /^deny: /);
 });
 
-test('chat: no other event prints anything or fails, also when usage cannot be read', async (impl) => {
+test('chat: apart from a prompt over a limit, no other event prints anything or fails, also when usage cannot be read', async (impl) => {
   const events = /** @type {[string, object][]} */ ([
     ['agentStop', chatPayload('Stop', { stop_hook_active: false })],
     ['subagentStart', chatPayload('SubagentStart', { agent_id: 'call_2', agent_type: 'default' })],
@@ -1329,7 +1330,9 @@ test('chat: no other event prints anything or fails, also when usage cannot be r
     h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1, HARD_STOP_ASK: 0, HARD_STOP_FAIL_CLOSED: 1, THROTTLE_SEC: 0 });
     for (const [event, payload] of events) {
       const r = h.run(event, payload);
-      assert.deepEqual([r.status, r.stdout], [0, ''], `${event} ${broken}`);
+      assert.equal(r.status, 0);
+      if (event === 'userPromptSubmitted' && !broken) assert.equal(decision(r.stdout)?.decision, 'block');
+      else assert.equal(r.stdout, '', `${event} ${broken}`);
     }
     if (!broken) {
       const text = await eventually(() => h.uiCalls(), /50% of monthly/);
@@ -1351,12 +1354,12 @@ test('chat: the question in VS Code works, with Stop and Allow kept per chat ses
   assert.equal(stopped(h), false, 'the CLI session is not stopped');
   h.expireCache();
   assert.match(chatReads(h.run('preToolUse', chatTool())), /The user chose Stop/);
-  h.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'go on' }));
-  run = h.start('preToolUse', chatTool());
+  run = h.start('userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'go on' }));
   [q] = await questions(h);
   answer(h, q.id, { id: q.id, answer: 'allow-all' });
   assert.equal((await run.done).stdout, '');
   assert.match(String(h.stateFile('allow-day')), /\|550\|100:50\n$/);
+  assert.equal(h.run('preToolUse', chatTool()).stdout, '');
   assertClean(h);
 });
 
@@ -1436,7 +1439,7 @@ test('chat: a tool call without a session id is limited too, and a prompt lifts 
   await run.done;
   assert.notEqual(h.stateFile('stopped-none'), null);
   assert.equal(h.stateFile('last-error'), null);
-  h.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { session_id: undefined, prompt: 'go on' }));
+  assert.equal((await answered(h, h.start('userPromptSubmitted', chatPayload('UserPromptSubmit', { session_id: undefined, prompt: 'go on' })), 'allow')).stdout, '');
   assert.equal(h.stateFile('stopped-none'), null);
 });
 
@@ -1547,9 +1550,8 @@ test('VS Code question: max effort is never offered for all sessions', async (im
   answer(h, q.id, { id: q.id, answer: 'allow-all' });
   assert.match(decision((await run.done).stdout)?.permissionDecisionReason, /Nobody answered/);
   assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.startsWith('allow-')), []);
-  h.run('userPromptSubmitted', { sessionId: SESSION });
   alive(h);
-  assert.equal((await answered(h, h.start('preToolUse', { sessionId: SESSION }), 'allow')).stdout, '');
+  assert.equal((await answered(h, h.start('userPromptSubmitted', { sessionId: SESSION }), 'allow')).stdout, '');
   assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.startsWith('allow-')), [`allow-effort-${SESSION}`]);
 });
 
@@ -1916,4 +1918,201 @@ test('zero-padded whole numbers in the configuration are decimal', (impl) => {
   assert.equal(gate(h), 'allow');
   h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_SESSION: 1, HARD_STOP_PAUSED_UNTIL: '00008.0' });
   assert.equal(gate(h), 'deny');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Roadmap 5.1: a prompt over a limit is held before it costs anything
+
+const prompt = (/** @type {string} */ text = 'go on', /** @type {object} */ extra = {}) => ({ sessionId: SESSION, timestamp: 1, cwd: '/tmp/demo', prompt: text, ...extra });
+/** The text the user sees for a blocked prompt. */
+const blocked = (/** @type {{ status: number|null, stdout: string }} */ r) => {
+  assert.equal(r.status, 0);
+  const d = decision(r.stdout);
+  assert.deepEqual(Object.keys(d || {}), ['decision', 'reason'], r.stdout);
+  assert.equal(d.decision, 'block');
+  return d.reason;
+};
+const DAY_REACHED = "Copilot Spend Guard: Today's usage is 500 AI credits ($5.00). Limit: 100 ($1.00). This prompt was not sent.";
+
+test('5.1: Stop blocks the prompt, and the next prompt asks again', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  for (const n of [1, 2]) {
+    assert.equal(blocked(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP })), `${DAY_REACHED} You chose Stop. Send it again to be asked again.`);
+    assert.equal(h.dialogs(), n);
+    assert.equal(h.stateFile(`stopped-${SESSION}`), '');
+  }
+  assert.match(decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: ALLOW }).stdout).permissionDecisionReason, /The user chose Stop/);
+  assert.equal(h.dialogs(), 2, 'a tool call still running does not ask');
+});
+
+test('5.1: Allow lets the prompt through; its tool calls ask only after the next step', (impl) => {
+  for (const [limit, x] of /** @type {const} */ ([['SESSION', 'session'], ['DAY', 'day'], ['MONTH', 'month']])) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 500);
+    h.config({ HARD_STOP: 1, [`HARD_STOP_${limit}`]: 100, HARD_STOP_REPEAT_CREDITS: 50 });
+    assert.equal(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: ALLOW }).stdout, '');
+    assert.equal(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP }).stdout, '');
+    h.expireCache();
+    assert.equal(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP }).stdout, '', x);
+    assert.equal(h.dialogs(), 1);
+    h.addUsage(SESSION, 60);
+    assert.match(blocked(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP })), /560 AI credits/);
+    assert.equal(h.dialogs(), 2);
+  }
+});
+
+test('5.1: a prompt below the limit passes, and its first tool call is checked afresh', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 90);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_ASK: 0 });
+  assert.equal(h.run('userPromptSubmitted', prompt()).stdout, '');
+  h.addUsage(SESSION, 20);
+  assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny');
+});
+
+test('5.1: no answer blocks the prompt', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  assert.equal(blocked(h.run('userPromptSubmitted', prompt(), { STUB_GAVE_UP: '1' })), `${DAY_REACHED} Nobody answered the question in time. Send it again to be asked again.`);
+  assert.equal(h.stateFile(`stopped-${SESSION}`), 'unanswered\n');
+});
+
+test('5.1: SIGTERM while a prompt asks blocks it', { skip: !unix && 'no POSIX signals on Windows' }, async (impl) => {
+  const h = vscodeHome(impl);
+  const run = h.start('userPromptSubmitted', prompt());
+  await questions(h);
+  run.child.kill('SIGTERM');
+  assert.match(blocked(await run.done), /Nobody answered the question in time/);
+  assert.equal(h.stateFile(`stopped-${SESSION}`), 'unanswered\n');
+  assertClean(h);
+});
+
+test('5.1: with asking off the prompt is blocked with the way out', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_ASK: 0 });
+  const text = blocked(h.run('userPromptSubmitted', prompt()));
+  assert.ok(text.startsWith(`${DAY_REACHED} To go on, raise the limit, or pause hard stops from the Copilot Spend Guard item in the VS Code status bar. If you no longer use Copilot Spend Guard in VS Code, turn hard stops off with this command in a terminal: \``), text);
+  assert.doesNotMatch(text, /do not run it yourself|tell the user/);
+  assert.equal(h.dialogs(), 0);
+  assert.equal(h.stateFile(`stopped-${SESSION}`), null);
+});
+
+test('5.1: a dialog that cannot be shown blocks the prompt with the way out', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  breakUi(h);
+  assert.equal(blocked(h.run('userPromptSubmitted', prompt())), `${DAY_REACHED} The question could not be shown. To go on, raise the limit, or pause hard stops from the Copilot Spend Guard item in the VS Code status bar.`);
+});
+
+test('5.1: VS Code asks at the prompt; while it is closed the block says how to go on', async (impl) => {
+  const h = vscodeHome(impl);
+  const r = await answered(h, h.start('userPromptSubmitted', prompt()), 'allow-session');
+  assert.equal(r.q.folder, 'demo');
+  assert.equal(r.stdout, '');
+  assert.equal(h.run('preToolUse', { sessionId: SESSION }).stdout, '');
+  assertClean(h);
+  const closed = vscodeHome(impl);
+  alive(closed, nowSec() - 60);
+  const text = blocked(closed.run('userPromptSubmitted', prompt()));
+  assert.match(text, /This prompt was not sent\. VS Code is not open, so nobody could be asked\. Open VS Code and send it again\. If you no longer use .* turn hard stops off with this command/);
+  if (unix) {
+    const command = String(/`(.*)`/.exec(text)?.[1]);
+    require('child_process').execFileSync('/bin/bash', ['-c', command]);
+    assert.equal(closed.run('userPromptSubmitted', prompt()).stdout, '', 'the command lets the next prompt through');
+  }
+});
+
+test('5.1: usage that cannot be read, no store, a pause and hard stops off let the prompt through', (impl) => {
+  const limit = { HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_ASK: 0, HARD_STOP_FAIL_CLOSED: 1 };
+  const make = (/** @type {Record<string, number>} */ config) => {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 500);
+    h.config(config);
+    return h;
+  };
+  const broken = make(limit);
+  fs.writeFileSync(broken.db, 'garbage');
+  assert.equal(broken.run('userPromptSubmitted', prompt()).stdout, '');
+  assert.match(broken.log(), /error: /);
+  assert.equal(decision(broken.run('preToolUse', { sessionId: SESSION }).stdout)?.permissionDecision, 'deny', 'the tool calls stay guarded');
+  const none = make({ ...limit, CHAT_DAY: 500, CHAT_MONTH: 500, CHAT_DATE: Number(ymd(dayAt(0))) });
+  fs.rmSync(none.db);
+  for (const p of [prompt(), chatPayload('UserPromptSubmit', { prompt: 'hi' })]) assert.equal(none.run('userPromptSubmitted', p).stdout, '');
+  assert.equal(none.stateFile('last-error'), null, 'and it is no error');
+  for (const [k, v] of /** @type {[string, number][]} */ ([['HARD_STOP', 0], ['HARD_STOP_PAUSED_UNTIL', nowSec() + 600]])) assert.equal(make({ ...limit, [k]: v }).run('userPromptSubmitted', prompt()).stdout, '');
+});
+
+test('5.1: prompts of sub-agents and of the host itself neither ask nor release a Stop', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.addUsage(SESSION, 1, { agent: 'agent-stored-1' });
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  blocked(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP }));
+  h.run('subagentStart', { sessionId: SESSION, agentId: AGENT });
+  for (const p of [
+    prompt('do it', { agentId: AGENT, parentAgentId: SESSION }),
+    prompt('do it', { sessionId: AGENT }),
+    prompt('do it', { sessionId: 'agent-stored-1' }),
+    prompt('<system_notification>\nAgent "x" is idle.\n</system_notification>'),
+    prompt('[Terminal 1a-2b notification: command completed with exit code 0.]\nTerminal output:\n'),
+    prompt('You have not yet marked the task as complete using the task_complete tool. If you were'),
+    prompt('This is an internal autopilot control message, not an end-user request.'),
+  ]) assert.equal(h.run('userPromptSubmitted', p, { STUB_ANSWER: STOP }).stdout, '', JSON.stringify(p));
+  assert.equal(h.dialogs(), 1);
+  assert.equal(h.stateFile(`stopped-${SESSION}`), '');
+});
+
+test('5.1: a slash command passes and releases the Stop; a path at the start is a prompt', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  blocked(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP }));
+  for (const text of ['/model', '/compact now', '/plugin:do\nit']) assert.equal(h.run('userPromptSubmitted', prompt(text), { STUB_ANSWER: STOP }).stdout, '', text);
+  assert.equal(h.stateFile(`stopped-${SESSION}`), null);
+  assert.equal(h.dialogs(), 1);
+  for (const text of ['/usr/bin is full', '/ what', "it's /model | \"x\""]) blocked(h.run('userPromptSubmitted', prompt(text), { STUB_ANSWER: STOP }));
+  assert.equal(h.dialogs(), 4);
+});
+
+test('5.1: max effort blocks one prompt; after a switch with /model the next one passes', (impl) => {
+  for (const ask of [0, 1]) {
+    const h = hookHome({ impl });
+    h.addUsage(SESSION, 1, { effort: 'max' });
+    h.config({ HARD_STOP: 1, HARD_STOP_MAX_EFFORT: 1, HARD_STOP_ASK: ask });
+    const text = blocked(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP }));
+    assert.match(text, /The last call of this session ran on reasoning effort max, which is blocked\. Switch to High or Auto with \/model\. This prompt was not sent\./);
+    assert.match(text, /end it again after the switch/);
+    assert.equal(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP }).stdout, '');
+    assert.equal(decision(h.run('preToolUse', { sessionId: SESSION }, { STUB_ANSWER: STOP }).stdout)?.permissionDecision, 'deny', 'still on max: the tool call is held');
+    h.addUsage(SESSION, 1, { effort: 'max' });
+    blocked(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP }));
+    h.addUsage(SESSION, 1, { effort: 'high' });
+    assert.equal(h.run('userPromptSubmitted', prompt(), { STUB_ANSWER: STOP }).stdout, '');
+  }
+});
+
+test('5.1: a prompt and a tool call at the same time share one question', async (impl) => {
+  const h = vscodeHome(impl);
+  const a = h.start('userPromptSubmitted', prompt());
+  const [q] = await questions(h);
+  const b = h.start('preToolUse', { sessionId: SESSION });
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(asks(h).length, 1);
+  answer(h, q.id, { id: q.id, answer: 'stop' });
+  assert.match(blocked(await a.done), /You chose Stop/);
+  assert.match(decision((await b.done).stdout)?.permissionDecisionReason, /The user chose Stop/);
+  assertClean(h);
+});
+
+test('5.1: VS Code\'s Local agent gets the same block', (impl) => {
+  const h = hookHome({ impl });
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
+  assert.equal(blocked(h.run('userPromptSubmitted', chatPayload('UserPromptSubmit', { prompt: 'hi' }), { STUB_ANSWER: STOP })), `${DAY_REACHED} You chose Stop. Send it again to be asked again.`);
+  assert.equal(h.stateFile(`stopped-${CHAT}`), '');
 });

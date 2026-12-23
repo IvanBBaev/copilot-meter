@@ -8,6 +8,6 @@
     "sessionEnd": [{ "type": "command", "bash": "{{COMMAND}} sessionEnd", "timeoutSec": 10 }],
     "subagentStart": [{ "type": "command", "bash": "{{COMMAND}} subagentStart", "timeoutSec": 10 }],
     "subagentStop": [{ "type": "command", "bash": "{{COMMAND}} subagentStop", "timeoutSec": 10 }],
-    "userPromptSubmitted": [{ "type": "command", "bash": "{{COMMAND}} userPromptSubmitted", "timeoutSec": 10 }]
+    "userPromptSubmitted": [{ "type": "command", "bash": "{{COMMAND}} userPromptSubmitted", "timeoutSec": 120 }]
   }
 }

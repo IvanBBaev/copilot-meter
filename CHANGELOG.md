@@ -8,7 +8,7 @@ dates are those of the first commit.
 ## [Unreleased]
 
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
-Copilot CLI hook**. The hook is now version 7, and most changes to alerts and hard stops need it.
+Copilot CLI hook**. The hook is now version 8, and most changes to alerts and hard stops need it.
 
 ### Platforms and requirements
 
@@ -40,7 +40,12 @@ Copilot CLI hook**. The hook is now version 7, and most changes to alerts and ha
   (`hardStopRepeatUsd`) instead of $1,000. A max-effort block can be lifted for this session only.
 - While VS Code is closed a call over the limit is refused at once. The refusal names a terminal command that
   turns hard stops off.
-- After **Stop** the session stays blocked until you send it a new prompt.
+- The limits are also checked when you send a prompt, so a prompt over a limit is held before it costs anything,
+  also one that needs no tools. The message says how to go on. Slash commands, and prompts sent while usage
+  cannot be read, are let through; their tool calls are still checked. In Local agent sessions in VS Code
+  this is experimental.
+- After **Stop** the session stays blocked until you send it a new prompt, which asks again while the limit is
+  still reached. A message Copilot sends itself, such as "background agent finished", no longer ends a Stop.
 - Limits, budget levels and percentages use the exact amounts and are never reached by rounding up.
 - A changed limit counts at once. A lift given for another limit or another `hardStopRepeatUsd` ends, and so do
   all lifts when `hardStopAskToContinue` is turned off. After an answer that allows, other sessions no longer
