@@ -743,3 +743,19 @@ test('chat pricing accepts explicit multipliers without extracting digits from m
   const rows = await runQuery(f.outPath, 'SELECT multiplier FROM vscode_requests ORDER BY request_id');
   assert.deepEqual(rows.map(row => row.multiplier), [0.25, 0.5, 0, null, null, null, null, null, null, 0.5]);
 });
+
+test('hourly cost pairs recorded charges with positive durations, including free calls', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (total_nano_aiu, duration_ms)
+    VALUES (100000000000, 1800000), (0, 1800000), (NULL, 3600000),
+           (300000000000, NULL), (200000000000, 0);
+  ` });
+  const { totals } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.credits, 600);
+  assert.equal(totals.totalDurationMs, 7200000);
+  assert.equal(totals.timedCredits, 100);
+  assert.equal(totals.pricedDurationMs, 3600000);
+});

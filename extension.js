@@ -580,7 +580,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
   const calls = Number(t.calls || 0);
   const cacheHit = Number(t.cacheMeasuredInput) > 0
     ? (Number(t.cacheMeasuredReads) / Number(t.cacheMeasuredInput)) * 100 : null;
-  const activeHours = Number(t.totalDurationMs || 0) / 3600000;
+  const activeHours = Number(t.pricedDurationMs || 0) / 3600000;
   const refsBy = Object.fromEntries(d.refs.map((r) => [r.refType, r.count]));
   const filesBy = Object.fromEntries(d.files.map((r) => [r.tool, r.files]));
   const levelCls = status.level === 'error' ? 'bad' : status.level === 'warning' ? 'warn' : '';
@@ -605,7 +605,8 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
     tile('Prompts', int.format(prompts), prompts ? `${dec1.format(calls / prompts)} calls per prompt` : ''),
     tile('Cost per prompt', prompts ? $(total / prompts) : '—', calls ? `${$(total / calls)} per call` : ''),
     tile('Cost per session', t.sessions ? $(total / Number(t.sessions)) : '—', ''),
-    tile('Cost per active hour', activeHours > 0 ? $(total / activeHours) : '—', `${dec1.format(activeHours)} h of model time`),
+    tile('Cost per active hour', activeHours > 0 ? $(t.timedCredits / activeHours) : '—',
+      activeHours > 0 ? `${duration(t.pricedDurationMs)} of model time with recorded cost` : 'No paired measurements'),
     tile('Cache hit rate', cacheHit === null ? '—' : `${dec1.format(cacheHit)}%`,
       cacheHit === null ? 'No paired measurements' : `${tokens(t.cacheMeasuredReads)} of ${tokens(t.cacheMeasuredInput)} measured input tokens`),
     tile('Avg context', tokens(t.avgContext), `p50 ${tokens(d.percentiles.contextP50)} · p95 ${tokens(d.percentiles.contextP95)} · max ${tokens(t.maxContext)}`, Number(t.avgContext) >= 150000 ? 'warn' : ''),

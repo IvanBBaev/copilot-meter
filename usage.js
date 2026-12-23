@@ -257,6 +257,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const datedCalls = `ev e, p WHERE ${datedFilter}`;
   // Both sums must describe the same calls. Use full duration when first-token timing is absent.
   const generationMs = '(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0))';
+  const pricedTime = 'FILTER (WHERE e.duration_ms > 0 AND e.total_nano_aiu >= 0)';
   const cacheSample = 'FILTER (WHERE e.input_tokens > 0 AND e.cache_read_tokens BETWEEN 0 AND e.input_tokens)';
   const timedOutput = `FILTER (WHERE e.output_tokens >= 0 AND COALESCE(e.time_to_first_token_ms, 0) >= 0 AND ${generationMs} > 0)`;
   // Undated chat requests belong to lifetime totals, never to a particular day.
@@ -285,6 +286,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         AVG(e.duration_ms) AS avgDurationMs,
         AVG(e.time_to_first_token_ms) AS avgTtftMs,
         SUM(e.duration_ms) AS totalDurationMs,
+        SUM(e.duration_ms) ${pricedTime} AS pricedDurationMs,
+        SUM(e.total_nano_aiu) ${pricedTime} ${CR} AS timedCredits,
         SUM(e.output_tokens) ${timedOutput} * 1000.0 / SUM(${generationMs}) ${timedOutput} AS outputTokensPerSec,
         COALESCE(SUM(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END), 0) AS premiumRequests,
         COALESCE(SUM(CASE WHEN e.initiator = 'compaction' THEN 1 END), 0) AS compactions,

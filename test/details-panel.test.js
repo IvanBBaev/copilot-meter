@@ -320,3 +320,12 @@ test('context tooltip, lamp and notification honor the same configured threshold
     if (count === 0) assert.match(text, /context 0/);
   }
 });
+
+test('active hour cost excludes calls without matching duration and price', async () => {
+  const totals = { credits: 600, totalDurationMs: 7200000, timedCredits: 100, pricedDurationMs: 3600000 };
+  const rendered = async (/** @type {Record<string, unknown>} */ data) =>
+    (await renderDetails({ totals: data })).match(/Cost per active hour<\/div><div class="v">([^<]+)/)?.[1];
+  assert.equal(await rendered(totals), '$1.00');
+  assert.equal(await rendered({ ...totals, timedCredits: 0 }), '$0.00');
+  assert.equal(await rendered({ ...totals, pricedDurationMs: null, timedCredits: null }), '—');
+});
