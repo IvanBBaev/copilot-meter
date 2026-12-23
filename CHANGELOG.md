@@ -104,6 +104,7 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
 ### Command line
 
 - New: `hook-status`, `doctor` and `watch`.
+- `doctor` notes when Copilot CLI's session store has a newer schema version than the last one tested.
 - `report` takes `--period`, `--by` and `--since`. `report --json` leaves out the session summary and the
   working directory unless you add `--verbose`.
 - `report` shows the forecast with a range, or "not enough data yet".
@@ -131,6 +132,8 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
   every number it reads.
 - No environment variable can replace the programs that show the dialogs.
 - [SECURITY.md](SECURITY.md) explains how to report a vulnerability.
+- `history.db` keeps the first 300 characters of a prompt instead of 400, no longer keeps the titles of Local
+  chats, and only your user account can read it.
 
 ## [0.5.0] - 2026-12-22
 

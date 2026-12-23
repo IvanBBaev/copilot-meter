@@ -334,6 +334,17 @@ test('doctor: a store with an unknown layout fails and names what is missing', (
   assert.match(h.run('doctor').stdout, /\[FAIL\] Session store\s+cannot be opened/);
 });
 
+test('doctor: a schema version newer than the tested one is noted, not a problem', () => {
+  const h = populated();
+  const before = h.run('report', '--json').stdout;
+  sqlite(h.db, 'UPDATE schema_version SET version = 12; ALTER TABLE assistant_usage_events ADD COLUMN added_later TEXT;');
+  assert.equal(JSON.parse(h.run('report', '--json').stdout).summary.monthCredits, JSON.parse(before).summary.monthCredits, 'the report still works');
+  const r = h.run('doctor');
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /\[ {4}\] Schema version\s+12, newer than 11, the last one tested; the usage table check below says whether it can be read/);
+  assert.match(r.stdout, /\[ok  \] Usage table\s+3 model calls/);
+});
+
 test('doctor: a missing store fails; a missing hook and config.env only warn', () => {
   const h = home();
   const ok = h.run('doctor');

@@ -411,7 +411,7 @@ session data and VS Code's chat data are only read, never changed.
 
 | Where | Contains |
 |---|---|
-| `<VS Code user folder>/globalStorage/ivanbbaev.copilot-meter/` | `history.db`, the imported data. For older CLI sessions: the first 400 characters of every prompt, the first 100 of the first prompt as a summary, working directory, branch and usage per call. For Local chat sessions: workspace path, chat title, model, agent, token counts and cost. `chat-spend.json`: request and session id, time and credits of Local chat requests, kept for 62 days, no text. Also small files for the alerts already shown and the hard-stop pause. |
+| `<VS Code user folder>/globalStorage/ivanbbaev.copilot-meter/` | `history.db`, the imported data. For older CLI sessions: the first 300 characters of every prompt, the first 100 of the first prompt as a summary, working directory, branch and usage per call. For Local chat sessions: workspace path, model, agent, token counts and cost. `chat-spend.json`: request and session id, time and credits of Local chat requests, kept for 62 days, no text. Also small files for the alerts already shown and the hard-stop pause. |
 | `~/.copilot/hooks/token-alert.json`, `~/.copilot/hooks/token-alert/` | The hook, the path of the program that runs it, and `config.env` with its numeric settings and the cost of Local sessions and of sessions kept only as logs. After removal: a script that does nothing |
 | `~/.copilot/hooks/token-alert/state/` | Hook state: files named after session ids, open questions and answers, and `alerts.log` with times, amounts and session ids. No prompt text. |
 | VS Code's own extension state | Whether the setup was offered, which old settings were copied, and the hard-stop pause |
