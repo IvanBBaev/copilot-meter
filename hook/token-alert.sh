@@ -92,15 +92,15 @@ if [ "$EVENT" = "postToolUse" ]; then
 fi
 
 # Credits for this billing month / local day / session, plus the session's latest reasoning effort.
-# created_at is stored as UTC ISO-8601 ("2026-12-18T12:54:43.579Z"), so bounds are built the same way.
+# Compare instants so offsets and SQLite timestamps agree at local period boundaries.
 # Shifting back by (cycle day - 1) days before 'start of month' lands on the cycle's start.
 shift_days=$(( CYCLE_DAY - 1 ))
 # Keep nano-credit precision through hard-stop comparisons and round only for display.
 read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano cycle_key effort < <(
   sqlite3 -separator ' ' -readonly "$DB" "
     WITH b AS (
-      SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
-             strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', 'start of day', 'utc') AS d
+      SELECT julianday('now', 'localtime', '-$shift_days days', 'start of month', '+$shift_days days', 'utc') AS m,
+             julianday('now', 'localtime', 'start of day', 'utc') AS d
     ), session_calls AS (
       SELECT total_nano_aiu, reasoning_effort, created_at, id
       FROM assistant_usage_events
@@ -108,17 +108,17 @@ read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano cycle_k
     )
     SELECT
       printf('%.9f', COALESCE(SUM(e.total_nano_aiu), 0) / 1e9),
-      printf('%.9f', COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
+      printf('%.9f', COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.d THEN e.total_nano_aiu END), 0) / 1e9),
       printf('%.9f', COALESCE((SELECT SUM(total_nano_aiu) FROM session_calls), 0) / 1e9),
       (SELECT COUNT(*) FROM session_calls),
-      COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 ELSE 0 END), 0),
+      COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.d THEN 1 ELSE 0 END), 0),
       COALESCE(SUM(e.total_nano_aiu), 0),
-      COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0),
+      COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.d THEN e.total_nano_aiu END), 0),
       (SELECT date(m, 'localtime') FROM b),
       COALESCE((SELECT NULLIF(reasoning_effort, '') FROM session_calls
                 ORDER BY julianday(created_at) DESC, id DESC LIMIT 1), '-')
     FROM assistant_usage_events e, b
-    WHERE e.created_at >= b.m AND julianday(e.created_at) <= julianday('now');" 2>/dev/null
+    WHERE julianday(e.created_at) BETWEEN b.m AND julianday('now');" 2>/dev/null
 )
 [ -n "${month_cr:-}" ] || exit 0
 

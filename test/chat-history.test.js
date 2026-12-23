@@ -404,3 +404,21 @@ test('early sqlite3 exit rejects the rebuild without losing the previous history
   }
   assert.ok(fs.readFileSync(f.outPath).equals(previous));
 });
+
+test('summary and detail include the same instant at local midnight across timestamp formats', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    WITH boundary AS (SELECT datetime('now', 'localtime', 'start of day', 'utc') AS start)
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    SELECT 1, 'sample', start, 1000000000 FROM boundary
+    UNION ALL SELECT 2, 'sample', strftime('%Y-%m-%dT%H:%M:%S', start, '+1 hour') || '+01:00', 2000000000 FROM boundary
+    UNION ALL SELECT 3, 'sample', strftime('%Y-%m-%dT%H:%M:%S', start, '+59 minutes') || '+01:00', 4000000000 FROM boundary;
+  ` });
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  const today = await getDetails(f.dbPath, 'today', f.outPath);
+  assert.equal(today.totals.credits, 3);
+  assert.equal(summary.dayCredits, today.totals.credits);
+  assert.equal(summary.dayCalls, 2);
+});

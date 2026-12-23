@@ -22,8 +22,7 @@ const CR = `/ ${NANO_PER_CREDIT}.0`;
 /** @type {Record<Period, string>} */
 const PERIOD_LABELS = { today: 'Today', week: 'Last 7 days', month: 'This month', '30d': 'Last 30 days', all: 'All time' };
 
-// strftime modifiers per period; local-time boundaries converted to UTC ISO-8601 because
-// created_at is stored as "2026-12-18T12:54:43.579Z" and compared as a string.
+// Convert local calendar boundaries to UTC before comparing instants in SQLite.
 /** @type {Record<Period, string|null>} */
 const PERIOD_MODIFIERS = {
   today: `'start of day'`,
@@ -166,18 +165,18 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
     runQuery(
       dbPath,
       `WITH b AS (
-        SELECT ${sinceExpr('month', opts.cycleStartDay)} AS m, ${sinceExpr('week')} AS w, ${sinceExpr('today')} AS d,
-               strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour') AS h
+        SELECT julianday(${sinceExpr('month', opts.cycleStartDay)}) AS m, julianday(${sinceExpr('week')}) AS w, julianday(${sinceExpr('today')}) AS d,
+               julianday('now', '-1 hour') AS h
       )
       SELECT
-        COALESCE(SUM(CASE WHEN e.created_at >= b.m THEN e.total_nano_aiu END), 0) ${CR} AS monthCredits,
-        COALESCE(SUM(CASE WHEN e.created_at >= b.w THEN e.total_nano_aiu END), 0) ${CR} AS weekCredits,
-        COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) ${CR} AS dayCredits,
-        COALESCE(SUM(CASE WHEN e.created_at >= b.h THEN e.total_nano_aiu END), 0) ${CR} AS hourCredits,
-        COALESCE(SUM(CASE WHEN e.created_at >= b.m THEN 1 END), 0) AS monthCalls,
-        COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 END), 0) AS dayCalls
+        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.m THEN e.total_nano_aiu END), 0) ${CR} AS monthCredits,
+        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.w THEN e.total_nano_aiu END), 0) ${CR} AS weekCredits,
+        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.d THEN e.total_nano_aiu END), 0) ${CR} AS dayCredits,
+        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.h THEN e.total_nano_aiu END), 0) ${CR} AS hourCredits,
+        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.m THEN 1 END), 0) AS monthCalls,
+        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.d THEN 1 END), 0) AS dayCalls
       FROM ev e, b
-      WHERE e.created_at >= min(b.m, b.w) AND julianday(e.created_at) <= julianday('now')`,
+      WHERE julianday(e.created_at) BETWEEN min(b.m, b.w) AND julianday('now')`,
       historyPath
     ),
     runQuery(

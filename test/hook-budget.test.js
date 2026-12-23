@@ -27,7 +27,7 @@ function fixture(t, nanoCredits, monthly, workdays, prefix = 'copilot-meter-test
     INSERT INTO assistant_usage_events VALUES (1, 'sample', strftime('%Y-%m-%dT%H:%M:%SZ','now'), ${nanoCredits}, 'low');
   `]);
   const env = {
-    PATH: '/usr/bin:/bin', HOME: dir, COPILOT_HOME: dir, TOKEN_ALERT_POPUPS: '0',
+    TZ: process.env.TZ, PATH: '/usr/bin:/bin', HOME: dir, COPILOT_HOME: dir, TOKEN_ALERT_POPUPS: '0',
     TOKEN_ALERT_MONTHLY_BUDGET: monthly, TOKEN_ALERT_WORKDAYS: workdays,
   };
   return {
@@ -180,4 +180,12 @@ test('hard stops read CRLF settings and an unterminated final line', options, (t
     fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_SESSION=2' + ending);
     assert.equal(hook.checkStop('SESSION'), '');
   }
+});
+
+test('daily stops include SQLite timestamps at local midnight', options, (t) => {
+  const hook = fixture(t, 1000000000, '1', '1');
+  execFileSync('sqlite3', [hook.dbPath, `
+    UPDATE assistant_usage_events SET created_at = datetime('now', 'localtime', 'start of day', 'utc');
+  `]);
+  assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
 });
