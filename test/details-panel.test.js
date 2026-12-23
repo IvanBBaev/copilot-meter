@@ -33,7 +33,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
     onDidReceiveMessage(/** @type {Function} */ listener) { commands.set('message', listener); },
   };
   const vscode = {
-    ThemeColor: class {}, StatusBarAlignment: {}, ViewColumn: {},
+    ConfigurationTarget: { Global: 1 }, ThemeColor: class {}, StatusBarAlignment: {}, ViewColumn: {},
     MarkdownString: class {
       value = '';
       appendMarkdown(/** @type {string} */ text) { this.value += text; }
@@ -42,7 +42,14 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
       registerCommand(/** @type {string} */ name, /** @type {Function} */ run) { commands.set(name, run); },
     },
     workspace: {
-      getConfiguration: () => ({ get: (/** @type {string} */ key, /** @type {unknown} */ fallback) => config.get(key) ?? fallback }),
+      getConfiguration: () => ({
+        get: (/** @type {string} */ key, /** @type {unknown} */ fallback) => config.get(key) ?? fallback,
+        update: async (/** @type {string} */ key, /** @type {unknown} */ value) => {
+          if (value === undefined ? config.delete(key) : config.set(key, value)) {
+            commands.get('configuration')({ affectsConfiguration: () => true });
+          }
+        },
+      }),
       onDidChangeConfiguration(/** @type {Function} */ listener) { commands.set('configuration', listener); },
     },
     window: {
@@ -69,11 +76,11 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
       new Promise((resolve, reject) => pending.push({ period, isCurrent: opts.isCurrent, resolve, reject })),
   };
   // Exercise the extension's message handler without starting VS Code or touching a store.
-  const history = { buildHistory: async () => ({ cliCalls: 1, cliSessions: 1, vscodeRequests: 1, vscodeSessions: 1, builtAt: new Date().toISOString() }) };
+  const history = { buildHistory: async (/** @type {{dbPath: string}} */ _opts) => ({ cliCalls: 1, cliSessions: 1, vscodeRequests: 1, vscodeSessions: 1, builtAt: new Date().toISOString() }) };
   /** @type {Map<string, string>} */
   const hookFiles = new Map();
   const modules = new Map(Object.entries({
-    vscode, './usage': usage, './history': { buildHistory: () => history.buildHistory() }, './settings': require('../settings'),
+    vscode, './usage': usage, './history': { buildHistory: (/** @type {{dbPath: string}} */ opts) => history.buildHistory(opts) }, './settings': require('../settings'),
     fs: {
       existsSync: (/** @type {string} */ file) => !!summary && file.endsWith('session-store.db') || hookFiles.has(file),
       writeFileSync: hookFiles.set.bind(hookFiles),
@@ -475,9 +482,9 @@ for (const deactivate of [false, true]) {
     const { commands, config, history, subscriptions } = fixture({ importHistory: true });
     const build = history.buildHistory;
     let runs = 0;
-    history.buildHistory = async () => {
+    history.buildHistory = async (opts) => {
       runs++;
-      return build();
+      return build(opts);
     };
     const first = commands.get('copilotMeter.rebuildHistory')();
     config.set('dbPath', '/other/session-store.db');
@@ -641,4 +648,50 @@ test('unpriced live sessions never borrow the monthly amount or imply zero spend
     await commands.get('copilotMeter.refresh')();
     assert.equal(item.text, amount + ' · $1.00');
   }
+});
+
+test('resetting settings reads only the final store and skips intermediate details queries', async () => {
+  const { commands, history, pending, config } = fixture({
+    dbPath: '/old/session-store.db', hidePrompts: true, monthlyBudget: 40, topN: 12,
+  });
+  const build = history.buildHistory;
+  /** @type {string[]} */
+  const stores = [];
+  history.buildHistory = async (opts) => {
+    stores.push(opts.dbPath);
+    return build(opts);
+  };
+  const open = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await open;
+  await commands.get('message')({ type: 'resetSettings' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(stores, ['/fixture/.copilot/session-store.db']);
+  assert.equal(config.size, 0);
+  // One initial view, one configuration change, one completed history import.
+  assert.equal(pending.length, 3);
+  for (const read of pending) read.resolve(detailsData());
+});
+
+test('a failed settings reset applies completed writes and resumes configuration updates', async () => {
+  const { commands, config, pending, warnings, webview } = fixture({ dbPath: '/old/session-store.db' });
+  const open = commands.get('copilotMeter.showDetails')();
+  const remove = config.delete.bind(config);
+  config.delete = (key) => {
+    if (key !== 'dbPath') throw new Error('write failed');
+    return remove(key);
+  };
+  const reset = commands.get('message')({ type: 'resetSettings' });
+  assert.equal(pending[0].isCurrent(), false);
+  assert.match(webview.html, /Resetting settings/);
+  pending[0].resolve(detailsData());
+  await Promise.all([open, reset]);
+  assert.match(warnings[0], /could not reset/);
+  assert.equal(config.has('dbPath'), false);
+  assert.equal(config.get('importHistory'), false);
+  assert.equal(pending.length, 2);
+  config.set('topN', 12);
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  assert.equal(pending.length, 3);
+  for (const read of pending) read.resolve(detailsData());
 });

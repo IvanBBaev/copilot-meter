@@ -151,6 +151,7 @@ function activate(context) {
   /** @type {Period} */
   let panelPeriod;
   let renderVersion = 0;
+  let resetting = false;
   /** @type {Promise<void> | undefined} */
   let refreshing;
   let refreshRequested = false;
@@ -178,7 +179,7 @@ function activate(context) {
   const queryOpts = () => ({ cycleStartDay: cfg.billingCycleStartDay, topN: cfg.topN });
 
   async function rebuildHistory() {
-    if (disposed || rebuilding || !cfg.importHistory) return;
+    if (disposed || resetting || rebuilding || !cfg.importHistory) return;
     rebuilding = true;
     const { dbPath } = cfg;
     try {
@@ -451,7 +452,23 @@ function activate(context) {
         }
         if (msg && msg.type === 'resetSettings') {
           const c = vscode.workspace.getConfiguration('copilotMeter');
-          for (const def of SETTINGS) await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
+          if (resetting || disposed) return;
+          resetting = true;
+          renderVersion++;
+          if (panel) panel.webview.html = '<body><p role="status">Resetting settings…</p></body>';
+          try {
+            // Clear the store before enabling imports, even if a later write fails.
+            await c.update('dbPath', undefined, vscode.ConfigurationTarget.Global);
+            for (const def of SETTINGS) {
+              if (disposed) return;
+              if (def.key !== 'dbPath') await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
+            }
+          } catch {
+            if (!disposed) void vscode.window.showWarningMessage('Copilot Spend Guard could not reset all settings. Check the remaining values.');
+          } finally {
+            resetting = false;
+            if (!disposed) applyConfiguration();
+          }
           return;
         }
         if (msg && msg.type === 'openSettings') {
@@ -482,6 +499,7 @@ function activate(context) {
 
   /** @param {vscode.WebviewPanel} p */
   async function renderSafe(p) {
+    if (resetting) return;
     const source = cfg;
     // Period changes and history refreshes can overlap even with the same configuration.
     const version = ++renderVersion;
@@ -508,36 +526,40 @@ function activate(context) {
     stopHistory = cfg.importHistory ? repeat(rebuildHistory, cfg.historyRebuildMinutes * 60000) : undefined;
   }
 
+  function applyConfiguration() {
+    const previous = cfg;
+    cfg = readConfig();
+    const changedStore = cfg.dbPath !== previous.dbPath;
+    // Remove hidden data immediately, before the replacement SQLite queries finish.
+    if (panel && (changedStore || (!previous.hidePrompts && cfg.hidePrompts) ||
+        (previous.showVscodeChat && !cfg.showVscodeChat) || (previous.importHistory && !cfg.importHistory))) {
+      panel.webview.html = '<body><p role="status">Loading details…</p></body>';
+    }
+    if (changedStore || cfg.importHistory !== previous.importHistory) {
+      historyStats = null;
+      historyFailed = false;
+      if (cfg.importHistory) void rebuildHistory();
+    }
+    // Priority is fixed at creation, so the item must be recreated to move it.
+    if (cfg.statusBarPriority !== previous.statusBarPriority) {
+      item.dispose();
+      item = createItem();
+      for (const it of Object.values(lamps)) it.dispose();
+      lamps = createLamps();
+    }
+    writeHookConfig(cfg, pausedUntil());
+    schedule();
+    refresh();
+    if (panel) renderSafe(panel);
+  }
+
   context.subscriptions.push(
     vscode.commands.registerCommand('copilotMeter.refresh', refresh),
     vscode.commands.registerCommand('copilotMeter.rebuildHistory', rebuildHistory),
     vscode.commands.registerCommand('copilotMeter.showDetails', showDetails),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('copilotMeter')) return;
-      const previous = cfg;
-      cfg = readConfig();
-      const changedStore = cfg.dbPath !== previous.dbPath;
-      // Remove hidden data immediately, before the replacement SQLite queries finish.
-      if (panel && (changedStore || (!previous.hidePrompts && cfg.hidePrompts) ||
-          (previous.showVscodeChat && !cfg.showVscodeChat) || (previous.importHistory && !cfg.importHistory))) {
-        panel.webview.html = '<body><p role="status">Loading details…</p></body>';
-      }
-      if (changedStore || cfg.importHistory !== previous.importHistory) {
-        historyStats = null;
-        historyFailed = false;
-        if (cfg.importHistory) void rebuildHistory();
-      }
-      // Priority is fixed at creation, so the item must be recreated to move it.
-      if (cfg.statusBarPriority !== previous.statusBarPriority) {
-        item.dispose();
-        item = createItem();
-        for (const it of Object.values(lamps)) it.dispose();
-        lamps = createLamps();
-      }
-      writeHookConfig(cfg, pausedUntil());
-      schedule();
-      refresh();
-      if (panel) renderSafe(panel);
+      if (!resetting) applyConfiguration();
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
     { dispose: () => {
