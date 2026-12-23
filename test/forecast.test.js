@@ -64,3 +64,16 @@ test('credit labels keep small amounts and round recurring daily shares', () => 
   assert.equal(formatCredits(1900 / 21), '90.4762');
   assert.equal(formatCredits(1900), '1,900');
 });
+
+test('budget warnings include the exact threshold but not the preceding nano-credit', () => {
+  const summary = { monthCredits: 901.8, weekCredits: 0, dayCredits: 37.65, hourCredits: 0,
+    monthCalls: 1, dayCalls: 1, lastSession: null };
+  const day = { monthlyBudget: 1004, workdays: 20, colorBy: /** @type {const} */ ('day') };
+  assert.equal(computeStatus(summary, day).dayPct, 75);
+  assert.equal(computeStatus(summary, day).level, 'warning');
+  assert.equal(computeStatus({ ...summary, dayCredits: 37.649999999 }, day).level, 'ok');
+  const month = { monthlyBudget: 1002, workdays: 21, errorAtPercent: 90 };
+  assert.equal(computeStatus(summary, month).monthPct, 90);
+  assert.equal(computeStatus(summary, month).level, 'error');
+  assert.equal(computeStatus({ ...summary, monthCredits: 901.799999999 }, month).level, 'warning');
+});

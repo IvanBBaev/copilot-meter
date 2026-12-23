@@ -449,8 +449,20 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
  */
 function computeStatus(summary, budget, now = new Date()) {
   const dayBudget = budget.monthlyBudget / budget.workdays;
-  const dayPct = dayBudget > 0 ? (summary.dayCredits / dayBudget) * 100 : 0;
-  const monthPct = budget.monthlyBudget > 0 ? (summary.monthCredits / budget.monthlyBudget) * 100 : 0;
+  // Divide last in the store's native units so an exact threshold is not
+  // missed due to rounding the daily share or the fraction before scaling.
+  const monthlyNano = Math.round(budget.monthlyBudget * NANO_PER_CREDIT);
+  /** @param {number} spent @param {number} periods */
+  const percentage = (spent, periods) => {
+    if (budget.monthlyBudget <= 0 || periods <= 0) return 0;
+    const nano = Math.round(spent * NANO_PER_CREDIT);
+    if (monthlyNano / NANO_PER_CREDIT === budget.monthlyBudget && nano / NANO_PER_CREDIT === spent) {
+      return nano * periods * 100 / monthlyNano;
+    }
+    return spent * periods * 100 / budget.monthlyBudget;
+  };
+  const dayPct = percentage(summary.dayCredits, budget.workdays);
+  const monthPct = percentage(summary.monthCredits, 1);
   const cycle = billingCycle(budget.billingCycleStartDay ?? budget.cycleStartDay, now);
   // Count local calendar dates, including today, even across 23- and 25-hour days.
   /** @param {Date} date */
