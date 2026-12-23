@@ -66,6 +66,14 @@ function clean(v) {
 }
 
 /**
+ * The first PROMPT_CHARS characters of a prompt, counted as SQLite's substr does: an emoji is one.
+ * @param {string} text
+ */
+function promptStart(text) {
+  return [...String(clean(text)).slice(0, 2 * PROMPT_CHARS)].slice(0, PROMPT_CHARS).join('');
+}
+
+/**
  * @param {string} table
  * @param {Record<string, unknown>} row
  * @returns {Row}
@@ -230,7 +238,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             turn += 1;
             const text = typeof d.content === 'string' ? d.content : '';
             if (!firstPrompt && text) firstPrompt = text;
-            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, PROMPT_CHARS), timestamp: isoOrNull(ev.timestamp) }));
+            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: promptStart(text), timestamp: isoOrNull(ev.timestamp) }));
             break;
           }
           case 'session.usage_record': {
