@@ -64,26 +64,30 @@ function uninstallHook() {
 }
 
 /**
- * Budget settings shared with the hook, from config.env when present.
+ * Match the hook's precedence: decimal config.env entries, environment, defaults.
  * @returns {{ monthlyBudget: number, usdPerCredit: number, workdays: number, cycleStartDay: number }}
  */
 function readBudget() {
-  /** @type {Record<string, number>} */
+  /** @type {Record<string, string>} */
   const env = {};
   try {
-    for (const line of fs.readFileSync(path.join(HOOK_DIR, 'config.env'), 'utf8').split('\n')) {
-      const m = /^(TOKEN_ALERT_[A-Z_]+)=([0-9.]+)$/.exec(line.trim());
-      if (m) env[m[1]] = Number(m[2]);
+    for (const line of fs.readFileSync(path.join(HOOK_DIR, 'config.env'), 'utf8').split(/\r?\n/)) {
+      const m = /^(TOKEN_ALERT_[A-Z_]+)=([0-9]+(?:\.[0-9]+)?)$/.exec(line);
+      if (m) env[m[1]] = m[2];
     }
   } catch {
-    // No config.env: defaults.
+    // The hook can run with environment settings alone.
   }
-  const day = validateSetting('billingCycleStartDay', env.TOKEN_ALERT_CYCLE_START_DAY);
+  /** @param {string} key @param {string} name @param {number} fallback */
+  function amount(key, name, fallback) {
+    const checked = validateSetting(key, env[name] ?? process.env[name]);
+    return checked.ok ? checked.value : fallback;
+  }
   return {
-    monthlyBudget: env.TOKEN_ALERT_MONTHLY_BUDGET || 1900,
-    usdPerCredit: env.TOKEN_ALERT_USD_PER_CREDIT ?? 0.01,
-    workdays: env.TOKEN_ALERT_WORKDAYS || 21,
-    cycleStartDay: day.ok ? day.value : 1,
+    monthlyBudget: amount('monthlyBudget', 'TOKEN_ALERT_MONTHLY_BUDGET', 1900),
+    usdPerCredit: amount('usdPerCredit', 'TOKEN_ALERT_USD_PER_CREDIT', 0.01),
+    workdays: amount('workdays', 'TOKEN_ALERT_WORKDAYS', 21),
+    cycleStartDay: amount('billingCycleStartDay', 'TOKEN_ALERT_CYCLE_START_DAY', 1),
   };
 }
 

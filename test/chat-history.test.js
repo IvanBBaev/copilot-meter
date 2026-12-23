@@ -545,6 +545,31 @@ test('CLI reports fall back to day one for invalid billing days', async (t) => {
   }
 });
 
+test('CLI reports use hook budget precedence and reject malformed amounts', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  fs.renameSync(f.dbPath, path.join(root, 'session-store.db'));
+  const config = path.join(root, 'hooks', 'token-alert');
+  fs.mkdirSync(config, { recursive: true });
+  const report = () => JSON.parse(execFileSync(process.execPath, [
+    path.join(__dirname, '../bin/cli.js'), 'report', '--json',
+  ], {
+    env: {
+      PATH: process.env.PATH, COPILOT_HOME: root, TOKEN_ALERT_MONTHLY_BUDGET: '2400',
+      TOKEN_ALERT_USD_PER_CREDIT: '0.03', TOKEN_ALERT_WORKDAYS: '20', TOKEN_ALERT_CYCLE_START_DAY: '8',
+    },
+    encoding: 'utf8',
+  })).budget;
+  assert.deepEqual(report(), { monthlyBudget: 2400, usdPerCredit: 0.03, workdays: 20, cycleStartDay: 8 });
+  fs.writeFileSync(path.join(config, 'config.env'), [
+    'TOKEN_ALERT_MONTHLY_BUDGET=1000', 'TOKEN_ALERT_USD_PER_CREDIT=0',
+    'TOKEN_ALERT_USD_PER_CREDIT=0..5', 'TOKEN_ALERT_WORKDAYS=..', 'TOKEN_ALERT_CYCLE_START_DAY=12',
+  ].join('\r\n'));
+  assert.deepEqual(report(), { monthlyBudget: 1000, usdPerCredit: 0, workdays: 20, cycleStartDay: 12 });
+});
+
 test('CLI reports retain fractional daily budgets and spend', async (t) => {
   const f = fixture(t);
   await f.rebuild();
