@@ -132,7 +132,14 @@ read -r month_cr day_cr sess_cr sess_calls day_calls month_nano day_nano cycle_k
 calc() { awk "BEGIN { printf \"%.0f\", $1 }"; }
 # en_US locale only so %' prints thousands separators (the hook runs with a C locale).
 usd()  { LC_ALL=en_US.UTF-8 awk -v c="$1" -v r="$USD_PER_CREDIT" 'BEGIN { printf "$%\047.2f", c * r }'; }
-num()  { LC_ALL=en_US.UTF-8 awk -v n="$1" 'BEGIN { printf "%\047.0f", n }'; }
+num() {
+  LC_ALL=en_US.UTF-8 awk -v n="$1" 'BEGIN {
+    value = sprintf(n < 1 ? "%\047.9f" : "%\047.4f", n)
+    sub(/0+$/, "", value)
+    sub(/[.]$/, "", value)
+    print value
+  }'
+}
 reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
 
 if [ "$EVENT" = "preToolUse" ]; then

@@ -516,4 +516,12 @@ function isLiveCall(lastAt, now = Date.now()) {
   return age >= 0 && age < LIVE_WINDOW_MS;
 }
 
-module.exports = { isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+const credits = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
+const smallCredits = new Intl.NumberFormat('en-US', { maximumFractionDigits: 9 });
+
+/** @param {number} amount */
+function formatCredits(amount) {
+  return (Math.abs(amount) < 1 ? smallCredits : credits).format(amount);
+}
+
+module.exports = { formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };

@@ -544,3 +544,22 @@ test('CLI reports fall back to day one for invalid billing days', async (t) => {
     assert.equal(JSON.parse(result).budget.cycleStartDay, expected);
   }
 });
+
+test('CLI reports retain fractional daily budgets and spend', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    VALUES (1, 'sample', datetime('now'), 50000000);
+  `]);
+  fs.renameSync(f.dbPath, path.join(root, 'session-store.db'));
+  const config = path.join(root, 'hooks', 'token-alert');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'config.env'), 'TOKEN_ALERT_MONTHLY_BUDGET=1\nTOKEN_ALERT_WORKDAYS=20\n');
+  const result = execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report'], {
+    env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
+  });
+  assert.match(result, /Today .*0\.05 credits · 100% of the 0\.05-credit daily budget/);
+});

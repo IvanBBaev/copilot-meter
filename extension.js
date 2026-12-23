@@ -5,7 +5,7 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
+const { formatCredits, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
 
@@ -312,20 +312,20 @@ function activate(context) {
   function tooltip(summary, status, live) {
     const last = summary.lastSession;
     const md = new vscode.MarkdownString(undefined, true);
-    md.appendMarkdown(`**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${int.format(cfg.monthlyBudget)} credits/month\n\n`);
+    md.appendMarkdown(`**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${formatCredits(cfg.monthlyBudget)} credits/month\n\n`);
     md.appendMarkdown('| | Cost | Credits | |\n|---|---:|---:|---|\n');
-    md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${int.format(summary.hourCredits)} | burn rate per hour |\n`);
-    md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${int.format(summary.dayCredits)} | ${int.format(status.dayPct)}% of ${int.format(status.dayBudget)}/day |\n`);
-    md.appendMarkdown(`| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${int.format(summary.weekCredits)} | |\n`);
-    md.appendMarkdown(`| This month | ${usd(summary.monthCredits, cfg)} | ${int.format(summary.monthCredits)} | ${int.format(status.monthPct)}% of ${int.format(cfg.monthlyBudget)} |\n`);
+    md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${formatCredits(summary.hourCredits)} | burn rate per hour |\n`);
+    md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${formatCredits(summary.dayCredits)} | ${int.format(status.dayPct)}% of ${formatCredits(status.dayBudget)}/day |\n`);
+    md.appendMarkdown(`| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${formatCredits(summary.weekCredits)} | |\n`);
+    md.appendMarkdown(`| This month | ${usd(summary.monthCredits, cfg)} | ${formatCredits(summary.monthCredits)} | ${int.format(status.monthPct)}% of ${formatCredits(cfg.monthlyBudget)} |\n`);
     if (status.overBudgetCredits > 0) {
-      md.appendMarkdown(`| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int.format(status.overBudgetCredits)} | above your included share |\n`);
+      md.appendMarkdown(`| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${formatCredits(status.overBudgetCredits)} | above your included share |\n`);
     } else {
-      md.appendMarkdown(`| Remaining | ${usd(cfg.monthlyBudget - summary.monthCredits, cfg)} | ${int.format(cfg.monthlyBudget - summary.monthCredits)} | this month |\n`);
+      md.appendMarkdown(`| Remaining | ${usd(cfg.monthlyBudget - summary.monthCredits, cfg)} | ${formatCredits(cfg.monthlyBudget - summary.monthCredits)} | this month |\n`);
     }
-    md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${int.format(status.forecastCredits)} | at month end |\n`);
+    md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
     if (last) {
-      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${int.format(last.credits)} | ${int.format(last.calls)} calls |\n`);
+      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${formatCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
       md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
       if (Number(last.contextTokens) >= 400000) md.appendMarkdown('\n\n$(warning) Context of at least 400K tokens: every call in this session is expensive.');
@@ -528,11 +528,11 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
   // Always-on budget row, independent of the selected period.
   const budgetTiles = [
     tile('Last hour', $(summary.hourCredits), 'burn rate per hour'),
-    tile('Today', $(summary.dayCredits), `${int.format(status.dayPct)}% of the ${int.format(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
-    tile('This month', $(summary.monthCredits), `${int.format(summary.monthCredits)} / ${int.format(cfg.monthlyBudget)} credits · ${int.format(status.monthPct)}%`, levelCls),
+    tile('Today', $(summary.dayCredits), `${int.format(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
+    tile('This month', $(summary.monthCredits), `${formatCredits(summary.monthCredits)} / ${formatCredits(cfg.monthlyBudget)} credits · ${int.format(status.monthPct)}%`, levelCls),
     status.overBudgetCredits > 0
       ? tile('Over budget', $(status.overBudgetCredits), 'above your included share of the pooled credits', 'bad')
-      : tile('Remaining', $(cfg.monthlyBudget - summary.monthCredits), `${int.format(cfg.monthlyBudget - summary.monthCredits)} credits left this month`),
+      : tile('Remaining', $(cfg.monthlyBudget - summary.monthCredits), `${formatCredits(cfg.monthlyBudget - summary.monthCredits)} credits left this month`),
     tile('Forecast', $(status.forecastCredits), 'month end at the current pace', status.forecastCredits > cfg.monthlyBudget ? 'warn' : ''),
   ].join('');
 
@@ -693,7 +693,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil) {
   tr:hover td { background: var(--vscode-list-hoverBackground); }
 </style></head><body>
   <h1>Copilot Spend Guard</h1>
-  <div class="muted">${escapeHtml(usd(1, cfg))} per AI credit · ${int.format(cfg.monthlyBudget)} credits included per month · daily budget ${int.format(status.dayBudget)} credits</div>
+  <div class="muted">${escapeHtml(usd(1, cfg))} per AI credit · ${formatCredits(cfg.monthlyBudget)} credits included per month · daily budget ${formatCredits(status.dayBudget)} credits</div>
   ${settingsHtml}
   <div class="tiles">${budgetTiles}</div>
 

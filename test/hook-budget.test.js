@@ -76,7 +76,7 @@ test('continuing keeps the fractional spend in the next session limit', options,
 
 test('the daily budget can be less than one credit', options, (t) => {
   const hook = fixture(t, 50000000, '1', '20');
-  assert.match(hook.run('report'), /100% of daily budget 0\.05,/);
+  assert.match(hook.run('report'), /Today: +0\.05 credits .*100% of daily budget 0\.05,/);
   hook.run('postToolUse');
   assert.match(fs.readFileSync(hook.log, 'utf8'), /day 100% reached/);
 });

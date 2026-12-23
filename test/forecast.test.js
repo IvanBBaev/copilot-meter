@@ -57,3 +57,10 @@ test('billing cycle settings only accept whole calendar days', () => {
   assert.deepEqual(validateSetting('billingCycleStartDay', '28'), { ok: true, value: 28 });
   assert.equal(contributedProperties()['copilotMeter.billingCycleStartDay'].type, 'integer');
 });
+
+test('credit labels keep small amounts and round recurring daily shares', () => {
+  const { formatCredits } = require('../usage');
+  assert.equal(formatCredits(0.000000001), '0.000000001');
+  assert.equal(formatCredits(1900 / 21), '90.4762');
+  assert.equal(formatCredits(1900), '1,900');
+});
