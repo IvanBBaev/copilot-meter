@@ -421,3 +421,102 @@ test('calls before the first prompt belong to the session, not to that prompt', 
   assert.equal(d.topSessions[0].credits, 7);
   assert.deepEqual(d.topPrompts.map((p) => [p.prompt, p.calls, p.credits]), [['first', 1, 1]]);
 });
+
+// ---------------------------------------------------------------------------------------------
+// One VS Code Chat session in several files: an old .json snapshot next to its .jsonl journal.
+
+/**
+ * Imports chat files and returns the stored requests and the statistics.
+ * @param {Record<string, any>} files Session states by path under workspaceStorage, e.g. 'w/s.json'.
+ * @param {string} [columns]
+ */
+async function importChats(files, columns = 'request_id AS id, prompt_tokens AS p, output_tokens AS o') {
+  const dir = tempDir();
+  const o = opts(dir);
+  for (const [name, state] of Object.entries(files)) {
+    const file = path.join(o.vscodeUserDir, 'workspaceStorage', path.dirname(name), 'chatSessions', path.basename(name));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(name.endsWith('.jsonl') ? { kind: 0, v: state } : state));
+  }
+  const stats = await buildHistory(o);
+  return { o, stats, rows: query(o.outPath, `SELECT ${columns} FROM vscode_requests ORDER BY session_id, request_id, prompt_tokens`) };
+}
+/** @param {string|null} requestId @param {Record<string, any>} metadata @param {Record<string, any>} [result] @param {Record<string, any>} [more] */
+const chat = (requestId, metadata, result = {}, more = {}) => ({ requestId, ...more, result: { metadata, ...result } });
+
+test('a journal wins over the snapshot of the same chat; requests only the snapshot has are kept', async () => {
+  const { stats, rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: [chat('a', { promptTokens: 10 }, { details: 'M • 1 credit' }), chat('old', { promptTokens: 1 })] },
+    'w/one.jsonl': { sessionId: 'one', requests: [chat('a', { promptTokens: 12 }, { details: 'M • 5 credits' }), chat('new', { promptTokens: 2 })] },
+    'w/two.json': { sessionId: 'two', requests: [chat('a', { promptTokens: 5 })] },
+  }, 'session_id AS s, request_id AS id, prompt_tokens AS p, credits AS c');
+  assert.deepEqual(rows, [
+    { s: 'one', id: 'a', p: 12, c: 5 }, { s: 'one', id: 'new', p: 2, c: null }, { s: 'one', id: 'old', p: 1, c: null }, { s: 'two', id: 'a', p: 5, c: null },
+  ]);
+  assert.deepEqual([stats.vscodeSessions, stats.vscodeRequests], [2, 4]);
+});
+
+test('invalid chat token counts are unknown, and the snapshot fills what the journal lacks', async () => {
+  const { rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: [chat('a', { promptTokens: 32, outputTokens: 8 }), chat('b', { promptTokens: 20, outputTokens: 4 }), chat('c', { promptTokens: 9, outputTokens: 7 })] },
+    'w/one.jsonl': { sessionId: 'one', requests: [
+      chat('a', { promptTokens: null, outputTokens: null }), chat('b', { outputTokens: 8 }), chat('c', { promptTokens: 0 }),
+      chat('bad', { promptTokens: -50, outputTokens: 0.5 }), chat('part', { promptTokens: -10, outputTokens: '4' }),
+    ] },
+  });
+  assert.deepEqual(rows, [{ id: 'a', p: 32, o: 8 }, { id: 'b', p: 20, o: 8 }, { id: 'c', p: 0, o: 7 }, { id: 'part', p: null, o: 4 }]);
+});
+
+test('model, time taken, tool rounds and pricing are filled from a snapshot of the same model only', async () => {
+  const full = { details: 'M • 0.25x', timings: { totalElapsed: 50 } };
+  const { rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: ['a', 'b', 'c'].map((id) => chat(id, { promptTokens: 100, resolvedModel: 'm', toolCallRounds: [{}] }, full)) },
+    'w/one.jsonl': { sessionId: 'one', requests: [
+      chat('a', { outputTokens: 7 }),
+      chat('b', { outputTokens: 4, resolvedModel: 'm', toolCallRounds: [] }, { details: 'M • 0x', timings: { totalElapsed: 0 } }),
+      chat('c', { outputTokens: 2, resolvedModel: 'retry' }),
+    ] },
+  }, 'request_id AS id, model AS m, prompt_tokens AS p, details AS d, multiplier AS x, elapsed_ms AS ms, tool_rounds AS r');
+  assert.deepEqual(rows, [
+    { id: 'a', m: 'm', p: 100, d: 'M • 0.25x', x: 0.25, ms: 50, r: 1 },
+    { id: 'b', m: 'm', p: 100, d: 'M • 0x', x: 0, ms: 0, r: 0 },
+    { id: 'c', m: 'retry', p: null, d: null, x: null, ms: null, r: null },
+  ]);
+});
+
+test('the journal decides when a request was made; only a missing time comes from the snapshot', async () => {
+  const at = Date.UTC(2026, 10, 1);
+  const old = Date.UTC(2001, 0, 1);
+  const timed = (/** @type {string} */ id, /** @type {any} */ timestamp, /** @type {Record<string, any>} */ m = {}) => chat(id, m, {}, { timestamp });
+  const { rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: ['dated', 'future', 'missing', 'tokenless'].map((id) => timed(id, at, { promptTokens: 1 })) },
+    'w/one.jsonl': { sessionId: 'one', requests: [
+      timed('dated', old, { promptTokens: 1 }), timed('future', Date.now() + 864e5, { promptTokens: 1 }), timed('missing', undefined, { promptTokens: 1 }),
+      timed('tokenless', old), timed('nothing', old),
+    ] },
+  }, 'request_id AS id, created_at AS t');
+  const [early, late] = [old, at].map((t) => new Date(t).toISOString());
+  assert.deepEqual(rows, [{ id: 'dated', t: early }, { id: 'future', t: null }, { id: 'missing', t: late }, { id: 'tokenless', t: early }]);
+});
+
+test('chats and requests without a usable id are not merged with each other', async () => {
+  const requests = [chat('\t', { promptTokens: 7 }), chat('\t', { promptTokens: 7 }), chat(/** @type {any} */ ({}), { promptTokens: 7 }), chat(null, { promptTokens: 7 }), chat('ok', { promptTokens: 7 }), chat('ok', { promptTokens: 7 })];
+  const { stats } = await importChats({
+    'left/same.json': { requests }, 'right/same.json': { requests },
+    'w/1.json': { sessionId: '  ', requests }, 'w/2.json': { sessionId: '  ', requests }, 'w/3.json': { sessionId: {}, requests }, 'w/4.json': { sessionId: {}, requests },
+    'w/5.json': { sessionId: 'v', requests }, 'w/6.json': { sessionId: 'v\u0000', requests },
+  });
+  assert.deepEqual([stats.vscodeSessions, stats.vscodeRequests], [8, 40]);
+});
+
+test('invalid response times fall back to the other measurement', async () => {
+  const { rows } = await importChats({ 'w/s.json': { sessionId: 's', requests: [0, -1, 'unknown', 12.5].map((totalElapsed, i) => (
+    chat(String(i), { promptTokens: 1 }, { timings: { totalElapsed } }, { elapsedMs: i === 1 ? 20.5 : null }))) } }, 'request_id AS id, elapsed_ms AS ms');
+  assert.deepEqual(rows.map((/** @type {any} */ r) => r.ms), [0, 20.5, null, 12.5]);
+});
+
+test('only a multiplier that stands alone is read from the details text', async () => {
+  const values = ['M • 0.25x', 'M · 0.5×', '0x', 'M • .5x', 'M • -3x', '1e2x', '0,5x', 'M2x', '1.2.3x', `${'9'.repeat(320)}x`];
+  const { rows } = await importChats({ 'w/s.json': { sessionId: 's', requests: values.map((details, i) => chat(String(i), { promptTokens: 1 }, { details })) } }, 'request_id AS id, multiplier AS x');
+  assert.deepEqual(rows.map((/** @type {any} */ r) => r.x), [0.25, 0.5, 0, 0.5, null, null, null, null, null, null]);
+});

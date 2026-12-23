@@ -17,7 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const db = require('./db');
-const { listChatFiles, loadChatSession, chatCredits, isForkedCopy, isoOrNull } = require('./history');
+const { listChatFiles, loadChatSession, chatRows, mergeChats } = require('./history');
 const { billingCycle } = require('./usage');
 
 /** Longer than any billing month, so that a change of its start day finds the older requests. */
@@ -36,28 +36,8 @@ const LEDGER_DAYS = 62;
  * @property {number} unread Chat files and folders that could not be read; their earlier figures are used.
  */
 
-/** @type {Map<string, { stamp: string, entries: Entries }>} */
+/** @type {Map<string, { stamp: string, rows: ReturnType<typeof chatRows> }>} */
 const files = new Map();
-
-/**
- * The requests of a chat session that have a time and a recorded cost.
- * @param {any} state From loadChatSession.
- * @param {string} file
- * @returns {Entries}
- */
-function costs(state, file) {
-  /** @type {Entries} */
-  const out = new Map();
-  // The same id history.js stores, so that both leave out the same sessions.
-  const session = String(state?.sessionId || path.basename(file));
-  for (const r of Array.isArray(state?.requests) ? state.requests : []) {
-    const credits = chatCredits(r);
-    const at = Date.parse(isoOrNull(r?.timestamp) || '');
-    if (!credits || !Number.isFinite(at) || isForkedCopy(r)) continue;
-    out.set(JSON.stringify([session, r.requestId || at]), { session, at, credits });
-  }
-  return out;
-}
 
 /**
  * @param {string} file
@@ -144,8 +124,8 @@ async function readChatNowInline(o) {
   const oldest = Math.min(since.month, since.week);
 
   let unread = 0;
-  /** @type {Entries} */
-  const found = new Map();
+  /** @type {Array<ReturnType<typeof chatRows>>} */
+  const read = [];
   /** @type {Set<string>} */
   const present = new Set();
   for (const { file } of listChatFiles(o.vscodeUserDir, () => { unread += 1; })) {
@@ -158,16 +138,20 @@ async function readChatNowInline(o) {
       if (!st.isFile() || st.mtimeMs < oldest) continue;
       const stamp = `${st.size}:${st.mtimeMs}`;
       if (!known || known.stamp !== stamp) {
-        known = { stamp, entries: costs(await loadChatSession(file), file) };
+        known = { stamp, rows: chatRows(await loadChatSession(file), file) };
         files.set(file, known);
       }
     } catch {
       unread += 1; // Half-written or deleted meanwhile: tried again at the next call.
     }
-    // The first file wins, as in history.js: a moved chat exists in two places.
-    if (known) for (const [k, e] of known.entries) if (!found.has(k)) found.set(k, e);
+    if (known) read.push(known.rows);
   }
   for (const f of files.keys()) if (!present.has(f)) files.delete(f);
+  /** @type {Entries} */
+  const found = new Map();
+  for (const [k, r] of mergeChats(read)) {
+    if (r.credits && r.created_at) found.set(k, { session: r.session_id, at: Date.parse(r.created_at), credits: r.credits });
+  }
 
   // Every window merges what it read into the ledger; what two of them write at once differs at
   // most until the next call.

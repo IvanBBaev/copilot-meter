@@ -417,8 +417,9 @@ function isForkedCopy(r) {
 }
 
 /**
- * Every VS Code Chat session file with the folder of its workspace. A folder that cannot be read
- * does not cost the others their files.
+ * Every VS Code Chat session file with the folder of its workspace, journals (.jsonl) before the
+ * older snapshots (.json): mergeChats lets the first file decide. A folder that cannot be read does
+ * not cost the others their files.
  * @param {string} vscodeUserDir e.g. %APPDATA%\Code\User or ~/.config/Code/User
  * @param {(err: unknown) => void} [onUnreadable] Called once per unreadable folder.
  */
@@ -451,7 +452,110 @@ function listChatFiles(vscodeUserDir, onUnreadable = () => {}) {
   }
   const empty = path.join(vscodeUserDir, 'globalStorage', 'emptyWindowChatSessions');
   for (const f of list(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
-  return files;
+  return files.sort((a, b) => Number(b.file.endsWith('.jsonl')) - Number(a.file.endsWith('.jsonl')));
+}
+
+/** @param {unknown} v A session or request id that can identify something, or null. */
+function chatId(v) {
+  return typeof v === 'string' && v.trim() ? v : null;
+}
+
+// Only a multiplier that stands alone is one: not the end of a model name, of "-3x" or of "1.2.3x".
+const MULTIPLIER_TEXT = /(?:^|[\s•·])(\d+(?:\.\d+)?|\.\d+)[x×]\s*$/;
+
+/**
+ * The requests of one chat session file, as vscode_requests rows by a key that is the same in every
+ * file that holds the request. chat-live.js uses the same rows, so that both give the same amounts.
+ * created_at is undefined when no time is recorded and null when the recorded one is not valid.
+ * @param {any} state From loadChatSession.
+ * @param {string} file
+ * @param {string} [workspace]
+ * @returns {Array<[string, Record<string, any>]>}
+ */
+function chatRows(state, file, workspace = '') {
+  const named = chatId(state?.sessionId);
+  // Without an id of its own a chat is told apart by its path: file names repeat across workspaces.
+  // An id with control characters would be stored without them and could equal another one.
+  const session = named && clean(named) === named ? named
+    : `anonymous:${crypto.createHash('sha256').update(file.replace(/\.jsonl?$/, '')).digest('hex').slice(0, 16)}`;
+  /** @type {Map<string, number>} */
+  const repeats = new Map();
+  /** @type {Array<[string, Record<string, any>]>} */
+  const rows = [];
+  for (const r of Array.isArray(state?.requests) ? state.requests : []) {
+    if (!r || typeof r !== 'object' || isForkedCopy(r)) continue;
+    const m = r.result?.metadata || {};
+    const id = chatId(r.requestId);
+    let key = JSON.stringify([session, id ?? r.timestamp ?? null]);
+    if (!id) {
+      // Equal requests without an id are separate calls: number them.
+      const n = repeats.get(key) || 0;
+      repeats.set(key, n + 1);
+      if (n) key = JSON.stringify([session, r.timestamp ?? null, n]);
+    }
+    const details = r.result?.details || null;
+    const mult = typeof details === 'string' ? MULTIPLIER_TEXT.exec(details) : null;
+    rows.push([key, {
+      session_id: session,
+      request_id: id,
+      created_at: r.timestamp === null || r.timestamp === undefined ? undefined : isoOrNull(r.timestamp),
+      model: m.resolvedModel || r.modelId || null,
+      details,
+      multiplier: mult ? measurement(Number(mult[1])) : null,
+      prompt_tokens: tokenCount(m.promptTokens),
+      output_tokens: tokenCount(m.outputTokens),
+      tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
+      elapsed_ms: measurement(r.result?.timings?.totalElapsed) ?? measurement(r.elapsedMs),
+      agent: m.agentId || null,
+      workspace,
+      credits: chatCredits(r),
+    }]);
+  }
+  return rows;
+}
+
+/**
+ * Whether a request has usage to count. Some, failed ones among them, have a cost but no tokens.
+ * @param {Record<string, any>} row
+ */
+const isMeasured = (row) => row.prompt_tokens !== null || row.output_tokens !== null || row.credits !== null;
+
+/**
+ * One row per request from the rows of all chat files. A chat can be in several: a snapshot next to
+ * its journal, or an empty window and the folder it was moved to. The first file decides and the
+ * others fill in what it lacks. Requests without any usage are left out.
+ * @param {Array<Array<[string, Record<string, any>]>>} files From chatRows, in the order of listChatFiles.
+ * @returns {Map<string, Record<string, any>>}
+ */
+function mergeChats(files) {
+  /** @type {Map<string, Record<string, any>>} */
+  const merged = new Map();
+  for (const [key, row] of files.flat()) {
+    const first = merged.get(key);
+    if (!first) {
+      merged.set(key, { ...row });
+      continue;
+    }
+    const createdAt = first.created_at === undefined ? row.created_at : first.created_at;
+    if (!isMeasured(first)) {
+      Object.assign(first, row, { created_at: createdAt });
+      continue;
+    }
+    first.created_at = createdAt;
+    // What was charged was spent, whichever model answered in the end.
+    first.credits ??= row.credits;
+    // Everything else describes the answer of one model.
+    if (first.model !== null && row.model !== null && first.model !== row.model) continue;
+    first.prompt_tokens ??= row.prompt_tokens;
+    first.output_tokens ??= row.output_tokens;
+    first.model ??= row.model;
+    if (first.model !== row.model) continue;
+    first.elapsed_ms ??= row.elapsed_ms;
+    first.tool_rounds ??= row.tool_rounds;
+    if (first.details === null) Object.assign(first, { details: row.details, multiplier: row.multiplier });
+  }
+  for (const [key, row] of merged) if (!isMeasured(row)) merged.delete(key);
+  return merged;
 }
 
 /**
@@ -460,61 +564,19 @@ function listChatFiles(vscodeUserDir, onUnreadable = () => {}) {
  * @param {Row[]} out Rows are appended here.
  */
 async function importVscodeChat(vscodeUserDir, out) {
-  let requests = 0;
-  let sessions = 0;
   let skipped = 0;
-  // A chat moved from an empty window to a folder exists in both places.
-  /** @type {Set<string>} */
-  const seen = new Set();
+  /** @type {Array<Array<[string, Record<string, any>]>>} */
+  const files = [];
   for (const { file, workspace } of listChatFiles(vscodeUserDir, () => { skipped += 1; })) {
-    let state;
     try {
-      if (!isFile(file)) continue;
-      state = await loadChatSession(file);
+      if (isFile(file)) files.push(chatRows(await loadChatSession(file), file, workspace));
     } catch {
       skipped += 1;
-      continue;
-    }
-    const reqs = Array.isArray(state?.requests) ? state.requests : [];
-    let counted = 0;
-    for (const r of reqs) {
-      const m = r?.result?.metadata || {};
-      const credits = chatCredits(r);
-      // Some requests, failed ones among them, have a cost but no token counts.
-      if (m.promptTokens === undefined && m.outputTokens === undefined && credits === null) continue;
-      if (isForkedCopy(r)) continue;
-      const key = JSON.stringify([state.sessionId || path.basename(file), r.requestId || r.timestamp]);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      try {
-        const details = r?.result?.details || null;
-        const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
-        out.push(insert('vscode_requests', {
-          session_id: state.sessionId || path.basename(file),
-          request_id: r.requestId || null,
-          created_at: pastOrNull(isoOrNull(r.timestamp)),
-          model: m.resolvedModel || r.modelId || null,
-          details,
-          multiplier: mult ? Number(mult[1]) : null,
-          prompt_tokens: m.promptTokens ?? null,
-          output_tokens: m.outputTokens ?? null,
-          tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
-          elapsed_ms: r?.result?.timings?.totalElapsed ?? r.elapsedMs ?? null,
-          agent: m.agentId || null,
-          workspace,
-          credits,
-        }));
-        counted += 1;
-      } catch {
-        skipped += 1;
-      }
-    }
-    if (counted) {
-      sessions += 1;
-      requests += counted;
     }
   }
-  return { sessions, requests, skipped };
+  const rows = [...mergeChats(files).values()];
+  for (const row of rows) out.push(insert('vscode_requests', { ...row, created_at: pastOrNull(row.created_at) }));
+  return { sessions: new Set(rows.map((r) => r.session_id)).size, requests: rows.length, skipped };
 }
 
 /**
@@ -687,4 +749,4 @@ function buildHistory(opts) {
   return db.runTask('history', { ...opts });
 }
 
-module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatCredits, isForkedCopy, isoOrNull };
+module.exports = { buildHistory, buildHistoryInline, loadChatSession, listChatFiles, chatRows, mergeChats };
