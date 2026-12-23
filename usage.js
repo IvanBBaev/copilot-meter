@@ -237,6 +237,12 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
  * @property {{ totals: Record<string, any>, byModel: Array<Record<string, any>>, daily: Array<Record<string, any>>, byWorkspace: Array<Record<string, any>> }} vscode VS Code Chat token statistics.
  */
 
+// Each breakdown starts a separate SQLite process. Share slots across overlapping
+// panels, leaving the small status-bar reads independent of this queue.
+let availableReaders = 3;
+/** @type {Array<() => void>} */
+const waitingReaders = [];
+
 /**
  * Every breakdown for the details view, scoped to a period.
  * @param {string} dbPath Absolute path to session-store.db.
@@ -271,7 +277,22 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   // Undated chat requests belong to lifetime totals, never to a particular day.
   const datedChats = `vsc v, p WHERE ${dated('v.created_at')}`;
   const chats = period === 'all' ? 'vsc v' : datedChats;
-  const q = (/** @type {string} */ sql) => runQuery(dbPath, sql, historyPath);
+  let failed = false;
+  const q = async (/** @type {string} */ sql) => {
+    if (availableReaders > 0) availableReaders--;
+    else await new Promise((resolve) => waitingReaders.push(() => resolve(undefined)));
+    try {
+      if (failed) return [];
+      return await runQuery(dbPath, sql, historyPath);
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      const next = waitingReaders.shift();
+      if (next) next();
+      else availableReaders++;
+    }
+  };
 
   const [
     totals, percentiles, byTokenType, byInitiator, byEffort, byModel, byFinish, byContext,
