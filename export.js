@@ -398,7 +398,8 @@ async function queryRange(dbPath, historyPath, range, topN) {
         COALESCE(SUM(e.reasoning_tokens), 0) AS reasoningTokens, COUNT(DISTINCT e.session_id) AS sessions,
         MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
       FROM ev e WHERE ${W}`),
-    q(`SELECT COUNT(*) AS prompts FROM trn t WHERE t.user_message <> '' AND ${W.replace(/e\.created_at/g, "replace(t.timestamp, ' ', 'T')")}`),
+    // As in the details view: the turns with a model call in the period.
+    q(`SELECT COUNT(*) AS prompts FROM (SELECT 1 FROM ev e WHERE ${W} AND e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index)`),
     by('e.model', 'model'),
     by("COALESCE(NULLIF(e.reasoning_effort, ''), '(none)')", 'effort'),
     by("COALESCE(NULLIF(e.initiator, ''), '(unknown)')", 'initiator'),
@@ -523,7 +524,7 @@ async function exportCommand(vscode, deps) {
         if (what.cycle) {
           const summary = withChat(await usage.getSummary(cfg.dbPath, historyPath, opts));
           const st = usage.computeStatus(summary, usage.toBudget(cfg), now);
-          budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: st.monthPct, forecastCredits: st.forecastCredits, overCredits: st.overBudgetCredits, chatCredits: summary.chatMonthCredits };
+          budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: st.monthPct, ...(st.forecastInsufficientData ? {} : { forecastCredits: st.forecastCredits }), overCredits: st.overBudgetCredits, chatCredits: summary.chatMonthCredits };
         }
       }
       const label = what.cycle ? (what.cycle === 'current' ? 'This billing month' : 'Previous billing month') : what.label;

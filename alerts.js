@@ -142,7 +142,7 @@ function budgetActions(cfg, pausedUntil, now) {
  * The text of a budget alert.
  * @param {BudgetAlert} alert
  * @param {{ monthCredits: number, dayCredits: number }} summary
- * @param {{ dayBudget: number, forecastCredits: number }} st
+ * @param {{ dayBudget: number, forecastCredits: number, forecastInsufficientData?: boolean }} st
  * @param {Record<string, any>} cfg
  * @param {Date} now
  */
@@ -152,7 +152,7 @@ function budgetMessage(alert, summary, st, cfg, now) {
     const end = billingCycle(cfg.billingCycleStartDay, now).end;
     const left = Math.max(0, Math.ceil((end.getTime() - now.getTime()) / DAY_MS));
     const days = `${left} day${left === 1 ? '' : 's'} left`;
-    return `${PRODUCT}: ${alert.level}% of your monthly budget. ${$(summary.monthCredits)} of ${$(cfg.monthlyBudget)} used, ${days}. Forecast: ${$(st.forecastCredits)}. Today: ${$(summary.dayCredits)}.`;
+    return `${PRODUCT}: ${alert.level}% of your monthly budget. ${$(summary.monthCredits)} of ${$(cfg.monthlyBudget)} used, ${days}. ${st.forecastInsufficientData ? '' : `Forecast: ${$(st.forecastCredits)}. `}Today: ${$(summary.dayCredits)}.`;
   }
   return `${PRODUCT}: ${alert.level}% of today's budget. ${$(summary.dayCredits)} of ${$(st.dayBudget)} today; this month ${$(summary.monthCredits)} of ${$(cfg.monthlyBudget)}.`;
 }

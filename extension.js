@@ -10,7 +10,7 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { runQuery, getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
+const { getSummary, getDetails, computeStatus, toBudget, billingCycle, PERIOD_LABELS } = require('./usage');
 const { getComparison } = require('./compare');
 const { buildHistory } = require('./history');
 const db = require('./db');
@@ -662,8 +662,14 @@ function activate(context) {
   async function loadHistoryStats() {
     if (!cfg.importHistory || !fs.existsSync(historyPath)) return;
     try {
-      const rows = await runQuery(historyPath, "SELECT value FROM meta WHERE key = 'stats'");
-      if (rows[0] && typeof rows[0].value === 'string') historyStats = JSON.parse(rows[0].value);
+      // Not runQuery: that expects the Copilot store and rejects this file.
+      const conn = db.openReadOnly(historyPath);
+      try {
+        const row = conn.prepare("SELECT value FROM meta WHERE key = 'stats'").get();
+        if (row && typeof row.value === 'string') historyStats = JSON.parse(row.value);
+      } finally {
+        conn.close();
+      }
     } catch {
       // Being swapped in, or from an older version: keep what we have.
     }
@@ -773,10 +779,9 @@ function activate(context) {
   function updateLamps(summary, st, live, unreadable = '') {
     if (!cfg.statusBarLamps) return hideLamps();
     const sid = summary.lastSession ? summary.lastSession.id : '';
-    const overrides = cfg.hardStopEnabled
-      ? readOverrides(lifecycle.hookPaths(copilotHome()).state, sid, { cycleStartDay: cfg.billingCycleStartDay })
-      : undefined;
-    const m = status.lampStates({ summary, status: st, cfg, live, pausedUntil: pausedUntil(), hook, problem: limitProblem(unreadable), overrides, chatAt: cfg.importHistory && chatNow ? chatNow.at : 0 });
+    const overridesFor = (/** @type {string} */ id) => readOverrides(lifecycle.hookPaths(copilotHome()).state, id, { cycleStartDay: cfg.billingCycleStartDay });
+    const overrides = cfg.hardStopEnabled ? overridesFor(sid) : undefined;
+    const m = status.lampStates({ summary, status: st, cfg, live, pausedUntil: pausedUntil(), hook, problem: limitProblem(unreadable), overrides, overridesFor: cfg.hardStopEnabled ? overridesFor : undefined, chatAt: cfg.importHistory && chatNow ? chatNow.at : 0 });
     setLamp(lamps.budget, m.budget);
     setLamp(lamps.effort, m.effort);
     setLamp(lamps.stop, m.stop);

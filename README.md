@@ -139,7 +139,7 @@ ends after 5 minutes instead. To get the rest, install PowerShell 7 and then the
 
 1. Reload or close every VS Code window. A window still on 0.5.0 keeps writing its old limits.
 2. **Update the hook** with **Copilot Meter: Install / update Copilot CLI hook**. The current hook is
-   version 5. Until you update it, the old hook keeps its old behaviour and may still show system
+   version 6. Until you update it, the old hook keeps its old behaviour and may still show system
    notifications. The extension offers the update when hard stops are on, and also with hard stops off
    while `hookSystemAlerts` is off. Your settings are kept.
 3. Check your limits. The budget and the hard stops are now set in dollars; the old credit values are

@@ -227,16 +227,6 @@ test('2.8: the extension and the command line agree on the forecast', () => {
 
 // The hook still projects over calendar days (its summary()), so this fails until the hook uses the
 // working-day estimator of forecast().
-test('2.8: the Node hook agrees on the forecast', { todo: 'the hook has its own calendar-day projection' }, () => {
-  const now = at(2026, 12, 7, 9); // Monday
-  const p = hook.periods(now, 1);
-  const u = { ...p, month: 361.9, day: 0, dayCalls: 0 };
-  const cfg = { monthlyBudget: 1900, workdays: 21, hardStop: false };
-  const text = hook.Hook.prototype.summary.call(/** @type {any} */ ({ cfg, usd: () => '', sessionId: '' }), /** @type {any} */ (u));
-  const expected = computeStatus({ monthCredits: 361.9, dayCredits: 0 }, BUDGET, now).forecastCredits;
-  assert.equal(Number((/^Forecast: ~([\d,]+)/m.exec(text) || [])[1]?.replace(/,/g, '')), Math.round(expected));
-});
-
 // ---------------------------------------------------------------- daily budget (QA-15)
 
 test('QA-15: the daily budget is unrounded and thresholds use the real value', () => {

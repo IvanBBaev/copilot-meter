@@ -7,7 +7,8 @@ const assert = require('node:assert/strict');
 const Module = require('module');
 const fs = require('fs');
 const path = require('path');
-const { ROOT, tempDir } = require('./helpers');
+const { ROOT, sqlite, tempDir } = require('./helpers');
+const { acquireLock, releaseLock } = require('../owner-lock');
 
 const home = tempDir();
 const storage = path.join(home, 'storage');
@@ -199,6 +200,21 @@ test('extension wiring', async (t) => {
     await setSettings({ hardStopEnabled: false });
   });
 
+  await t.test('2.7: another live session is checked against the session limit with its own permission', async () => {
+    const st = lifecycle.hookPaths(home).state;
+    const live = (/** @type {string} */ id, /** @type {number} */ credits) => ({ ...summary().lastSession, id, credits, lastAt: new Date().toISOString() });
+    nextSummary = summary({ lastSession: live('sess-new', 1), liveSessions: [live('sess-new', 1), live('sess-big', 500)] });
+    await setSettings({ hardStopEnabled: true, hardStopDailyCredits: undefined, hardStopSessionUsd: 2 });
+    await commands['copilotMeter.refresh']();
+    assert.equal(lamp('stop').color.id, 'charts.red');
+    fs.writeFileSync(path.join(st, 'allow-session-sess-big'), '900\n');
+    await commands['copilotMeter.refresh']();
+    assert.equal(lamp('stop').color.id, 'charts.yellow');
+    fs.rmSync(path.join(st, 'allow-session-sess-big'));
+    await setSettings({ hardStopEnabled: false, hardStopSessionUsd: undefined });
+    nextSummary = summary();
+  });
+
   await t.test('Bug B: the hover warns at warnContextTokens', async () => {
     nextSummary = summary({ lastSession: { ...summary().lastSession, contextTokens: 250000 } });
     await setSettings({ warnContextTokens: 200000 });
@@ -257,6 +273,20 @@ test('extension wiring', async (t) => {
     await setSettings({ importHistory: true });
     await commands['copilotMeter.refresh']();
     assert.equal(summaryHistory.at(-1), historyDb);
+  });
+
+  await t.test('a window that did not rebuild the history reads its statistics', async () => {
+    const historyDb = path.join(storage, 'history.db');
+    const lock = path.join(storage, 'history.lock');
+    await setSettings({ importHistory: false });
+    assert.equal(acquireLock(lock, { pid: process.ppid, staleMs: 60000 }), true, 'another window owns the rebuild');
+    await setSettings({ importHistory: true });
+    sqlite(historyDb, `CREATE TABLE meta (key TEXT, value TEXT); INSERT INTO meta VALUES ('stats', '${JSON.stringify({ cliCalls: 5, cliSessions: 1, vscodeRequests: 0, vscodeSessions: 0, skipped: 0, builtAt: '' })}');`);
+    await commands['copilotMeter.showDetails']();
+    assert.match(panel.html, /History: 5 older/);
+    panel.dispose();
+    fs.rmSync(historyDb);
+    releaseLock(lock, process.ppid);
   });
 
   await t.test('2.9: a dbPath change is picked up at once', async () => {

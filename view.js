@@ -12,7 +12,7 @@ const path = require('path');
 const { num, int, dec1, usd, tokens, duration, escapeHtml, localTime } = require('./format');
 const { insights, billingCycle, PERIOD_LABELS } = require('./usage');
 const { rowsWithChat } = require('./chat-budget');
-const { isLive } = require('./status');
+const { isLive, liveSessions } = require('./status');
 const { SETTINGS } = require('./settings');
 
 /** @typedef {import('./status').HookView} HookView */
@@ -484,14 +484,14 @@ function spendCharts(m) {
       const pace = budget * ((i + 1) / n);
       return { ...p, tip: i > lastIdx ? `${p.label}: even pace ${money(pace)}` : `${p.label}: ${money(run)} so far (${money(p.value)} that day) · even pace ${money(pace)}` };
     });
-    const forecast = num(st.forecastCredits);
+    const forecast = st.forecastInsufficientData ? 0 : num(st.forecastCredits);
     const month = num(summary.monthCredits);
     const ahead = month - budget * ((lastIdx + 1) / n);
     parts.push(`<figure><figcaption>This billing month against the budget</figcaption>
       ${legend([['cum', 'Spent so far'], ['fc', 'Forecast'], ['pace', 'Even pace to the budget'], ['ref', 'Budget']])}
       ${cumulativeChart({
     id: 'ch-cum', title: 'This billing month against the budget',
-    desc: `${money(month)} spent by ${points[lastIdx].label}, ${money(Math.abs(ahead))} ${ahead > 0 ? 'ahead of' : 'behind'} the even pace; forecast ${money(forecast)} at the end of the cycle against a budget of ${money(budget)}.`,
+    desc: `${money(month)} spent by ${points[lastIdx].label}, ${money(Math.abs(ahead))} ${ahead > 0 ? 'ahead of' : 'behind'} the even pace; ${forecast > 0 ? `forecast ${money(forecast)} at the end of the cycle against` : 'not enough data for a forecast yet;'} a budget of ${money(budget)}.`,
     points: cumPoints, todayIdx: lastIdx, budget, forecast, price, fmt, money,
   })}
       ${asTable('tbl-cum', ['Day', '#Spent that day', '#Spent so far', '#Even pace'], cumPoints.slice(0, lastIdx + 1).map((p, i) => {
@@ -521,6 +521,8 @@ function liveHtml(m) {
     l.cwd ? e(path.basename(String(l.cwd))) : '',
     `last call ${e(localTime(l.lastAt))}`,
   ].filter(Boolean);
+  const others = liveSessions(summary, true).slice(1);
+  if (others.length) facts.push(`${int(others.length)} more live session${others.length === 1 ? '' : 's'}, ${e(usd(others.reduce((a, o) => a + num(o.credits), 0), cfg))}`);
   return `<section class="live" aria-labelledby="h-live"><h2 id="h-live"><span class="pulse" aria-hidden="true">●</span> Live Copilot CLI session</h2>
     <div class="liverow"><span class="amount">${e(usd(l.credits, cfg))}</span><span>${facts.join(' · ')}</span></div>
     ${what ? `<div class="muted">${what}</div>` : ''}</section>`;
@@ -539,7 +541,8 @@ function budgetHtml(m) {
   const now = new Date(m.now ?? Date.now());
   const budget = num(cfg.monthlyBudget);
   const month = num(summary.monthCredits);
-  const forecast = num(status.forecastCredits);
+  // Too few working days so far: no forecast instead of a wrong one.
+  const forecast = status.forecastInsufficientData ? 0 : num(status.forecastCredits);
   const dayBudget = num(status.dayBudget);
   const cycle = billingCycle(num(cfg.billingCycleStartDay) || 1, now);
   const daysLeft = Math.max(1, Math.ceil((cycle.end.getTime() - now.getTime()) / 86400000));
@@ -548,13 +551,13 @@ function budgetHtml(m) {
   const fill = Math.min(100, Math.max(0, pct));
   const fpos = budget > 0 ? Math.min(100, (forecast / budget) * 100) : 0;
   const ends = dayLabel(dayKey(new Date(cycle.end.getTime() - 1)));
-  const meterText = `${usd(month, cfg)} of ${usd(budget, cfg)} this billing month (${int(pct)}%) · forecast ${usd(forecast, cfg)} by ${ends}`;
+  const meterText = `${usd(month, cfg)} of ${usd(budget, cfg)} this billing month (${int(pct)}%) · ${forecast > 0 ? `forecast ${usd(forecast, cfg)} by ${ends}` : 'not enough data for a forecast yet'}`;
   const meter = `<div class="meter"><svg width="100%" height="16" role="img" aria-label="${e(meterText)}">
       <rect class="m-track" x="0" y="4" width="100%" height="8" rx="4"/>
       ${fill > 0 ? `<rect class="m-fill${over ? ' over' : ''}" x="0" y="4" width="${f1(fill)}%" height="8" rx="4"/>` : ''}
       ${forecast > 0 ? `<line class="m-fc" x1="${f1(fpos)}%" x2="${f1(fpos)}%" y1="0" y2="16"/>` : ''}</svg>
     <div class="meter-l"><span><strong>${$(month)}</strong> of ${$(budget)} this billing month (${int(pct)}%)${over ? ' <span class="flag bad">over budget</span>' : ''}</span>
-      <span class="muted">┊ forecast ${$(forecast)} by ${e(ends)}</span></div></div>`;
+      <span class="muted">${forecast > 0 ? `┊ forecast ${$(forecast)} by ${e(ends)}` : 'not enough data for a forecast yet'}</span></div></div>`;
   /** @param {string} key */
   const chatPart = (key) => {
     const c = num(/** @type {Record<string, any>} */ (summary)[key]);
@@ -569,7 +572,9 @@ function budgetHtml(m) {
       ? tile('Over budget', $(status.overBudgetCredits), 'above your monthly budget', 'bad')
       : tile('Remaining', $(budget - month), `${int(budget - month)} credits left · ${int(daysLeft)} days to go`),
     tile('Per day left', over ? '—' : $((budget - month) / daysLeft), over ? 'the budget is used up' : `to stay within the budget until ${e(ends)}`),
-    tile('Forecast', $(forecast), 'month end at the current pace', forecast > budget ? 'warn' : ''),
+    forecast > 0
+      ? tile('Forecast', $(forecast), `month end, range ${$(status.forecastLowCredits)} to ${$(status.forecastHighCredits)}`, forecast > budget ? 'warn' : '')
+      : tile('Forecast', '—', 'not enough data yet'),
     tile('Last hour', $(summary.hourCredits), 'burn rate per hour'),
   ].join('');
   return `<section class="budget" aria-label="Budget">${meter}<div class="tiles">${tiles}</div></section>`;
@@ -618,7 +623,7 @@ function dataHtml(m) {
   const calls = num(t.calls);
   const sessions = num(t.sessions);
   const cacheHit = num(t.inputTokens) > 0 ? (num(t.cacheReadTokens) / num(t.inputTokens)) * 100 : 0;
-  const activeHours = num(t.totalDurationMs) / 3600000;
+  const activeHours = num(t.busyMs) / 3600000;
   const refsBy = Object.fromEntries(d.refs.map((r) => [String(r.refType), num(r.count)]));
   const filesBy = Object.fromEntries(d.files.map((r) => [String(r.tool), num(r.files)]));
 
@@ -653,7 +658,7 @@ function dataHtml(m) {
       tile('Avg context', tokens(t.avgContext), `p50 ${tokens(d.percentiles.contextP50)} · p95 ${tokens(d.percentiles.contextP95)} · max ${tokens(t.maxContext)}`, num(t.avgContext) >= 150000 ? 'warn' : ''),
     ].join('');
     const moreTiles = [
-      tile('Cost per active hour', activeHours > 0 ? $(total / activeHours) : '—', `${dec1(activeHours)} h of model time`),
+      tile('Cost per active hour', activeHours > 0 ? $(total / activeHours) : '—', `${dec1(activeHours)} h with a model call running`),
       tile('Tokens in / out', `${tokens(t.inputTokens)} / ${tokens(t.outputTokens)}`, `${tokens(t.reasoningTokens)} reasoning · ${tokens(t.cacheWriteTokens)} cache write`),
       tile('Latency', duration(t.avgDurationMs), `p50 ${duration(d.percentiles.durationP50)} · p95 ${duration(d.percentiles.durationP95)}`),
       tile('Time to first token', duration(t.avgTtftMs), `p95 ${duration(d.percentiles.ttftP95)}`),

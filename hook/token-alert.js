@@ -54,7 +54,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = 5;
+const HOOK_VERSION = 6;
 
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
@@ -1743,11 +1743,9 @@ class Hook {
     const { cfg } = this;
     const dayBudget = round0(cfg.monthlyBudget / cfg.workdays);
     const pct = (/** @type {number} */ a, /** @type {number} */ b) => (b > 0 ? round0((a * 100) / b) : 0);
-    const proj = round0((u.month / u.dayOfCycle) * u.daysInMonth);
     const lines = [
       `Today:   ${num(u.day)} credits (${this.usd(u.day)}) — ${pct(u.day, dayBudget)}% of daily budget ${dayBudget}, ${num(u.dayCalls)} calls`,
       `Month:   ${num(u.month)} / ${num(cfg.monthlyBudget)} credits (${this.usd(u.month)}) — ${pct(u.month, cfg.monthlyBudget)}%`,
-      `Forecast: ~${num(proj)} credits (${this.usd(proj)}) by month end`,
     ];
     if (this.sessionId && !this.chat) lines.push(`Session: ${num(u.sess)} credits (${this.usd(u.sess)}), ${u.sessCalls} calls, effort ${u.effort}`);
     if (cfg.hardStop) {

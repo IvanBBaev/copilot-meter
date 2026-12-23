@@ -46,7 +46,7 @@
 
 set -u
 
-HOOK_VERSION=5
+HOOK_VERSION=6
 
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
@@ -1242,17 +1242,11 @@ day_budget=$(awk -v m="$MONTHLY_BUDGET" -v w="$WORKDAYS" 'BEGIN { printf "%.0f",
 month_pct=$(pct "$month_cr" "$MONTHLY_BUDGET")
 day_pct=$(pct "$day_cr" "$day_budget")
 
-# Linear projection of this billing month's spend to its end.
-dom=$(( dom - shift_days ))
-(( dom < 1 )) && dom=$(( dom + dim ))
-proj_cr=$(awk -v m="$month_cr" -v d="$dom" -v n="$dim" 'BEGIN { printf "%.0f", m / d * n }')
-
 summary() {
   printf 'Today:   %s credits (%s) — %s%% of daily budget %s, %s calls\n' \
     "$(num "$day_cr")" "$(usd "$day_cr")" "$day_pct" "$day_budget" "$(num "$day_calls")"
   printf 'Month:   %s / %s credits (%s) — %s%%\n' \
     "$(num "$month_cr")" "$(num "$MONTHLY_BUDGET")" "$(usd "$month_cr")" "$month_pct"
-  printf 'Forecast: ~%s credits (%s) by month end\n' "$(num "$proj_cr")" "$(usd "$proj_cr")"
   if [ -n "$session_id" ] && [ "$chat" = 0 ]; then
     printf 'Session: %s credits (%s), %s calls, effort %s\n' \
       "$(num "$sess_cr")" "$(usd "$sess_cr")" "$sess_calls" "$effort"

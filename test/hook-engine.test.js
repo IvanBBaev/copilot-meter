@@ -186,7 +186,7 @@ test('report prints the summary, including hard-stop settings and a pause', () =
   const r = h.run('report');
   assert.equal(r.status, 0);
   assert.match(r.stdout, /^Today:   5 credits \(\$0\.05\) — 6% of daily budget 90, 1 calls$/m);
-  assert.match(r.stdout, /^Forecast: ~\d+ credits/m);
+  assert.doesNotMatch(r.stdout, /Forecast/, 'only the extension and the command line forecast');
   assert.match(r.stdout, /^Hard stops: paused until \d\d:\d\d$/m);
 });
 

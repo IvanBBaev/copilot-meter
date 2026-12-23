@@ -54,6 +54,8 @@ test('4.6: messages are signed with the product name and give amounts in dollars
   const st = { dayBudget: 1900 / 21, forecastCredits: 3100 };
   const m = alerts.budgetMessage({ kind: 'month', level: 75, dayLevel: 0 }, summary, st, cfg, NOW);
   assert.equal(m, 'Copilot Spend Guard: 75% of your monthly budget. $14.25 of $19.00 used, 10 days left. Forecast: $31.00. Today: $1.20.');
+  const early = alerts.budgetMessage({ kind: 'month', level: 75, dayLevel: 0 }, summary, { ...st, forecastInsufficientData: true }, cfg, NOW);
+  assert.match(early, /10 days left\. Today: \$1\.20\.$/, 'no forecast from too few days');
   const d = alerts.budgetMessage({ kind: 'day', level: 100, dayLevel: 100 }, summary, st, cfg, NOW);
   assert.match(d, /^Copilot Spend Guard: 100% of today's budget\. \$1\.20 of \$0\.90 today; this month \$14\.25 of \$19\.00\.$/);
 });

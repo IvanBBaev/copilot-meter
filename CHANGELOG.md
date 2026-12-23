@@ -8,7 +8,7 @@ dates are those of the first commit.
 ## [Unreleased]
 
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
-Copilot CLI hook**. The hook is now version 5, and most changes to alerts and hard stops need it.
+Copilot CLI hook**. The hook is now version 6, and most changes to alerts and hard stops need it.
 
 ### Platforms and requirements
 
@@ -96,7 +96,9 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
   `~/.copilot/hooks/token-alert/` for sessions that are still open; delete the folder once they are closed.
 - The forecast uses the average per completed working day and follows the billing cycle. The hover shows it
   with a range, or "not enough data yet" until two working days are complete.
-- The lamps and the hover cover every live session, not only the latest one.
+- The lamps, the hover and the live panel cover every live session, not only the latest one.
+- **Cost per active hour** counts the time during which at least one call was running. Parallel calls were
+  added up before, which made it too low.
 - **Prompts** counts the prompts with a model call in the chosen period, so calls and cost per prompt cover
   the same time. "What drives the cost" gives the median number of calls per prompt, and the share of calls
   that found little in the prompt cache.

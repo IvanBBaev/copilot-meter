@@ -119,6 +119,9 @@ test('6.5: queryRange reports the previous billing cycle only', async () => {
   assert.equal(d.totals.calls, 2);
   assert.equal(d.totals.credits, 5);
   assert.equal(d.totals.prompts, 1);
+  // A prompt sent just before the period whose calls fall into it counts, as in the details view.
+  sqlite(db, `UPDATE turns SET timestamp = '${new Date(2026, 9, 31, 23, 59).toISOString()}' WHERE session_id = 's-nov'`);
+  assert.equal((await ex.queryRange(db, '', ex.cycleRange('previous', 1, NOW), 15)).totals.prompts, 1);
   assert.deepEqual(d.byModel.map((r) => [r.model, r.credits]), [['m1', 5]]);
   assert.deepEqual(d.byRepo.map((r) => r.repo), ['org/a']);
   assert.equal(d.topSessions[0].summary, 'Nov work');

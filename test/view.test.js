@@ -177,6 +177,21 @@ test('4.3: live session, budget, period, insights, charts, breakdowns, then sett
   assert.ok(html.indexOf('Time to first token') > html.indexOf('id="more-metrics"'));
 });
 
+test('2.7: the live panel counts the other live sessions', () => {
+  const s = { ...liveSummary, liveSessions: [liveSummary.lastSession, { ...liveSummary.lastSession, id: 's2', credits: 158 }, { ...liveSummary.lastSession, id: 's3', credits: 42 }] };
+  assert.match(markup(view.detailsHtml(/** @type {any} */ (model({ summary: s, details: plainDetails() })), 'n')), /2 more live sessions, \$2(\.00)?/);
+});
+
+test('DATA-2, DATA-4: no forecast from too few days; active hours count parallel calls once', () => {
+  const d = plainDetails();
+  Object.assign(d.totals, { credits: 200, busyMs: 3600000, totalDurationMs: 4 * 3600000 });
+  const m = model({ details: d });
+  const html = markup(view.detailsHtml(/** @type {any} */ ({ ...m, status: { ...m.status, forecastInsufficientData: true, forecastCredits: 99900 } }), 'n'));
+  assert.match(html, /not enough data for a forecast yet/);
+  assert.doesNotMatch(html, /\$999/);
+  assert.match(html, /Cost per active hour[^]{0,80}\$2(\.00)?</);
+});
+
 test('4.3: no live panel without a recent call; hidePrompts hides the live summary', () => {
   const old = { ...liveSummary, lastSession: { ...liveSummary.lastSession, lastAt: new Date(NOW - 3600000).toISOString() } };
   assert.doesNotMatch(view.detailsHtml(/** @type {any} */ (model({ summary: old, details: plainDetails() })), 'n'), /Live Copilot CLI session/);
