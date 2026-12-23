@@ -501,6 +501,29 @@ test('large journal splices retain every entry and later edits', async (t) => {
   assert.equal(state.requests[count].requestId, 'last');
 });
 
+test('malformed archived CLI charges cannot change spend or premium requests', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'billing');
+  fs.mkdirSync(dir, { recursive: true });
+  const samples = [
+    ['1500000000', '0.5'], [0, 0], ['3000000000bad', -1], [true, '10bad'],
+    [[2000000000], true], [-1000000000, [4]], [0.5, 'unknown'], [null, 1],
+  ];
+  const events = samples.map(([totalNanoAiu, cost]) => JSON.stringify({
+    type: 'session.usage_record', timestamp: new Date().toISOString(),
+    data: { usage: { initiator: 'user', model: 'sample', cost, inputTokens: 10, copilotUsage: { totalNanoAiu } } },
+  }));
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.join('\n'));
+  await f.rebuild();
+  f.createStore();
+  const { totals, byModel } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.calls, samples.length);
+  assert.equal(totals.inputTokens, 10 * samples.length);
+  assert.equal(totals.credits, 1.5);
+  assert.equal(totals.premiumRequests, 1.5);
+  assert.equal(byModel[0].multiplier, 0.5);
+});
+
 test('invalid archived CLI measurements do not skew totals or discard recorded spend', async (t) => {
   const f = fixture(t);
   const dir = path.join(path.dirname(f.outPath), 'session-state', 'sample');

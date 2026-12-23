@@ -121,13 +121,13 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             session_id: id,
             turn_index: turn < 0 ? null : turn,
             model: u.model,
-            input_tokens: tokenCount(u.inputTokens),
-            output_tokens: tokenCount(u.outputTokens),
-            cache_read_tokens: tokenCount(u.cacheReadTokens),
-            cache_write_tokens: tokenCount(u.cacheWriteTokens),
-            reasoning_tokens: tokenCount(u.reasoningTokens),
-            total_nano_aiu: cu.totalNanoAiu,
-            request_multiplier: u.cost,
+            input_tokens: wholeMeasurement(u.inputTokens),
+            output_tokens: wholeMeasurement(u.outputTokens),
+            cache_read_tokens: wholeMeasurement(u.cacheReadTokens),
+            cache_write_tokens: wholeMeasurement(u.cacheWriteTokens),
+            reasoning_tokens: wholeMeasurement(u.reasoningTokens),
+            total_nano_aiu: wholeMeasurement(cu.totalNanoAiu),
+            request_multiplier: measurement(u.cost),
             duration_ms: measurement(u.duration),
             time_to_first_token_ms: measurement(u.timeToFirstTokenMs),
             initiator: u.initiator,
@@ -219,7 +219,7 @@ function measurement(value) {
 }
 
 /** @param {unknown} value */
-function tokenCount(value) {
+function wholeMeasurement(value) {
   const count = measurement(value);
   return Number.isSafeInteger(count) ? count : null;
 }
@@ -273,8 +273,8 @@ async function importVscodeChat(vscodeUserDir, out) {
     const seen = sessions.get(sessionId) ?? new Map();
     for (const r of reqs) {
       const m = r?.result?.metadata || {};
-      const promptTokens = tokenCount(m.promptTokens);
-      const outputTokens = tokenCount(m.outputTokens);
+      const promptTokens = wholeMeasurement(m.promptTokens);
+      const outputTokens = wholeMeasurement(m.outputTokens);
       if (promptTokens === null && outputTokens === null) continue;
       // Without a stable request id even identical token counts can be separate calls.
       const id = typeof r.requestId === 'string' && r.requestId.length > 0 ? r.requestId : null;
