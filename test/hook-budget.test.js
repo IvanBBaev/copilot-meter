@@ -198,3 +198,24 @@ test('zero-padded billing days use decimal calendar dates', options, (t) => {
   const marker = fs.readdirSync(path.join(root, 'state')).find((file) => file.startsWith('month-'));
   assert.match(marker ?? '', /-10$/);
 });
+
+test('a clock rollback invalidates a future cached approval', options, (t) => {
+  const hook = fixture(t, 500000000, '1', '1');
+  assert.equal(hook.checkStop('SESSION'), '');
+  const cache = path.join(path.dirname(hook.log), 'hard-sample');
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  fs.writeFileSync(cache, fs.readFileSync(cache, 'utf8').replace(/^\d+/, String(future)));
+  execFileSync('sqlite3', [hook.dbPath, 'UPDATE assistant_usage_events SET total_nano_aiu = 1000000000']);
+  assert.equal(JSON.parse(hook.checkStop('SESSION')).permissionDecision, 'deny');
+  // A fresh user denial still holds when another call immediately asks to continue.
+  assert.equal(JSON.parse(hook.checkStop('SESSION', true)).permissionDecision, 'deny');
+});
+
+test('a future throttle marker cannot silence new budget warnings', options, (t) => {
+  const hook = fixture(t, 500000000, '1', '1');
+  const state = path.dirname(hook.log);
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, 'last-check'), String(Math.floor(Date.now() / 1000) + 3600));
+  hook.run('postToolUse');
+  assert.match(fs.readFileSync(hook.log, 'utf8'), /month 50% reached/);
+});

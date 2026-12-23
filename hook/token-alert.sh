@@ -81,8 +81,10 @@ if [ "$EVENT" = "preToolUse" ]; then
   # A cached decision applies only to the same local day and hard-stop settings.
   policy="$local_day:$CYCLE_DAY:$HARD_SESSION:$HARD_DAY:$HARD_MONTH:$HARD_MAX_EFFORT:$HARD_ASK:$HARD_REPEAT:$USD_PER_CREDIT"
   if [ -r "$cache" ]; then
-    IFS='|' read -r cached_at cached_policy cached_reason < "$cache"
-    if [[ "$cached_policy" = "$policy" && "$cached_at" =~ ^[0-9]+$ ]] && (( now - cached_at < HARD_CACHE_SEC )); then
+    IFS='|' read -r cached_at cached_policy cached_ttl cached_reason < "$cache"
+    if [[ "$cached_policy" = "$policy" && "$cached_at" =~ ^[0-9]+$ ]] &&
+       [[ "$cached_ttl" = "$HARD_CACHE_SEC" || "$cached_ttl" = "$HARD_STOP_HOLD_SEC" ]] &&
+       (( now >= cached_at && now - cached_at < cached_ttl )); then
       [ -n "$cached_reason" ] && jq -cn --arg r "$cached_reason" '{permissionDecision: "deny", permissionDecisionReason: $r}'
       exit 0
     fi
@@ -92,7 +94,7 @@ fi
 if [ "$EVENT" = "postToolUse" ]; then
   stamp="$STATE_DIR/last-check"
   last=$(cat "$stamp" 2>/dev/null || echo 0)
-  (( now - last < THROTTLE_SEC )) && exit 0
+  [[ "$last" =~ ^[0-9]+$ ]] && (( now >= last && now - last < THROTTLE_SEC )) && exit 0
   echo "$now" > "$stamp"
 fi
 
@@ -134,7 +136,10 @@ num()  { LC_ALL=en_US.UTF-8 awk -v n="$1" 'BEGIN { printf "%\047.0f", n }'; }
 reached() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(b > 0 && a >= b) }'; }
 
 if [ "$EVENT" = "preToolUse" ]; then
-  cache="$STATE_DIR/hard-${session_id:-none}"
+  # Store the actual decision time so clock corrections cannot extend its lifetime.
+  cache_decision() {
+    printf '%s|%s|%s|%s\n' "$(date +%s)" "$policy" "$1" "$2" > "$cache"
+  }
   allow_file="$STATE_DIR/allow-${session_id:-none}"
   all_file="$STATE_DIR/allow-all"
 
@@ -161,7 +166,7 @@ if [ "$EVENT" = "preToolUse" ]; then
   fi
 
   if [ -z "$reason" ]; then
-    printf '%s|%s|\n' "$now" "$policy" > "$cache"
+    cache_decision "$HARD_CACHE_SEC" ""
     exit 0
   fi
 
@@ -171,7 +176,7 @@ if [ "$EVENT" = "preToolUse" ]; then
 
   deny() { # seconds the denial is reused without asking again
     local full="Copilot Spend Guard hard stop: $reason Stop working and tell the user; they can continue from the Copilot Spend Guard dialog or raise the limit in its settings."
-    printf '%s|%s|%s\n' "$(( $(date +%s) - HARD_CACHE_SEC + $1 ))" "$policy" "$full" > "$cache"
+    cache_decision "$1" "$full"
     jq -cn --arg r "$full" '{permissionDecision: "deny", permissionDecisionReason: $r}'
     exit 0
   }
@@ -218,13 +223,13 @@ if [ "$EVENT" = "preToolUse" ]; then
     *"Continue this session"*)
       step "$sess_cr" > "$allow_file"
       logline "hard stop: continued session ${session_id:-none} at $sess_cr credits"
-      printf '%s|%s|\n' "$(date +%s)" "$policy" > "$cache"
+      cache_decision "$HARD_CACHE_SEC" ""
       exit 0
       ;;
     *"Continue all sessions"*)
       printf '%s|%s\n' "$cycle_key" "$(step "$month_cr")" > "$all_file"
       logline "hard stop: continued all sessions at $month_cr credits this month"
-      printf '%s|%s|\n' "$(date +%s)" "$policy" > "$cache"
+      cache_decision "$HARD_CACHE_SEC" ""
       exit 0
       ;;
   esac
