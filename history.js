@@ -289,18 +289,6 @@ async function importVscodeChat(vscodeUserDir, out) {
       if (promptTokens === null && outputTokens === null) continue;
       // Without a stable request id even identical token counts can be separate calls.
       const id = typeof r.requestId === 'string' && r.requestId.length > 0 ? r.requestId : null;
-      const previous = id && seen.get(id);
-      if (previous) {
-        // Fill missing measurements without overwriting journal values, including zero.
-        previous.prompt_tokens ??= promptTokens;
-        previous.output_tokens ??= outputTokens;
-        // Only a missing time can be filled. A future journal time is deliberately
-        // stored as null and must stay out of dated reports until a later rebuild.
-        if (previous.created_at === undefined && r.timestamp != null) {
-          previous.created_at = eventTimestamp(r.timestamp);
-        }
-        continue;
-      }
       const details = r?.result?.details || null;
       const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
       const row = {
@@ -318,6 +306,28 @@ async function importVscodeChat(vscodeUserDir, out) {
         workspace,
         title: state.customTitle || null,
       };
+      const previous = id && seen.get(id);
+      if (previous) {
+        // Fill missing measurements without overwriting journal values, including zero.
+        previous.prompt_tokens ??= promptTokens;
+        previous.output_tokens ??= outputTokens;
+        previous.model ??= row.model;
+        // Do not attribute timing or pricing to a retry on another model.
+        if (previous.model === row.model) {
+          previous.elapsed_ms ??= row.elapsed_ms;
+          previous.tool_rounds ??= row.tool_rounds;
+          if (previous.details == null) {
+            previous.details = row.details;
+            previous.multiplier = row.multiplier;
+          }
+        }
+        // Only a missing time can be filled. A future journal time is deliberately
+        // stored as null and must stay out of dated reports until a later rebuild.
+        if (previous.created_at === undefined && r.timestamp != null) {
+          previous.created_at = row.created_at;
+        }
+        continue;
+      }
       rows.push(row);
       if (id) seen.set(id, row);
       sessions.set(sessionId, seen);

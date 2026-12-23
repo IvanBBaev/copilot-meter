@@ -702,3 +702,31 @@ test('cache hit measurements use matched calls while preserving independent toke
   assert.equal(totals.cacheMeasuredInput, 150);
   assert.equal(totals.cacheMeasuredReads, 30);
 });
+
+test('partial chat journals retain snapshot metrics without replacing zero values', async (t) => {
+  const f = fixture(t);
+  const snapshot = { sessionId: 'one', requests: ['a', 'b', 'c'].map(requestId => ({
+    requestId, result: { details: 'Sample • 0.25x', timings: { totalElapsed: 50 },
+      metadata: { promptTokens: 10, resolvedModel: 'sample', toolCallRounds: [{}] } },
+  })) };
+  const journal = { sessionId: 'one', requests: [
+    { requestId: 'a', result: { metadata: { outputTokens: 7 } } },
+    { requestId: 'b', result: { details: 'Other • 0x', timings: { totalElapsed: 0 },
+      metadata: { outputTokens: 4, resolvedModel: 'other', toolCallRounds: [] } } },
+    { requestId: 'c', result: { metadata: { outputTokens: 2, resolvedModel: 'retry', toolCallRounds: [] } } },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  assert.equal((await f.rebuild()).vscodeRequests, 3);
+  f.createStore();
+  const { totals } = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
+  assert.equal(totals.premiumRequests, 0.25);
+  assert.equal(totals.avgElapsedMs, 25);
+  assert.equal(totals.toolRounds, 1);
+  const rows = await runQuery(f.outPath, 'SELECT model, details, multiplier FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows, [
+    { model: 'sample', details: 'Sample • 0.25x', multiplier: 0.25 },
+    { model: 'other', details: 'Other • 0x', multiplier: 0 },
+    { model: 'retry', details: null, multiplier: null },
+  ]);
+});
