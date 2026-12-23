@@ -158,11 +158,22 @@ function activate(context) {
   let timer;
   /** @type {vscode.WebviewPanel | undefined} */
   let panel;
+  /** Set by dispose(): work that was still running then must not touch anything any more. */
+  let disposed = false;
+  /** The panel has a document that can be updated by message. */
+  let panelLoaded = false;
+  /** Every request to render counts up; only the latest one is shown. */
+  let renders = 0;
+  /** @type {Promise<void> | null} */
+  let rendering = null;
+  /** While several settings are written: their change events are answered once, at the end. */
+  let writingSettings = false;
   /** The panel's document was just (re)assigned; its first 'ready' needs no second render. */
   let panelFresh = false;
   /** @type {Period} */
   let panelPeriod = cfg.defaultDetailsPeriod;
-  let refreshing = false;
+  /** @type {Promise<void> | null} */
+  let refreshing = null;
   /** A refresh was asked for while one was running (for example by a settings change). */
   let refreshAgain = false;
   /** What the item showed after the last successful refresh, kept on screen when a refresh fails. */
@@ -238,6 +249,7 @@ function activate(context) {
 
   /** @param {string} what @param {unknown} [err] */
   function logError(what, err) {
+    if (disposed) return;
     log.error(err === undefined ? what : `${what}: ${errText(err)}`);
   }
 
@@ -315,7 +327,7 @@ function activate(context) {
     try {
       const read = await readChatNow({ vscodeUserDir, ledgerPath: chatLedger, dbPath, historyPath, cycleStartDay: billingCycleStartDay });
       // The settings changed meanwhile: these figures are for the old ones.
-      if (!cfg.importHistory || cfg.dbPath !== dbPath || cfg.billingCycleStartDay !== billingCycleStartDay) return;
+      if (disposed || !cfg.importHistory || cfg.dbPath !== dbPath || cfg.billingCycleStartDay !== billingCycleStartDay) return;
       chatNow = read;
       lastChatError = '';
       unreadReads = read.unread ? unreadReads + 1 : 0;
@@ -494,7 +506,29 @@ function activate(context) {
   /** @param {Record<string, any>} updates User settings to write. */
   async function writeSettings(updates) {
     const c = vscode.workspace.getConfiguration('copilotMeter');
-    for (const [k, v] of Object.entries(updates)) await c.update(k, v, vscode.ConfigurationTarget.Global);
+    /** @type {string[]} */
+    const failed = [];
+    // One change event per setting: act on the final values, not on every mix of old and new ones.
+    writingSettings = true;
+    try {
+      for (const [k, v] of Object.entries(updates)) {
+        try {
+          await c.update(k, v, vscode.ConfigurationTarget.Global);
+        } catch (err) {
+          failed.push(k);
+          logError(`Could not write the setting ${k}`, err);
+        }
+      }
+    } finally {
+      writingSettings = false;
+    }
+    if (!disposed) applySettings();
+    return failed;
+  }
+
+  /** @param {string[]} failed @param {string} what */
+  function reportUnwritten(failed, what) {
+    if (failed.length) vscode.window.showErrorMessage(`Copilot Spend Guard: some settings could not be ${what}: ${failed.join(', ')}. See the log for details.`);
   }
 
   async function setupCommand() {
@@ -503,7 +537,8 @@ function activate(context) {
     const problem = hookProblem();
     const result = await onboarding.runSetup(setupUi(), { cfg, hookFix: problem ? problem.fix : '' });
     if (!result) return;
-    await writeSettings(result.updates);
+    const failed = await writeSettings(result.updates);
+    if (failed.length) return reportUnwritten(failed, 'saved');
     if (result.installHook) await installHookCommand();
     vscode.window.showInformationMessage(`Copilot Spend Guard: ${result.summary}`);
   }
@@ -515,7 +550,7 @@ function activate(context) {
     }
     const text = await vscode.window.showInputBox({ ...onboarding.budgetInput(cfg, 'Copilot Spend Guard: monthly budget'), ignoreFocusOut: true });
     if (text === undefined) return;
-    await writeSettings({ monthlyBudgetUsd: onboarding.parseAmount(text) });
+    reportUnwritten(await writeSettings({ monthlyBudgetUsd: onboarding.parseAmount(text) }), 'saved');
   }
 
   /** @param {number} minutes 0 resumes. */
@@ -681,23 +716,31 @@ function activate(context) {
    * @param {boolean} [force]
    */
   async function rebuildHistory(force = false) {
-    if (rebuilding || !cfg.importHistory) return;
+    if (disposed || rebuilding || !cfg.importHistory) return;
     if (!force && !ownsHistory()) {
       await loadHistoryStats();
       return;
     }
     rebuilding = true;
+    const { dbPath } = cfg;
     try {
-      historyStats = await buildHistory({ dbPath: cfg.dbPath, copilotDir: path.dirname(cfg.dbPath), outPath: historyPath, vscodeUserDir });
-      historyError = '';
-      log.info(`History rebuilt: ${historyStats.cliCalls} older Copilot CLI calls, ${historyStats.vscodeRequests} Local chat requests, ${historyStats.skipped} skipped`);
+      const built = await buildHistory({ dbPath, copilotDir: path.dirname(dbPath), outPath: historyPath, vscodeUserDir });
+      if (!disposed && cfg.dbPath === dbPath) {
+        historyStats = built;
+        historyError = '';
+        log.info(`History rebuilt: ${built.cliCalls} older Copilot CLI calls, ${built.vscodeRequests} Local chat requests, ${built.skipped} skipped`);
+      }
     } catch (err) {
       // Only the first line: SQLite errors can quote the statement that failed.
-      historyError = errText(err).slice(0, 200);
+      if (cfg.dbPath === dbPath) historyError = errText(err).slice(0, 200);
       logError('History rebuild failed', err);
     } finally {
       rebuilding = false;
     }
+    if (disposed) return;
+    // The store changed meanwhile: what was built is for the old one. The user's request, or this
+    // window's turn, now goes to the new one.
+    if (cfg.dbPath !== dbPath && cfg.importHistory) return rebuildHistory(force);
     // Turned off while the rebuild ran: do not keep (or show) what it produced.
     if (!cfg.importHistory) dropHistory();
     await refresh();
@@ -788,20 +831,23 @@ function activate(context) {
     setLamp(lamps.live, m.live);
   }
 
-  async function refresh() {
-    if (refreshing) {
-      refreshAgain = true;
-      return;
+  /** Resolves when the figures shown are as new as this call, also when a refresh was running. */
+  function refresh() {
+    if (disposed) return Promise.resolve();
+    refreshAgain = true;
+    if (!refreshing) {
+      refreshing = (async () => {
+        try {
+          while (refreshAgain && !disposed) {
+            refreshAgain = false;
+            await refreshOnce();
+          }
+        } finally {
+          refreshing = null;
+        }
+      })();
     }
-    refreshing = true;
-    try {
-      do {
-        refreshAgain = false;
-        await refreshOnce();
-      } while (refreshAgain);
-    } finally {
-      refreshing = false;
-    }
+    return refreshing;
   }
 
   async function refreshOnce() {
@@ -814,6 +860,9 @@ function activate(context) {
       firstChatRead = readChat().finally(() => { firstChatRead = null; });
       firstChatRead.then(() => { if (chatNow) refresh(); });
     }
+    // A settings change asks for another refresh, so what was read for the old ones is dropped.
+    const source = cfg;
+    if (disposed) return;
     const hasStore = fs.existsSync(cfg.dbPath);
     if (!hasStore && !(cfg.importHistory && chatNow && chatNow.chatMonthCredits > 0)) {
       lastGood = null;
@@ -828,6 +877,7 @@ function activate(context) {
     try {
       const asOf = new Date();
       const cliSummary = hasStore ? await getSummary(cfg.dbPath, history(), queryOpts()) : { ...NO_CLI_USAGE };
+      if (disposed || cfg !== source) return;
       noteImported(cliSummary, asOf);
       const summary = withChatNow(cliSummary);
       const st = computeStatus(summary, toBudget(cfg));
@@ -848,6 +898,7 @@ function activate(context) {
 
       showAlerts(summary, st, live);
     } catch (err) {
+      if (disposed || cfg !== source) return;
       const message = status.explainError(err);
       if (errText(err) !== lastLoggedError) {
         lastLoggedError = errText(err);
@@ -941,37 +992,59 @@ function activate(context) {
   }
 
   /**
-   * Renders the panel: the whole document the first time (and after VS Code discarded a hidden
-   * one), afterwards only the changing parts by message, so scroll, focus and typing survive.
-   * @param {boolean} [full]
+   * Renders the panel: the whole document the first time, afterwards only the changing parts by
+   * message, so scroll, focus and typing survive. Requests made while one is running become one
+   * more render: what the user has already clicked past is neither read nor shown.
    */
-  async function renderSafe(full = false) {
+  function renderSafe() {
+    renders++;
+    if (!rendering) {
+      rendering = (async () => {
+        try {
+          let turn;
+          do {
+            turn = renders;
+            await renderOnce(turn);
+          } while (turn !== renders);
+        } finally {
+          rendering = null;
+        }
+      })();
+    }
+    return rendering;
+  }
+
+  /** @param {number} turn */
+  async function renderOnce(turn) {
     const p = panel;
     if (!p || !p.visible) return;
+    const current = () => panel === p && turn === renders;
+    /** @type {import('./view').ViewModel} */
+    let m;
     try {
-      const m = await viewModel();
-      if (panel !== p) return;
-      if (full) {
-        panelFresh = true;
-        p.webview.html = view.detailsHtml(m);
-      } else {
-        await p.webview.postMessage({ type: 'update', ...view.detailsParts(m) });
-      }
+      m = await viewModel();
     } catch (err) {
+      if (!current()) return;
       logError('Could not render the details view', err);
-      if (panel !== p) return;
-      const error = status.explainError(err);
-      try {
-        if (full) {
-          panelFresh = true;
-          p.webview.html = view.detailsHtml({ ...baseModel(), error });
-        } else {
-          await p.webview.postMessage({ type: 'error', data: view.errorData(error) });
-        }
-      } catch {
-        // Disposed meanwhile.
-      }
+      m = { ...baseModel(), error: status.explainError(err) };
     }
+    if (!current()) return;
+    try {
+      if (!panelLoaded) {
+        panelFresh = true;
+        setDocument(p, m);
+      } else if (m.error) await p.webview.postMessage({ type: 'error', data: view.errorData(m.error) });
+      else await p.webview.postMessage({ type: 'update', ...view.detailsParts(m) });
+    } catch (err) {
+      // Closed meanwhile, or the page could not be built.
+      if (panel === p) logError('Could not show the details view', err);
+    }
+  }
+
+  /** @param {vscode.WebviewPanel} p @param {import('./view').ViewModel} m */
+  function setDocument(p, m) {
+    p.webview.html = view.detailsHtml(m);
+    panelLoaded = true;
   }
 
   /** @param {any} msg */
@@ -1012,8 +1085,7 @@ function activate(context) {
           'Reset every Copilot Spend Guard setting to its default? This includes budgets, hard-stop limits and the session store path, and turns hard stops off.',
           { modal: true }, 'Reset all');
         if (ok !== 'Reset all') return;
-        const c = vscode.workspace.getConfiguration('copilotMeter');
-        for (const def of [...ALL_SETTINGS, ...LEGACY_SETTINGS]) await c.update(def.key, undefined, vscode.ConfigurationTarget.Global);
+        reportUnwritten(await writeSettings(Object.fromEntries([...ALL_SETTINGS, ...LEGACY_SETTINGS].map((def) => [def.key, undefined]))), 'reset');
         return;
       }
       case 'openSettings':
@@ -1043,11 +1115,55 @@ function activate(context) {
       localResourceRoots: [],
     });
     panel = p;
+    panelLoaded = false;
     p.onDidDispose(() => {
       if (panel === p) panel = undefined;
     });
     p.webview.onDidReceiveMessage((msg) => (panel === p ? onMessage(msg).catch((err) => logError('Details view action failed', err)) : undefined));
-    await renderSafe(true);
+    await renderSafe();
+  }
+
+  /** Reads the settings again and brings everything in line with them. */
+  function applySettings() {
+    const prev = cfg;
+    cfg = readConfig(copied());
+    noteCopied().catch((err) => logError('Could not record the copied settings', err));
+    if (cfg.defaultDetailsPeriod !== prev.defaultDetailsPeriod) panelPeriod = cfg.defaultDetailsPeriod;
+    const storeChanged = cfg.dbPath !== prev.dbPath;
+    // Values from another store, or from before the budget changed, must not come back on a failure.
+    lastGood = null;
+    lastUsage = null;
+    if (storeChanged) {
+      log.info(`Session store is now ${cfg.dbPath}`);
+      historyStats = null;
+      historyError = '';
+    }
+    // The month's chat cost belongs to the old billing month; the refresh below adds the new one.
+    if (cfg.billingCycleStartDay !== prev.billingCycleStartDay) chat = { ...chat, month: 0 };
+    // Chat no longer counts: the amounts in config.env would otherwise block until midnight (HS-9).
+    if (!cfg.importHistory && prev.importHistory) chat = { month: 0, day: 0, date: dateNumber(new Date()) };
+    syncHookConfig();
+    offeredFor = '';
+    schedule();
+    if (!cfg.importHistory) {
+      if (prev.importHistory) dropHistory();
+      refresh();
+    } else if (!prev.importHistory || storeChanged) {
+      // Import right away instead of at the next rebuild tick; rebuildHistory refreshes after.
+      refresh();
+      rebuildHistory();
+    } else {
+      refresh();
+    }
+    // The panel's document still holds what may no longer be shown, and VS Code brings a hidden panel
+    // back from it: replace it now, before anything is read. Its 'ready' asks for the data.
+    if (panel && (storeChanged || (cfg.hidePrompts && !prev.hidePrompts) || (!cfg.showVscodeChat && prev.showVscodeChat) || (!cfg.importHistory && prev.importHistory))) {
+      panelFresh = false;
+      setDocument(panel, { ...baseModel(), loading: true });
+    }
+    renderSafe();
+    // An open session panel follows hidePrompts and the price too.
+    if (prev.hidePrompts !== cfg.hidePrompts || prev.usdPerCredit !== cfg.usdPerCredit || storeChanged) showSession.update().catch((err) => logError('Could not update the session view', err));
   }
 
   function schedule() {
@@ -1063,6 +1179,9 @@ function activate(context) {
   }
 
   const showSession = createSessionCommand({ vscode, getConfig: () => cfg, getHistoryPath: history, logError });
+  // Parsing older sessions takes a second or two; keep it off the startup path.
+  // Only the window that wins the history lock rebuilds; the others read history.db.
+  const startTimer = setTimeout(() => rebuildHistory(), 5000);
   context.subscriptions.push(
     log,
     vscode.commands.registerCommand('copilotMeter.refresh', refresh),
@@ -1080,43 +1199,14 @@ function activate(context) {
     vscode.commands.registerCommand('copilotMeter.resumeHardStops', () => pauseHardStops(0)),
     vscode.commands.registerCommand('copilotMeter.export', () => exporter.exportCommand(vscode, { cfg, historyPath: history(), logError })),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (!e.affectsConfiguration('copilotMeter')) return;
-      const prev = cfg;
-      cfg = readConfig(copied());
-      noteCopied().catch((err) => logError('Could not record the copied settings', err));
-      if (cfg.defaultDetailsPeriod !== prev.defaultDetailsPeriod) panelPeriod = cfg.defaultDetailsPeriod;
-      const storeChanged = cfg.dbPath !== prev.dbPath;
-      // Values from another store, or from before the budget changed, must not come back on a failure.
-      lastGood = null;
-      lastUsage = null;
-      if (storeChanged) {
-        log.info(`Session store is now ${cfg.dbPath}`);
-        historyStats = null;
-        historyError = '';
-      }
-      // The month's chat cost belongs to the old billing month; the refresh below adds the new one.
-      if (cfg.billingCycleStartDay !== prev.billingCycleStartDay) chat = { ...chat, month: 0 };
-      // Chat no longer counts: the amounts in config.env would otherwise block until midnight (HS-9).
-      if (!cfg.importHistory && prev.importHistory) chat = { month: 0, day: 0, date: dateNumber(new Date()) };
-      syncHookConfig();
-      offeredFor = '';
-      schedule();
-      if (!cfg.importHistory) {
-        if (prev.importHistory) dropHistory();
-        refresh();
-      } else if (!prev.importHistory || storeChanged) {
-        // Import right away instead of at the next rebuild tick; rebuildHistory refreshes after.
-        refresh();
-        rebuildHistory();
-      } else {
-        refresh();
-      }
-      renderSafe();
-      // An open session panel follows hidePrompts and the price too.
-      if (prev.hidePrompts !== cfg.hidePrompts || prev.usdPerCredit !== cfg.usdPerCredit || storeChanged) showSession.update().catch((err) => logError('Could not update the session view', err));
+      if (e.affectsConfiguration('copilotMeter') && !writingSettings) applySettings();
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
     { dispose: () => {
+      disposed = true;
+      clearTimeout(startTimer);
+      if (panel) panel.dispose();
+      showSession.dispose();
       if (timer) clearInterval(timer);
       if (historyTimer) clearInterval(historyTimer);
       item.dispose();
@@ -1131,9 +1221,6 @@ function activate(context) {
   context.subscriptions.push({ dispose: () => clearInterval(askTimer) });
   pollAsks();
   refresh();
-  // Parsing older sessions takes a second or two; keep it off the startup path.
-  // Only the window that wins the history lock rebuilds; the others read history.db.
-  setTimeout(() => rebuildHistory(), 5000);
   syncHookConfig();
   if (!cfg.importHistory) dropHistory();
   migrateSettings().catch((err) => logError('Could not move the settings of an earlier version', err)).then(offerSetup);

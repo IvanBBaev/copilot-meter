@@ -123,6 +123,13 @@ require('../chat-live').readChatNow = async () => {
   return { at: chatAt || Date.now(), chatMonthCredits: s.chatMonthCredits || 0, chatWeekCredits: s.chatWeekCredits || 0, chatDayCredits: s.chatDayCredits || 0, chatHourCredits: s.chatHourCredits || 0, unread: chatUnread };
 };
 
+// extension.js keeps the functions it required: go through this object, so a test can replace one.
+/** @type {Record<string, any>} */
+const calls = { getSummary: usage.getSummary, getDetails: usage.getDetails, buildHistory: historyModule.buildHistory };
+usage.getSummary = (/** @type {any[]} */ ...a) => calls.getSummary(...a);
+usage.getDetails = (/** @type {any[]} */ ...a) => calls.getDetails(...a);
+historyModule.buildHistory = (/** @type {any[]} */ ...a) => calls.buildHistory(...a);
+
 const ext = require('../extension');
 const state = new Map();
 const context = /** @type {any} */ ({
@@ -673,5 +680,170 @@ test('extension wiring', async (t) => {
     }
   });
 
-  for (const s of context.subscriptions) s.dispose();
+  /** Makes the next call of a stubbed function wait; `release` lets it go on with its result. */
+  const hold = (/** @type {string} */ name, /** @type {(result: any) => any} */ change = (r) => r) => {
+    const original = calls[name];
+    let release = () => {};
+    const gate = new Promise((r) => { release = () => r(undefined); });
+    calls[name] = async (/** @type {any[]} */ ...args) => {
+      calls[name] = original;
+      const result = await original(...args);
+      await gate;
+      return change(result);
+    };
+    return release;
+  };
+
+  await t.test('a store changed during a history rebuild is imported next, and the old result is not shown', async () => {
+    const other = tempDir();
+    const otherDb = path.join(other, 'session-store.db');
+    fs.writeFileSync(otherDb, '');
+    historyCalls.length = 0;
+    const release = hold('buildHistory', (r) => ({ ...r, cliCalls: 777 }));
+    const first = commands['copilotMeter.rebuildHistory']();
+    await tick();
+    await setSettings({ dbPath: otherDb });
+    assert.deepEqual(historyCalls.map((c) => c.dbPath), [db]);
+    release();
+    await first;
+    await tick();
+    assert.deepEqual(historyCalls.map((c) => c.dbPath), [db, otherDb]);
+    await commands['copilotMeter.showDetails']();
+    assert.doesNotMatch(panel.html, /777 older/);
+    panel.dispose();
+    await setSettings({ dbPath: '' });
+  });
+
+  await t.test('only the latest period is shown, and periods clicked past are not even read', async () => {
+    await commands['copilotMeter.showDetails']();
+    const release = hold('getDetails');
+    panel.posted.length = 0;
+    detailCalls.length = 0;
+    const clicks = ['week', '30d', 'today'].map((value) => panel.receive({ type: 'period', value }));
+    await tick();
+    release();
+    await Promise.all(clicks);
+    assert.deepEqual(detailCalls.map((c) => c.period), ['week', 'today']);
+    assert.equal(panel.posted.length, 1);
+    assert.match(panel.posted[0].data, /aria-pressed="true" data-period="today"/);
+    panel.dispose();
+  });
+
+  await t.test('text and sections turned off leave the panel at once, also while it is hidden', async () => {
+    const details = calls.getDetails;
+    calls.getDetails = async (/** @type {any[]} */ ...args) => {
+      const d = await details(...args);
+      return /** @type {any} */ (new Proxy(d, { get: (x, k) => (k === 'topPrompts' ? [{ sid: 's', turn: 0, calls: 1, credits: 1, prompt: 'SECRET-PROMPT' }] : x[k]) }));
+    };
+    try {
+      await commands['copilotMeter.showDetails']();
+      assert.match(panel.html, /SECRET-PROMPT/);
+      assert.match(panel.html, /Local agent sessions in VS Code <span/);
+      // VS Code restores a hidden panel from its last document.
+      panel.visible = false;
+      await setSettings({ hidePrompts: true });
+      assert.doesNotMatch(panel.html, /SECRET-PROMPT/);
+      panel.visible = true;
+      await panel.receive({ type: 'ready' });
+      assert.match(panel.posted.at(-1).data, /\(hidden · turn 0\)/);
+      panel.dispose();
+
+      await setSettings({ hidePrompts: undefined });
+      for (const off of [{ hidePrompts: true }, { showVscodeChat: false }, { importHistory: false }]) {
+        await commands['copilotMeter.showDetails']();
+        const before = panel.html;
+        const release = hold('getDetails');
+        Object.assign(settings, off);
+        configListener({ affectsConfiguration: () => true });
+        assert.notEqual(panel.html, before, JSON.stringify(off));
+        assert.doesNotMatch(panel.html, /SECRET-PROMPT/);
+        release();
+        await tick();
+        assert.equal(panel.posted.at(-1).type, 'update');
+        panel.dispose();
+        await setSettings(Object.fromEntries(Object.keys(off).map((k) => [k, undefined])));
+      }
+    } finally {
+      calls.getDetails = details;
+    }
+  });
+
+  await t.test('a refresh asked for during another one is waited for; figures of old settings are dropped', async () => {
+    const release = hold('getSummary', () => summary({ monthCredits: 11100 }));
+    const first = commands['copilotMeter.refresh']();
+    await tick();
+    const second = commands['copilotMeter.refresh']();
+    let done = false;
+    second.then(() => { done = true; });
+    await tick();
+    assert.equal(done, false);
+    release();
+    await Promise.all([first, second]);
+    assert.equal(item().text, '$9.50');
+
+    const seen = /** @type {string[]} */ ([]);
+    let text = item().text;
+    Object.defineProperty(item(), 'text', { configurable: true, get: () => text, set: (v) => { text = v; seen.push(v); } });
+    const late = hold('getSummary', () => summary({ monthCredits: 22200 }));
+    commands['copilotMeter.refresh']();
+    await tick();
+    Object.assign(settings, { usdPerCredit: 0.02 });
+    configListener({ affectsConfiguration: () => true });
+    late();
+    await tick(100);
+    assert.deepEqual([...new Set(seen)], ['$19.00'], 'never the held figures at the new price');
+    await setSettings({ usdPerCredit: undefined });
+  });
+
+  await t.test('Reset all applies the defaults once, also when one setting cannot be written', async () => {
+    await setSettings({ topN: 50, hardStopEnabled: true });
+    await commands['copilotMeter.showDetails']();
+    const getConfiguration = vscode.workspace.getConfiguration;
+    const { showWarningMessage, showErrorMessage } = vscode.window;
+    const errors = /** @type {string[]} */ ([]);
+    let reads = 0;
+    vscode.workspace.getConfiguration = /** @type {any} */ (() => ({ ...getConfiguration(), update: async (/** @type {string} */ k, /** @type {any} */ v) => {
+      if (k === 'topN') throw new Error('read-only settings');
+      settings[k] = v;
+      configListener({ affectsConfiguration: () => true });
+    } }));
+    vscode.window.showWarningMessage = async () => /** @type {any} */ ('Reset all');
+    vscode.window.showErrorMessage = /** @type {any} */ (async (/** @type {string} */ m) => { errors.push(m); return undefined; });
+    const { getSummary } = calls;
+    calls.getSummary = async (/** @type {any[]} */ ...args) => { reads++; return getSummary(...args); };
+    try {
+      await panel.receive({ type: 'resetSettings' });
+      await tick(100);
+      assert.equal(settings.hardStopEnabled, undefined);
+      assert.ok(reads <= 3, `${reads} reads of the usage`);
+      assert.deepEqual(errors.map((m) => /could not be reset: topN/.test(m)), [true]);
+      assert.match(lamp('stop').accessibilityInformation.label, /hard stop lamp, off/);
+    } finally {
+      Object.assign(vscode.window, { showWarningMessage, showErrorMessage });
+      vscode.workspace.getConfiguration = getConfiguration;
+      calls.getSummary = getSummary;
+      panel.dispose();
+      await setSettings({ topN: undefined });
+    }
+  });
+
+  await t.test('after the extension is disposed nothing more is read or shown', async () => {
+    await commands['copilotMeter.showDetails']();
+    let closed = false;
+    panel.onDidDispose(() => { closed = true; });
+    const release = hold('getSummary', () => summary({ monthCredits: 33300 }));
+    const releaseBuild = hold('buildHistory');
+    const pending = [commands['copilotMeter.refresh'](), commands['copilotMeter.rebuildHistory']()];
+    await tick();
+    const before = item().text;
+    for (const s of context.subscriptions) s.dispose();
+    const reads = summaryHistory.length;
+    release();
+    releaseBuild();
+    await Promise.all(pending);
+    await tick();
+    assert.equal(closed, true);
+    assert.equal(item().text, before);
+    assert.equal(summaryHistory.length, reads);
+  });
 });

@@ -32,6 +32,7 @@ const PERIOD_PHRASES = { today: 'today', week: 'in the last 7 days', month: 'thi
  * @property {number} pausedUntil Epoch seconds until which hard stops are paused.
  * @property {number} [now] Epoch ms.
  * @property {boolean} [noStore] The Copilot CLI session store does not exist.
+ * @property {boolean} [loading] The data has not been read yet: a placeholder instead of it.
  * @property {string} [error] Reading the usage data failed: shown instead of the data.
  * @property {import('./usage').Summary} [summary]
  * @property {import('./usage').Status} [status]
@@ -607,6 +608,7 @@ function shortTime(iso) {
 function dataHtml(m) {
   const { cfg } = m;
   if (m.error) return errorData(m.error);
+  if (m.loading) return '<p class="muted" role="status">Reading the usage data…</p>';
   if (m.noStore || !m.summary || !m.status || !m.details) return noStoreHtml(cfg);
   const { summary, status, details: d } = m;
   const t = d.totals;

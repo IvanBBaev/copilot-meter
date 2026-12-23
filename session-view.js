@@ -281,7 +281,7 @@ function sessionPickItems(list, cfg, separatorKind) {
  *   getHistoryPath: () => string,
  *   logError?: (what: string, err?: unknown) => void,
  * }} deps
- * @returns {((arg?: unknown) => Promise<void>) & { update: () => Promise<void> }} update() renders an open panel again.
+ * @returns {((arg?: unknown) => Promise<void>) & { update: () => Promise<void>, dispose: () => void }} update() renders an open panel again, dispose() closes it.
  */
 function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = () => {} }) {
   /** @type {import('vscode').WebviewPanel | undefined} */
@@ -371,7 +371,7 @@ function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = ()
     }
     await render();
   }
-  return Object.assign(showSession, { update: render });
+  return Object.assign(showSession, { update: render, dispose: () => { if (panel) panel.dispose(); } });
 }
 
 module.exports = { sessionHtml, sessionPickItems, createSessionCommand, contextChart, SCRIPT };
