@@ -135,15 +135,34 @@ function contributedProperties() {
 }
 
 /**
+ * Divide the configured decimal amounts exactly before rounding up to nano-credits.
+ * Floating-point division can otherwise turn a 107-credit step into 107.000000001.
+ * @param {number} usd
+ * @param {number} price
+ */
+function repeatCredits(usd, price) {
+  if (!(usd > 0 && price > 0)) return '0';
+  /** @param {number} value */
+  function decimal(value) {
+    const [digits, exponent] = value.toExponential().split('e');
+    const coefficient = digits.replace('.', '');
+    return { units: BigInt(coefficient), power: Number(exponent) - coefficient.length + 1 };
+  }
+  const amount = decimal(usd);
+  const rate = decimal(price);
+  const shift = amount.power - rate.power + 9;
+  const numerator = amount.units * 10n ** BigInt(Math.max(0, shift));
+  const denominator = rate.units * 10n ** BigInt(Math.max(0, -shift));
+  const nano = ((numerator + denominator - 1n) / denominator).toString().padStart(10, '0');
+  return (nano.slice(0, -9) + '.' + nano.slice(-9)).replace(/\.?0+$/, '');
+}
+
+/**
  * Numeric settings shared with the CLI hook.
  * @param {Record<string, any>} cfg
  * @param {number} pausedUntil
  */
 function hookConfigText(cfg, pausedUntil) {
-  // Zero disables repeat prompts. Round positive amounts up to the next nano-credit.
-  const repeat = cfg.usdPerCredit > 0 && cfg.hardStopRepeatUsd > 0
-    ? Math.ceil(cfg.hardStopRepeatUsd * 1e9 / cfg.usdPerCredit) / 1e9
-    : 0;
   const flag = (/** @type {boolean} */ v) => (v ? 1 : 0);
   const lines = {
     TOKEN_ALERT_MONTHLY_BUDGET: cfg.monthlyBudget,
@@ -161,11 +180,12 @@ function hookConfigText(cfg, pausedUntil) {
     TOKEN_ALERT_HARD_STOP_MAX_EFFORT: flag(cfg.hardStopMaxEffort),
     TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL: Math.floor(pausedUntil),
     TOKEN_ALERT_HARD_STOP_ASK: flag(cfg.hardStopAskToContinue),
-    TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS: repeat,
   };
   // The hook accepts decimal literals only, including for values below 1e-6.
   const decimal = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 20 });
-  return Object.entries(lines).map(([k, v]) => `${k}=${decimal.format(Number(v) || 0)}`).join('\n');
+  const config = Object.entries(lines).map(([k, v]) => `${k}=${decimal.format(Number(v) || 0)}`);
+  config.push('TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS=' + repeatCredits(cfg.hardStopRepeatUsd, cfg.usdPerCredit));
+  return config.join('\n');
 }
 
 module.exports = { SETTINGS, hookConfigText, validateSetting, contributedProperties };

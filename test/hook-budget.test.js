@@ -155,6 +155,9 @@ test('hook settings retain fractional repeat credits as decimal numbers', () => 
     return /^TOKEN_ALERT_HARD_STOP_REPEAT_CREDITS=([0-9.]+)$/m.exec(config)?.[1];
   }
   assert.equal(repeat(0.001, 0.01), '0.1');
+  assert.equal(repeat(1.07, 0.01), '107');
+  assert.equal(repeat(1.0700000000000003, 0.01), '107.000000001');
+  assert.equal(repeat(1e-12, 1), '0.000000001');
   assert.equal(repeat(1, 0.03), '33.333333334');
   assert.equal(repeat(1e-9, 1), '0.000000001');
   assert.equal(repeat(1000, 0.01), '100000');
