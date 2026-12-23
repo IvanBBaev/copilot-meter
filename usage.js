@@ -311,7 +311,9 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.cache_write_tokens) AS cacheWriteTokens,
         SUM(e.reasoning_tokens) AS reasoningTokens,
         ${sessionCount} AS sessions,
-        SUM(e.total_nano_aiu) FILTER (WHERE ${identified}) ${CR} AS sessionCredits,
+        COUNT(e.total_nano_aiu) AS pricedCalls,
+        CASE WHEN COUNT(*) FILTER (WHERE ${identified} AND e.total_nano_aiu IS NULL) = 0
+          THEN SUM(e.total_nano_aiu) FILTER (WHERE ${identified}) ${CR} END AS sessionCredits,
         AVG(e.input_tokens) AS avgContext,
         MAX(e.input_tokens) AS maxContext,
         AVG(e.duration_ms) AS avgDurationMs,
@@ -424,14 +426,15 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     q(`WITH ${P}, submitted AS (
         SELECT t.session_id, t.turn_index FROM trn t, p WHERE ${promptFilter} AND t.user_message <> ''
       ), matched AS (
-        SELECT COUNT(*) AS calls, SUM(e.total_nano_aiu) AS cost
+        SELECT COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS priced, SUM(e.total_nano_aiu) AS cost
         FROM ev e JOIN (SELECT DISTINCT session_id, turn_index FROM submitted) t
           ON t.session_id = e.session_id AND t.turn_index = e.turn_index
         CROSS JOIN p WHERE ${callFilter} AND ${identified}
         GROUP BY e.session_id, e.turn_index
       )
       SELECT (SELECT COUNT(*) FROM submitted) AS prompts, COUNT(*) AS matchedPrompts,
-        COALESCE(SUM(calls), 0) AS promptCalls, SUM(cost) ${CR} AS promptCredits FROM matched`),
+        COALESCE(SUM(calls), 0) AS promptCalls,
+        CASE WHEN SUM(priced) = SUM(calls) THEN SUM(cost) ${CR} END AS promptCredits FROM matched`),
     q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, ${sessionCount} AS sessions,
         COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens

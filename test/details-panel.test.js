@@ -591,3 +591,14 @@ test('each new details panel uses the current default while a reveal keeps the s
   for (const read of pending) read.resolve(detailsData());
   await Promise.all([first, changed, reveal, reopened]);
 });
+
+test('partial cost uses priced calls and distinguishes unavailable spend from zero', async () => {
+  const partial = await renderDetails({ totals: { calls: 4, pricedCalls: 2, credits: 2 } });
+  assert.ok(partial.includes('Partial total · 2 of 4 calls priced'));
+  assert.ok(partial.includes('$0.01 per priced call'));
+  const unknown = await renderDetails({ totals: { calls: 1, pricedCalls: 0, credits: 0 } });
+  assert.ok(unknown.includes('Cost</div><div class="v">—</div>'));
+  assert.ok(unknown.includes('No costs recorded'));
+  const free = await renderDetails({ totals: { calls: 1, pricedCalls: 1, credits: 0 } });
+  assert.ok(free.includes('Cost</div><div class="v">$0.00</div>'));
+});

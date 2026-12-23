@@ -1028,3 +1028,26 @@ test('history writes a large import incrementally and preserves every Unicode ti
   assert.deepEqual(result, [{ title, n: requests.length }, { title: longTitle, n: 1 }]);
   assert.ok(largest <= 65536, 'largest write: ' + largest);
 });
+
+test('unpriced calls keep activity counts without lowering cost averages', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO turns (session_id, turn_index, user_message) VALUES ('known', 1, 'sample');
+    INSERT INTO assistant_usage_events (session_id, turn_index, total_nano_aiu)
+    VALUES ('known', 1, 2000000000), ('known', 1, NULL), ('other', 2, 0), (NULL, 0, NULL);
+  ` });
+  const { totals } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.calls, 4);
+  assert.equal(totals.credits, 2);
+  assert.equal(totals.pricedCalls, 2);
+  assert.equal(totals.sessions, 2);
+  assert.equal(totals.sessionCredits, null);
+  assert.equal(totals.promptCalls, 2);
+  assert.equal(totals.promptCredits, null);
+  execFileSync('sqlite3', [f.dbPath, 'UPDATE assistant_usage_events SET total_nano_aiu = 0 WHERE session_id IS NOT NULL AND total_nano_aiu IS NULL']);
+  const priced = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(priced.totals.sessionCredits, 2);
+  assert.equal(priced.totals.promptCredits, 2);
+});

@@ -645,11 +645,15 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
     tile('Forecast', $(status.forecastCredits), 'month end at the current pace', status.forecastCredits > cfg.monthlyBudget ? 'warn' : ''),
   ].join('');
 
+  const priced = Number(t.pricedCalls ?? calls);
+  const costNote = priced === calls ? `${formatCredits(total)} credits`
+    : priced ? `Partial total · ${int.format(priced)} of ${int.format(calls)} calls priced` : 'No costs recorded';
+  const perCall = priced ? `${$(total / priced)} per ${priced < calls ? 'priced ' : ''}call` : '';
   const periodTiles = [
-    tile('Cost', $(total), `${formatCredits(total)} credits`),
+    tile('Cost', calls && !priced ? '—' : $(total), costNote),
     tile('Model calls', int.format(calls), `${int.format(t.sessions || 0)} sessions`),
     tile('Prompts', int.format(prompts), matched ? `${dec1.format(t.promptCalls / matched)} calls per prompt · ${int.format(matched)} matched` : ''),
-    tile('Cost per prompt', matched && t.promptCredits != null ? $(t.promptCredits / matched) : '—', calls ? `${$(total / calls)} per call` : ''),
+    tile('Cost per prompt', matched && t.promptCredits != null ? $(t.promptCredits / matched) : '—', perCall),
     tile('Cost per session', t.sessions && t.sessionCredits != null ? $(t.sessionCredits / Number(t.sessions)) : '—', ''),
     tile('Cost per active hour', activeHours > 0 ? $(t.timedCredits / activeHours) : '—',
       activeHours > 0 ? `${duration(t.pricedDurationMs)} of model time with recorded cost` : 'No paired measurements'),
