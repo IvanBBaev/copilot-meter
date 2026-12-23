@@ -321,14 +321,22 @@ async function loadChatSession(file) {
   let state = null;
   await readJsonl(file, (op) => {
     if (op.kind === 0) {
-      state = op.v;
+      if (op.v && typeof op.v === 'object' && !Array.isArray(op.v)) state = op.v;
       return;
     }
-    if (!state || typeof state !== 'object' || !Array.isArray(op.k) || op.k.length === 0 || op.k.length > 32) return;
+    // An edit is checked in full before it changes anything: half of a malformed one can cut off
+    // measured requests.
+    if (!state || ![1, 2, 3].includes(op.kind) || !Array.isArray(op.k) || op.k.length === 0 || op.k.length > 32) return;
     if (!op.k.every(isSafeKey)) return;
+    if (op.kind === 1 && !Object.hasOwn(op, 'v')) return;
+    // Without an index the values are appended; without values the array is only cut.
+    if (op.kind === 2 && ((op.v !== undefined && !Array.isArray(op.v)) || (op.i !== undefined && !(Number.isSafeInteger(op.i) && op.i >= 0)))) return;
     let target = state;
     for (let i = 0; i < op.k.length - 1; i++) {
-      if (target[op.k[i]] === undefined) target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
+      if (!Object.hasOwn(target, op.k[i])) {
+        if (op.kind === 3) return;
+        target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
+      }
       target = target[op.k[i]];
       if (target === null || typeof target !== 'object') return;
     }
@@ -336,10 +344,11 @@ async function loadChatSession(file) {
     if (op.kind === 1) {
       target[last] = op.v;
     } else if (op.kind === 2) {
-      if (!Array.isArray(target[last])) target[last] = [];
+      if (!Object.hasOwn(target, last) || !Array.isArray(target[last])) target[last] = [];
       const arr = target[last];
-      if (typeof op.i === 'number') arr.length = Math.min(arr.length, op.i);
-      if (Array.isArray(op.v)) arr.push(...op.v);
+      if (op.i !== undefined) arr.length = Math.min(arr.length, op.i);
+      // Not push(...op.v): a long list exceeds the engine's argument limit after the cut above.
+      for (const item of op.v || []) arr.push(item);
     } else if (op.kind === 3) {
       delete target[last];
     }

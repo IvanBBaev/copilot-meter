@@ -321,3 +321,46 @@ test('SEC-10: history.db keeps no more text than the views show, and only its ow
   assert.deepEqual(query(o.outPath, 'SELECT session_id AS id, title FROM vscode_requests'), [{ id: 'v1', title: null }]);
   if (process.platform !== 'win32') assert.equal(fs.statSync(o.outPath).mode & 0o777, 0o600);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Replaying chat journals.
+
+/**
+ * @param {any[]} ops
+ * @returns {Promise<any>} The replayed state.
+ */
+function replay(ops) {
+  const file = path.join(tempDir(), 's.jsonl');
+  fs.writeFileSync(file, ops.map((op) => JSON.stringify(op)).join('\n'));
+  return loadChatSession(file);
+}
+
+test('a journal splice larger than an argument list keeps every entry', async () => {
+  const count = 200000;
+  const state = await replay([
+    { kind: 0, v: { requests: [{ requestId: 'keep' }, { requestId: 'replace' }] } },
+    { kind: 2, k: ['requests'], i: 1, v: Array(count).fill(null) },
+    { kind: 1, k: ['requests', count], v: { requestId: 'last' } },
+  ]);
+  assert.equal(state.requests.length, count + 1);
+  assert.deepEqual([state.requests[0], state.requests[1], state.requests[count]], [{ requestId: 'keep' }, null, { requestId: 'last' }]);
+});
+
+test('malformed journal edits change nothing; valid ones append, truncate and delete', async () => {
+  const start = { kind: 0, v: { requests: [{ requestId: 'a', draft: true }, { requestId: 'b' }] } };
+  /** @type {any[]} */
+  const malformed = [
+    { kind: 0 }, { kind: 0, v: [] }, { kind: 0, v: 'text' },
+    { kind: 1, k: ['requests'] },
+    { kind: 2, k: ['requests'], i: 0, v: { not: 'a list' } }, { kind: 2, k: ['requests'], i: '0', v: [{}] },
+    { kind: 2, k: ['requests'], i: -1, v: [{}] }, { kind: 2, k: ['requests'], i: 0.5, v: [{}] },
+    { kind: 3, k: ['absent', 'field'] }, { kind: 9, k: ['new', 'field'], v: 1 },
+  ];
+  for (const op of malformed) assert.deepEqual(await replay([start, op]), start.v, JSON.stringify(op));
+  assert.deepEqual(await replay([start,
+    { kind: 2, k: ['requests'], i: 1 },
+    { kind: 2, k: ['requests'], v: [{ requestId: 'c' }] },
+    { kind: 3, k: ['requests', 0, 'draft'] },
+    { kind: 1, k: ['requests', 1, 'result', 'metadata', 'outputTokens'], v: 0 },
+  ]), { requests: [{ requestId: 'a' }, { requestId: 'c', result: { metadata: { outputTokens: 0 } } }] });
+});
