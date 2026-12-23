@@ -16,6 +16,11 @@ const { execFile } = require('child_process');
 const NANO_PER_CREDIT = 1e9;
 // SQLite truncates division when both operands are integers.
 const CR = `/ ${NANO_PER_CREDIT}.0`;
+// SQLite treats zone-less timestamps as UTC. JavaScript needs an explicit zone.
+const UTC_FORMAT = "'%Y-%m-%dT%H:%M:%fZ'";
+/** @param {string} column */
+const timeRange = (column) => `strftime(${UTC_FORMAT}, MIN(julianday(${column}))) AS firstAt,
+        strftime(${UTC_FORMAT}, MAX(julianday(${column}))) AS lastAt`;
 
 /** @typedef {'today'|'week'|'month'|'30d'|'all'} Period */
 
@@ -183,7 +188,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
       dbPath,
       `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
                   FROM assistant_usage_events WHERE julianday(created_at) <= julianday('now') ORDER BY julianday(created_at) DESC, id DESC LIMIT 1)
-      SELECT l.session_id AS id, l.created_at AS lastAt, s.summary AS summary, s.cwd AS cwd,
+      SELECT l.session_id AS id, strftime(${UTC_FORMAT}, l.created_at) AS lastAt, s.summary AS summary, s.cwd AS cwd,
         (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) ${CR} AS credits,
         (SELECT COUNT(*) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) AS calls,
         l.reasoning_effort AS effort, l.model AS model, l.input_tokens AS contextTokens
@@ -281,7 +286,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         COALESCE(SUM(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END), 0) AS premiumRequests,
         COALESCE(SUM(CASE WHEN e.initiator = 'compaction' THEN 1 END), 0) AS compactions,
         COALESCE(SUM(e.content_filter_triggered), 0) AS contentFilterHits,
-        MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
+        ${timeRange('e.created_at')}
       FROM ${E}`),
     q(`WITH ${P},
         -- Median averages the middle pair for even counts. P95 uses zero-based ceil(0.95 * n) - 1.
@@ -327,7 +332,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       WHERE ${callFilter} GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
     q(`WITH ${P}, top AS (
         SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
-               MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt, MAX(e.input_tokens) AS maxContext
+               ${timeRange('e.created_at')}, MAX(e.input_tokens) AS maxContext
         FROM ${E} GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, s.summary AS summary, s.cwd AS cwd, s.branch AS branch,
         (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> ''
@@ -338,7 +343,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       FROM top CROSS JOIN p LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`),
     q(`WITH ${P}, top AS (
         SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
-               MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
+               ${timeRange('e.created_at')}
         FROM ${E} AND e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, substr(t.user_message, 1, 160) AS prompt, s.cwd AS cwd
       FROM top LEFT JOIN trn t ON t.session_id = top.sid AND t.turn_index = top.turn
@@ -375,7 +380,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     q(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         COALESCE(SUM(v.prompt_tokens), 0) AS promptTokens, COALESCE(SUM(v.output_tokens), 0) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
-        AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, MIN(v.created_at) AS firstAt, MAX(v.created_at) AS lastAt
+        AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, ${timeRange('v.created_at')}
       FROM ${chats}`),
     q(`WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests

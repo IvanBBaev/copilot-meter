@@ -422,3 +422,23 @@ test('summary and detail include the same instant at local midnight across times
   assert.equal(summary.dayCredits, today.totals.credits);
   assert.equal(summary.dayCalls, 2);
 });
+
+test('session and prompt ranges order mixed timestamps by instant and report UTC', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, turn_index, created_at, total_nano_aiu) VALUES
+      (1, 'sample', 0, '2025-12-10T12:30:00.125+02:00', 1000000000),
+      (2, 'sample', 0, '2025-12-10 11:15:00.250', 1000000000);
+  ` });
+  const first = '2025-12-10T10:30:00.125Z';
+  const last = '2025-12-10T11:15:00.250Z';
+  const details = await getDetails(f.dbPath, 'all', f.outPath);
+  for (const range of [details.totals, details.topSessions[0], details.topPrompts[0]]) {
+    assert.equal(range.firstAt, first);
+    assert.equal(range.lastAt, last);
+  }
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  assert.equal(summary.lastSession?.lastAt, last);
+});
