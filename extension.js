@@ -5,6 +5,7 @@ const vscode = require('vscode');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
+const { createHash } = require('node:crypto');
 const { formatCredits, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
@@ -159,6 +160,8 @@ function activate(context) {
   let rebuilding = false;
   /** @type {(() => void) | undefined} */
   let stopHistory;
+  // Global state spans workspaces. Avoid storing local database paths in its keys.
+  const alertScope = () => createHash('sha256').update(path.resolve(cfg.dbPath)).digest('hex');
   /** Sessions already warned about, so each warning shows once per session. */
   const warnedMaxEffort = new Set();
   const warnedContext = new Set();
@@ -377,12 +380,13 @@ function activate(context) {
 
   /** @param {import('./usage').LastSession} last */
   function warnAboutSession(last) {
-    if (cfg.warnOnMaxEffort && last.effort === 'max' && !warnedMaxEffort.has(last.id)) {
-      warnedMaxEffort.add(last.id);
+    const session = `${alertScope()}:${last.id}`;
+    if (cfg.warnOnMaxEffort && last.effort === 'max' && !warnedMaxEffort.has(session)) {
+      warnedMaxEffort.add(session);
       vscode.window.showWarningMessage('Copilot: the running session uses reasoning effort "max", the most expensive setting. Consider High or Auto.');
     }
-    if (cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens && !warnedContext.has(last.id)) {
-      warnedContext.add(last.id);
+    if (cfg.warnContextTokens > 0 && Number(last.contextTokens) >= cfg.warnContextTokens && !warnedContext.has(session)) {
+      warnedContext.add(session);
       vscode.window.showWarningMessage(`Copilot: the running session sends ${tokens(last.contextTokens)} tokens of context per call. A new session or /compact makes every later call cheaper.`);
     }
   }
@@ -394,8 +398,9 @@ function activate(context) {
   function notifyThresholds(summary, status) {
     const now = new Date();
     const cycleStart = billingCycle(cfg.billingCycleStartDay, now).start;
-    const monthKey = `month-${cycleStart.getFullYear()}-${cycleStart.getMonth() + 1}-${cycleStart.getDate()}`;
-    const dayKey = `day-${now.toDateString()}`;
+    const scope = alertScope();
+    const monthKey = `${scope}-month-${cycleStart.getFullYear()}-${cycleStart.getMonth() + 1}-${cycleStart.getDate()}`;
+    const dayKey = `${scope}-day-${now.toDateString()}`;
     const m = highestLevel(status.monthPct, MONTH_LEVELS);
     const d = highestLevel(status.dayPct, DAY_LEVELS);
     const mPrev = context.globalState.get(monthKey, 0);
@@ -403,7 +408,7 @@ function activate(context) {
     const openDetails = (/** @type {string|undefined} */ a) => a && vscode.commands.executeCommand('copilotMeter.showDetails');
     if (m > mPrev) {
       context.globalState.update(monthKey, m);
-      context.globalState.update(dayKey, d);
+      if (d > dPrev) context.globalState.update(dayKey, d);
       vscode.window.showWarningMessage(`Copilot: ${m}% of the monthly AI credits used — ${usd(summary.monthCredits, cfg)} this month, ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
     } else if (d > dPrev) {
       context.globalState.update(dayKey, d);

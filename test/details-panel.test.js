@@ -7,6 +7,13 @@ const vm = require('node:vm');
 
 /** @param {Record<string, unknown>} [settings] @param {Record<string, unknown>} [summary] */
 function fixture(settings = {}, summary = undefined, getSummary = async () => summary ?? {}) {
+  /** @type {string[]} */
+  const warnings = [];
+  const state = new Map();
+  const globalState = {
+    get: (/** @type {string} */ key, /** @type {unknown} */ fallback) => state.get(key) ?? fallback,
+    update: async (/** @type {string} */ key, /** @type {unknown} */ value) => { state.set(key, value); },
+  };
   const commands = new Map();
   const items = new Map();
   /** @type {Map<Function, number>} */
@@ -35,6 +42,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
       onDidChangeConfiguration(/** @type {Function} */ listener) { commands.set('configuration', listener); },
     },
     window: {
+      async showWarningMessage(/** @type {string} */ text) { warnings.push(text); },
       createStatusBarItem(/** @type {string} */ id) {
         const item = { show() {}, hide() {}, dispose() {} };
         items.set(id, item);
@@ -55,7 +63,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   const modules = new Map(Object.entries({
     vscode, './usage': usage, './history': {}, './settings': require('../settings'),
     fs: { existsSync: (/** @type {string} */ file) => !!summary && file.endsWith('session-store.db') },
-    path: require('node:path'), os: { homedir: () => '/fixture' },
+    'node:crypto': require('node:crypto'), path: require('node:path'), os: { homedir: () => '/fixture' },
   }));
   const sandbox = {
     module: { exports: /** @type {any} */ ({}) }, require: modules.get.bind(modules),
@@ -65,9 +73,9 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension'), 'utf8'), sandbox);
   /** @type {Array<{dispose(): void} | undefined>} */
   const subscriptions = [];
-  sandbox.module.exports.activate({ subscriptions, globalStorageUri: { fsPath: '/fixture' }, globalState: new Map() });
+  sandbox.module.exports.activate({ subscriptions, globalStorageUri: { fsPath: '/fixture' }, globalState });
 
-  return { commands, config, pending, webview, timers, subscriptions, items };
+  return { warnings, state, commands, config, pending, webview, timers, subscriptions, items };
 }
 
 test('the hard-stop lamp describes the configured action and distinguishes an empty policy', async () => {
@@ -249,4 +257,36 @@ test('a slow read skips timer ticks and disposal cancels queued refreshes', asyn
   await requests;
   assert.equal(reads.length, 2);
   assert.equal(items.get('copilotMeter.cost').text, oldCost);
+});
+
+test('budget and session warnings are independent per store, including when switching back', async () => {
+  const { config, commands, warnings, state } = fixture({
+    notifyThresholds: true, monthlyBudget: 100, warnOnMaxEffort: true, warnContextTokens: 10,
+  }, { dayCredits: 10, monthCredits: 80, lastSession: {
+    id: 'shared', effort: 'max', contextTokens: 20, lastAt: new Date().toISOString(),
+  } });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await settle();
+  assert.equal(warnings.length, 3);
+  for (const store of ['/second/session-store.db', '', '/second/./session-store.db']) {
+    config.set('dbPath', store);
+    commands.get('configuration')({ affectsConfiguration: () => true });
+    await settle();
+    assert.equal(warnings.length, 6);
+  }
+  assert.doesNotMatch(JSON.stringify([...state]), /second|fixture|session-store/);
+});
+
+test('a new monthly warning preserves the highest daily warning after a correction', async () => {
+  const summary = { dayCredits: 10, monthCredits: 20 };
+  const { commands, warnings } = fixture({ notifyThresholds: true, monthlyBudget: 100, workdays: 20 }, summary);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(warnings.length, 1);
+  summary.monthCredits = 60;
+  summary.dayCredits = 1;
+  await commands.get('copilotMeter.refresh')();
+  assert.equal(warnings.length, 2);
+  summary.dayCredits = 10;
+  await commands.get('copilotMeter.refresh')();
+  assert.equal(warnings.length, 2);
 });
