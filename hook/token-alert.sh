@@ -116,7 +116,15 @@ fi
 if [ "$EVENT" = "postToolUse" ]; then
   stamp="$STATE_DIR/last-check"
   last=$(cat "$stamp" 2>/dev/null || echo 0)
-  [[ "$last" =~ ^[0-9]+$ ]] && (( now >= last && now - last < THROTTLE_SEC )) && exit 0
+  # Bash arithmetic treats leading zeros as octal and rejects fractional seconds.
+  if [[ "$last" =~ ^[0-9]+$ ]] && (( now >= 10#$last )); then
+    elapsed=$(( now - 10#$last ))
+    if [[ "$THROTTLE_SEC" =~ ^[0-9]+$ ]]; then
+      (( elapsed < 10#$THROTTLE_SEC )) && exit 0
+    elif [[ "$THROTTLE_SEC" =~ ^[0-9]+[.][0-9]+$ ]]; then
+      LC_ALL=C awk -v elapsed="$elapsed" -v limit="$THROTTLE_SEC" 'BEGIN { exit !(elapsed < limit) }' && exit 0
+    fi
+  fi
   echo "$now" > "$stamp"
 fi
 

@@ -259,6 +259,23 @@ test('a clock rollback invalidates a future cached approval', options, (t) => {
   assert.equal(JSON.parse(hook.checkStop('SESSION', true)).permissionDecision, 'deny');
 });
 
+test('decimal throttle settings skip recent checks and allow expired checks', options, (t) => {
+  const hook = fixture(t, 500000000, '1', '1');
+  const root = path.dirname(hook.dbPath);
+  const stamp = path.join(root, 'state', 'last-check');
+  fs.mkdirSync(path.dirname(stamp));
+  const now = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(stamp, String(now));
+  for (const seconds of ['5.5', '008']) {
+    fs.writeFileSync(path.join(root, 'config.env'), 'TOKEN_ALERT_THROTTLE_SEC=' + seconds);
+    hook.run('postToolUse');
+    assert.equal(fs.existsSync(hook.log), false);
+  }
+  fs.writeFileSync(stamp, String(now - 60));
+  hook.run('postToolUse');
+  assert.match(fs.readFileSync(hook.log, 'utf8'), /month 50% reached/);
+});
+
 test('a future throttle marker cannot silence new budget warnings', options, (t) => {
   const hook = fixture(t, 500000000, '1', '1');
   const state = path.dirname(hook.log);
