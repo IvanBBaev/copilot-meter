@@ -242,7 +242,9 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   // Lifetime spending includes undated calls. Time charts only use dated measurements.
   /** @param {string} column */
   const inPeriod = (column) => `julianday(${column}) BETWEEN julianday(p.s) AND julianday('now')`;
-  const datedFilter = period === 'all' ? "julianday(e.created_at) <= julianday('now')" : inPeriod('e.created_at');
+  /** @param {string} column */
+  const dated = (column) => period === 'all' ? `julianday(${column}) <= julianday('now')` : inPeriod(column);
+  const datedFilter = dated('e.created_at');
   const callFilter = period === 'all' ? '1' : datedFilter;
   const promptFilter = period === 'all' ? '1' : inPeriod('t.timestamp');
   const fileFilter = period === 'all' ? 'f.first_seen_at IS NOT NULL' : inPeriod('f.first_seen_at');
@@ -253,7 +255,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const generationMs = '(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0))';
   const timedOutput = `FILTER (WHERE e.output_tokens >= 0 AND COALESCE(e.time_to_first_token_ms, 0) >= 0 AND ${generationMs} > 0)`;
   // Undated chat requests belong to lifetime totals, never to a particular day.
-  const chats = period === 'all' ? 'vsc v' : 'vsc v, p WHERE v.created_at >= p.s';
+  const datedChats = `vsc v, p WHERE ${dated('v.created_at')}`;
+  const chats = period === 'all' ? 'vsc v' : datedChats;
   const q = (/** @type {string} */ sql) => runQuery(dbPath, sql, historyPath);
 
   const [
@@ -380,7 +383,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC`),
     q(`WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens
-      FROM vsc v, p WHERE v.created_at >= p.s GROUP BY day ORDER BY day DESC LIMIT 3700`),
+      FROM ${datedChats} GROUP BY day ORDER BY day DESC LIMIT 3700`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(v.workspace, ''), '(unknown)') AS workspace, COUNT(*) AS requests,
         COUNT(DISTINCT v.session_id) AS sessions, SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`),

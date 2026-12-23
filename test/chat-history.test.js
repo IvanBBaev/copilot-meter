@@ -342,3 +342,26 @@ test('future live-store rows cannot inflate current periods or hide a recent ses
   assert.equal(lifetime.totals.credits, 6);
   assert.equal(lifetime.daily.length, 1);
 });
+
+test('a clock rollback keeps previously imported chats out of current reports and dated charts', async (t) => {
+  const f = fixture(t);
+  const now = Date.now();
+  const requests = [now, now].map((timestamp, index) => ({
+    requestId: String(index), timestamp, result: { metadata: { promptTokens: index + 1 } },
+  }));
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({ sessionId: 'one', requests }));
+  await f.rebuild();
+  f.createStore();
+  // Simulate a history built before the system clock was corrected.
+  execFileSync('sqlite3', [f.outPath, `
+    UPDATE vscode_requests SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+2 days') WHERE request_id = '1';
+  `]);
+  const current = (await getDetails(f.dbPath, 'week', f.outPath)).vscode;
+  assert.equal(current.totals.requests, 1);
+  assert.equal(current.byModel[0].promptTokens, 1);
+  assert.equal(current.byWorkspace[0].requests, 1);
+  assert.equal(current.daily.length, 1);
+  const lifetime = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
+  assert.equal(lifetime.totals.requests, 2);
+  assert.deepEqual(lifetime.daily, current.daily);
+});
