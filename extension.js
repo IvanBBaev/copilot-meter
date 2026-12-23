@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { createHash } = require('node:crypto');
-const { formatBudgetPercent, formatSpentCredits, formatCredits, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
+const { budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
 
@@ -56,11 +56,12 @@ const int = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const dec1 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 
 /**
- * @param {number} credits
+ * @param {number|null} credits
  * @param {Config} cfg
  * @param {boolean} [compact] Drop cents once the amount reaches $100.
  */
 function usd(credits, cfg, compact = false) {
+  if (credits === null) return '—';
   const value = Number(credits || 0) * cfg.usdPerCredit;
   return compact && value >= 100 ? usdWhole.format(value) : usdFull.format(value);
 }
@@ -577,7 +578,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   /** @param {number} c */
   const $ = (c) => escapeHtml(usd(c, cfg));
   /** @param {number} c */
-  const share = (c) => (total > 0 ? `${((Number(c) / total) * 100).toFixed(1)}%` : '—');
+  const share = (c) => (c != null && total > 0 ? `${((Number(c) / total) * 100).toFixed(1)}%` : '—');
 
   /**
    * Inline single-hue bar; the hover title carries the exact values.
@@ -596,6 +597,10 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
     rows.length
       ? `<table><tr>${head.map((h) => (h.startsWith('#') ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`)).join('')}</tr>${rows.join('')}</table>`
       : '<p class="muted">No data for this period.</p>';
+
+  /** @param {number|null} credits */
+  const budgetLabel = (credits, periods = 1) => credits == null ? '—'
+    : formatBudgetPercent(budgetPercent(credits, cfg.monthlyBudget, periods)) + '%';
 
   // Share each table's scale across its rows for this render only.
   /** @param {'credits'|'promptTokens'} field */
@@ -694,13 +699,13 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
     ['Hour of day', table(['Hour', '#Calls', '#Cost', ''],
       d.hourly.map((r) => `<tr><td>${String(r.hour).padStart(2, '0')}:00</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.hourly), `${String(r.hour).padStart(2, '0')}:00 · ${usd(r.credits, cfg)}`)}</tr>`))],
     ['Day of week', table(['Day', '#Days', '#Calls', '#Cost', '#Avg per day', ''],
-      d.weekday.map((r) => `<tr><td>${WEEKDAYS[r.weekday]}</td><td class="n">${int.format(r.days)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${$(Number(r.credits) / Math.max(1, Number(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
+      d.weekday.map((r) => `<tr><td>${WEEKDAYS[r.weekday]}</td><td class="n">${int.format(r.days)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${r.credits == null ? '—' : $(Number(r.credits) / Math.max(1, Number(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
     ['Daily', table(['Day', '#Sessions', '#Calls', '#Input', '#Output', '#Cost', '#vs daily budget', ''],
-      d.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${int.format((Number(r.credits) / status.dayBudget) * 100)}%</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${budgetLabel(r.credits, cfg.workdays)}</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`))],
     ['Weekly', table(['Week', 'From', '#Calls', '#Cost', ''],
       d.weekly.map((r) => `<tr><td>${escapeHtml(r.week)}</td><td>${escapeHtml(r.fromDay)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.weekly), usd(r.credits, cfg))}</tr>`))],
     ['Monthly', table(['Month', '#Active days', '#Sessions', '#Calls', '#Input', '#Cost', '#vs budget', ''],
-      d.monthly.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td class="n">${int.format(r.activeDays)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${int.format((Number(r.credits) / cfg.monthlyBudget) * 100)}%</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.monthly.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td class="n">${int.format(r.activeDays)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${budgetLabel(r.credits)}</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
   ];
 
   // VS Code Chat records tokens per request but no cost, so it gets its own section without dollars.

@@ -495,6 +495,22 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
  */
 
 /**
+ * @param {number} spent
+ * @param {number} monthlyBudget
+ * @param {number} [periods] Workdays for a daily share, one for a full month.
+ */
+function budgetPercent(spent, monthlyBudget, periods = 1) {
+  if (monthlyBudget <= 0 || periods <= 0) return 0;
+  // Divide last in the store's native units to preserve exact thresholds.
+  const monthlyNano = Math.round(monthlyBudget * NANO_PER_CREDIT);
+  const nano = Math.round(spent * NANO_PER_CREDIT);
+  if (monthlyNano / NANO_PER_CREDIT === monthlyBudget && nano / NANO_PER_CREDIT === spent) {
+    return nano * periods * 100 / monthlyNano;
+  }
+  return spent * periods * 100 / monthlyBudget;
+}
+
+/**
  * Compares spend with the budget.
  * @param {Summary} summary
  * @param {Budget} budget
@@ -503,20 +519,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
  */
 function computeStatus(summary, budget, now = new Date()) {
   const dayBudget = budget.monthlyBudget / budget.workdays;
-  // Divide last in the store's native units so an exact threshold is not
-  // missed due to rounding the daily share or the fraction before scaling.
-  const monthlyNano = Math.round(budget.monthlyBudget * NANO_PER_CREDIT);
-  /** @param {number} spent @param {number} periods */
-  const percentage = (spent, periods) => {
-    if (budget.monthlyBudget <= 0 || periods <= 0) return 0;
-    const nano = Math.round(spent * NANO_PER_CREDIT);
-    if (monthlyNano / NANO_PER_CREDIT === budget.monthlyBudget && nano / NANO_PER_CREDIT === spent) {
-      return nano * periods * 100 / monthlyNano;
-    }
-    return spent * periods * 100 / budget.monthlyBudget;
-  };
-  const dayPct = percentage(summary.dayCredits, budget.workdays);
-  const monthPct = percentage(summary.monthCredits, 1);
+  const dayPct = budgetPercent(summary.dayCredits, budget.monthlyBudget, budget.workdays);
+  const monthPct = budgetPercent(summary.monthCredits, budget.monthlyBudget);
   const cycle = billingCycle(budget.billingCycleStartDay ?? budget.cycleStartDay, now);
   // Count local calendar dates, including today, even across 23- and 25-hour days.
   /** @param {Date} date */
@@ -613,4 +617,4 @@ function formatSpentCredits(amount) {
   return smallCredits.format(amount);
 }
 
-module.exports = { formatBudgetPercent, formatSpentCredits, formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+module.exports = { budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };

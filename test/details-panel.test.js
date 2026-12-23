@@ -602,3 +602,24 @@ test('partial cost uses priced calls and distinguishes unavailable spend from ze
   const free = await renderDetails({ totals: { calls: 1, pricedCalls: 1, credits: 0 } });
   assert.ok(free.includes('Cost</div><div class="v">$0.00</div>'));
 });
+
+test('detail rows keep missing prices distinct from zero and floor historical budget labels', async () => {
+  const { commands, pending, webview } = fixture({ monthlyBudget: 100, workdays: 20 });
+  const opened = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData({
+    totals: { calls: 4, credits: 3 },
+    byFinish: [{ finishReason: 'unpriced', calls: 1, credits: null }, { finishReason: 'free', calls: 1, credits: 0 }],
+    daily: [{ day: 'day-one', credits: 4.999 }, { day: 'day-two', credits: null }],
+    monthly: [{ month: 'month-one', credits: 74.99 }, { month: 'month-two', credits: null }],
+    weekday: [{ weekday: 1, calls: 1, days: 1, credits: null }],
+  }));
+  await opened;
+  const row = (/** @type {string} */ label) => webview.html.split('<tr>').find(s => s.startsWith('<td>' + label + '</td>'))?.split('</tr>')[0] ?? '';
+  assert.match(row('day-one'), />99%<\/td>/);
+  assert.match(row('month-one'), />74%<\/td>/);
+  assert.match(row('free'), /\$0\.00.*0\.0%/);
+  for (const label of ['unpriced', 'day-two', 'month-two', 'Monday']) {
+    assert.match(row(label), /—<\/td><td class="n">—<\/td>/);
+    assert.doesNotMatch(row(label), /\$0\.00|>0%|>0\.0%/);
+  }
+});
