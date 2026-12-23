@@ -386,3 +386,28 @@ test('failed history import leaves a retry available and clears the error after 
   assert.doesNotMatch(webview.html, /History import failed/);
   assert.match(webview.html, /rebuilt/);
 });
+
+test('chart bars stay empty for zero and missing data while retaining tiny positive values', async () => {
+  const values = [1000, 0, null, 0.1];
+  const html = await renderDetails({
+    byModel: values.map(credits => ({ model: 'sample', credits })),
+    vscode: { totals: { requests: 4 }, byWorkspace: [], daily: [],
+      byModel: values.map(promptTokens => ({ model: 'sample', promptTokens })) },
+  });
+  const widths = Array.from(html.matchAll(/<td class="bar"[^>]*><span style="width:([\d.]+)%"/g), match => Number(match[1]));
+  assert.deepEqual(widths, [100, 0, 0, 0.5, 100, 0, 0, 0.5]);
+});
+
+test('each chart scale is computed once per table even for long histories', async () => {
+  let costReads = 0;
+  let tokenReads = 0;
+  const daily = Array.from({ length: 100 }, (_, i) => ({
+    day: String(i), get credits() { costReads++; return i; },
+  }));
+  const chatDays = daily.map(({ day }) => ({
+    day, get promptTokens() { tokenReads++; return Number(day); },
+  }));
+  await renderDetails({ daily, vscode: { totals: { requests: 100 }, daily: chatDays, byModel: [], byWorkspace: [] } });
+  assert.ok(costReads < daily.length * 10, String(costReads));
+  assert.ok(tokenReads < chatDays.length * 10, String(tokenReads));
+});

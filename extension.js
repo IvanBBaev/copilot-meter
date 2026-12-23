@@ -570,7 +570,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
    * @param {string} title
    */
   const bar = (value, max, title) =>
-    `<td class="bar" title="${escapeHtml(title)}"><span style="width:${max > 0 ? Math.max(0.5, (Number(value) / max) * 100).toFixed(1) : 0}%"></span></td>`;
+    `<td class="bar" title="${escapeHtml(title)}"><span style="width:${max > 0 && value > 0 ? Math.max(0.5, (Number(value) / max) * 100).toFixed(1) : 0}%"></span></td>`;
 
   /**
    * @param {string[]} head Column titles; a leading "#" right-aligns the column.
@@ -581,7 +581,20 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
       ? `<table><tr>${head.map((h) => (h.startsWith('#') ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`)).join('')}</tr>${rows.join('')}</table>`
       : '<p class="muted">No data for this period.</p>';
 
-  const maxOf = (/** @type {Array<Record<string, any>>} */ rows) => Math.max(0, ...rows.map((r) => Number(r.credits || 0)));
+  // Share each table's scale across its rows for this render only.
+  /** @param {'credits'|'promptTokens'} field */
+  function maximumFor(field) {
+    /** @type {Map<Array<Record<string, any>>, number>} */
+    const scales = new Map();
+    return (/** @type {Array<Record<string, any>>} */ rows) => {
+      const known = scales.get(rows);
+      if (known !== undefined) return known;
+      const max = rows.reduce((largest, row) => Math.max(largest, Number(row[field] || 0)), 0);
+      scales.set(rows, max);
+      return max;
+    };
+  }
+  const maxOf = maximumFor('credits');
 
   const prompts = Number(t.prompts || 0);
   const calls = Number(t.calls || 0);
@@ -664,7 +677,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   const v = d.vscode;
   const vt = v.totals || {};
   const toolSamples = Number(vt.toolRoundSamples || 0);
-  const maxTok = (/** @type {Array<Record<string, any>>} */ rows) => Math.max(0, ...rows.map((r) => Number(r.promptTokens || 0)));
+  const maxTok = maximumFor('promptTokens');
   const vscodeHtml = Number(vt.requests || 0) === 0
     ? '<p class="muted">No VS Code Chat requests with token data in this period.</p>'
     : `<div class="tiles">
