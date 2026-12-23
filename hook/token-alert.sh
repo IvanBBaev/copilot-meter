@@ -94,7 +94,14 @@ if [ "$EVENT" = "preToolUse" ]; then
   (( HARD_PAUSED_UNTIL > now )) && exit 0
   # A cached decision applies only to the same local day and hard-stop settings.
   limits="$CYCLE_DAY:$HARD_SESSION:$HARD_DAY:$HARD_MONTH:$HARD_MAX_EFFORT:$HARD_ASK:$HARD_REPEAT:$USD_PER_CREDIT"
-  policy="$local_day:$limits"
+  # A newer Continue all decision must also invalidate cached denials in
+  # other sessions. Recheck spend before applying it, even on a cache miss.
+  all_file="$STATE_DIR/allow-all"
+  global_choice=""
+  if [ -r "$all_file" ]; then
+    IFS= read -r global_choice < "$all_file"
+  fi
+  policy="$local_day:$limits:${global_choice//|/:}"
   if [ -n "$session_id" ] && [ -r "$cache" ]; then
     IFS='|' read -r cached_at cached_policy cached_ttl cached_reason < "$cache"
     if [[ "$cached_policy" = "$policy" && "$cached_at" =~ ^[0-9]+$ ]] &&
@@ -163,7 +170,6 @@ if [ "$EVENT" = "preToolUse" ]; then
     [ -n "$session_id" ] || return 0
     printf '%s|%s|%s|%s\n' "$(date +%s)" "$policy" "$1" "$2" > "$cache"
   }
-  all_file="$STATE_DIR/allow-all"
 
   reason=""
   if reached "$sess_cr" "$HARD_SESSION"; then

@@ -319,3 +319,18 @@ test('only a matching continuation survives the temporary decision cache', optio
   fs.unlinkSync(cache);
   assert.equal(hook.checkStop('DAY'), '');
 });
+
+test('continuing all sessions supersedes a cached denial in another session', options, (t) => {
+  const hook = fixture(t, 1000000000, '10', '1');
+  assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
+  assert.equal(hook.checkStop('DAY', false, true, 'another'), '');
+  assert.equal(hook.checkStop('DAY'), '');
+});
+
+test('a new global choice still checks the current repeat threshold', options, (t) => {
+  const hook = fixture(t, 1000000000, '10', '1');
+  assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
+  assert.equal(hook.checkStop('DAY', false, true, 'another'), '');
+  execFileSync('sqlite3', [hook.dbPath, 'UPDATE assistant_usage_events SET total_nano_aiu = 2000000000']);
+  assert.equal(JSON.parse(hook.checkStop('DAY')).permissionDecision, 'deny');
+});
