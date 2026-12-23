@@ -1304,6 +1304,19 @@ class Hook {
     writeAtomic(this.cacheFile(), `${Math.floor(Date.now() / 1000) + seconds}|${reason.replace(/[\r\n]+/g, ' ')}\n`);
   }
 
+  /**
+   * The name of the payload's working folder, so the user can tell which session asks; '' when
+   * unknown. Not the session's summary: it can hold prompt text, and the hook does not know
+   * hidePrompts. A name with control or invisible characters, or with < or > (kdialog could read
+   * it as markup), is left out.
+   */
+  folderName() {
+    const name = (this.platform === 'win32' ? path.win32 : path.posix).basename(this.cwd);
+    if (/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f<>]/.test(name)) return '';
+    const chars = [...name];
+    return chars.length > 60 ? `${chars.slice(0, 57).join('')}...` : name;
+  }
+
   /** Whether VS Code is open: 'yes', 'no', or 'unreadable' when its heartbeat is missing or malformed. */
   vscodeAlive() {
     const text = (readOwnSmall(path.join(this.state, 'vscode-alive')) || '').trim();
@@ -1339,11 +1352,12 @@ class Hook {
    * Anything but a valid answer is ignored, so a wrongly answered question ends as unanswered,
    * like a system dialog that times out. `gone`: VS Code was closed meanwhile. The caller removes both files.
    * @param {string} id @param {string} text @param {string} allow The Allow button's label.
+   * @param {string} folder The session's folder name, '' when unknown.
    * @param {boolean} both Whether the limit can be lifted for this session or for all of them.
    * @param {() => boolean} lifted Whether another session's answer has lifted the limit meanwhile.
    * @returns {Promise<Answer|'gone'|'lifted'>}
    */
-  async askVsCode(id, text, allow, both, lifted) {
+  async askVsCode(id, text, allow, folder, both, lifted) {
     const valid = both ? ['stop', 'allow-session', 'allow-all'] : ['stop', 'allow'];
     const ask = path.join(this.state, `vscode-ask-${id}.json`);
     const answerFile = path.join(this.state, `vscode-answer-${id}.json`);
@@ -1351,7 +1365,7 @@ class Hook {
     const at = Math.floor(Date.now() / 1000);
     const expires = at + this.cfg.askTimeout;
     const started = process.uptime(); // a clock set back must not prolong the wait
-    writeAtomic(ask, `${JSON.stringify({ id, at, expires, text, allow, ...(both ? { both } : {}) })}\n`);
+    writeAtomic(ask, `${JSON.stringify({ id, at, expires, text, allow, ...(folder ? { folder } : {}), ...(both ? { both } : {}) })}\n`);
     if (!exists(ask)) return 'failed';
     let missed = 0;
     for (;;) {
@@ -1501,10 +1515,11 @@ class Hook {
     const inVsCode = cfg.ask && !cfg.systemAlerts;
     // There the user chooses between this session and all of them. Max effort is lifted per session only.
     const both = inVsCode && !!this.sessionId && scope !== 'effort';
+    const folder = this.folderName();
     const dialog = cfg.ask && !inVsCode
       ? this.ui.dialog({
           title: `${TITLE}: hard stop`,
-          message: `${reason}\n\n${spent}\n\n${scopeText} No answer in ${cfg.askTimeout} seconds stops this session.`,
+          message: `${reason}\n\n${spent}${folder && `\nFolder: ${folder}`}\n\n${scopeText} No answer in ${cfg.askTimeout} seconds stops this session.`,
           allowLabel: button,
           timeoutSec: cfg.askTimeout,
         })
@@ -1639,7 +1654,7 @@ class Hook {
 
       this.log(`hard stop asked (${scope}, session ${sid}): ${reason} ${spent}`);
       let failure = '';
-      const answer = !dialog ? await this.askVsCode(askId, `${reason} ${spent}`, button, both, () => allowed(scope)) : await new Promise((/** @type {(a: Answer) => void} */ resolve) => {
+      const answer = !dialog ? await this.askVsCode(askId, `${reason} ${spent}`, button, folder, both, () => allowed(scope)) : await new Promise((/** @type {(a: Answer) => void} */ resolve) => {
         let out = '';
         let done = false;
         const finish = (/** @type {Answer} */ a) => {

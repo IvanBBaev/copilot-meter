@@ -35,6 +35,7 @@ Copilot CLI hook**. The hook is now version 5, and most changes to alerts and ha
 - The question at a limit is a dialog in VS Code: **Stop** (the default, also Escape), **Continue this session**
   or **Continue all sessions**. No answer within 60 seconds counts as Stop. With `hookSystemAlerts` on, a system
   dialog asks instead.
+- The question names the folder of the session that asks.
 - Continuing lifts only the limit that was reached, and you are asked again after another $20
   (`hardStopRepeatUsd`) instead of $1,000. A max-effort block can be lifted for this session only.
 - While VS Code is closed a call over the limit is refused at once. The refusal names a terminal command that

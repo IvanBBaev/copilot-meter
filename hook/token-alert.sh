@@ -987,6 +987,19 @@ if [ "$EVENT" = "preToolUse" ]; then
         AND json_type(j, '\$.answer') = 'text' AND json_extract(j, '\$.answer') IN ($answers);" \
       | "$SQLITE" -safe -batch -noheader -list :memory: 2>/dev/null
   }
+  # The name of the payload's working folder, so the user can tell which session asks; nothing when
+  # unknown. Not the session's summary: it can hold prompt text, and the hook does not know
+  # hidePrompts. A name with control or invisible characters, or with < or > (kdialog could read it
+  # as markup), is left out.
+  folder_name() {
+    [ -n "$cwd_hex" ] || return 0
+    "$SQLITE" -safe -batch -noheader -list :memory: "
+      WITH c(c) AS (SELECT rtrim(CAST(X'$cwd_hex' AS TEXT), '/')),
+      n(n) AS (SELECT substr(c, length(rtrim(c, replace(c, '/', ''))) + 1) FROM c)
+      SELECT CASE WHEN n GLOB '*[<>' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || char(8203) || '-' || char(8207)
+                    || char(8232) || '-' || char(8238) || char(8288) || '-' || char(8303) || ']*' THEN ''
+                  WHEN length(n) > 60 THEN substr(n, 1, 57) || '...' ELSE n END FROM n;" 2>/dev/null
+  }
   # Asks the hard-stop question in VS Code: writes state/vscode-ask-<id>.json and polls for
   # state/vscode-answer-<id>.json, {"id","answer"}, until the question expires. The answer is "stop"
   # or "allow"; a question with "both": true takes "stop", "allow-session" (this session only) or
@@ -996,7 +1009,8 @@ if [ "$EVENT" = "preToolUse" ]; then
   # removes both files.
   ask_vscode() { # text, label of the Allow button
     local at expires missed=0 polls=0 over alive answers="'stop', 'allow'" extra=""
-    [ "$both" = 1 ] && { answers="'stop', 'allow-session', 'allow-all'"; extra=',"both":true'; }
+    [ -n "$folder" ] && extra=",\"folder\":\"$(json_str "$folder")\""
+    [ "$both" = 1 ] && { answers="'stop', 'allow-session', 'allow-all'"; extra="$extra,\"both\":true"; }
     drop_ask_leftovers
     at=$(date +%s)
     expires=$(( at + HARD_ASK_TIMEOUT ))
@@ -1144,12 +1158,15 @@ if [ "$EVENT" = "preToolUse" ]; then
   (( HOOK_BUDGET_SEC - SECONDS > HARD_ASK_TIMEOUT )) || deny "$msg_no_time" 5
   [ "$in_vscode" = 0 ] || vscode_alive || block_no_vscode
 
+  folder="$(folder_name)"
   log "hard stop asked ($scope, session $sid): $reason $spent"
   if [ "$in_vscode" = 1 ]; then
     ask_vscode "$reason $spent" "$button"
   else
     d_title="$TITLE: hard stop"
-    d_text="$reason"$'\n\n'"$spent"$'\n\n'"$scope_text No answer in $HARD_ASK_TIMEOUT seconds stops this session."
+    where=""
+    [ -n "$folder" ] && where=$'\n'"Folder: $folder"
+    d_text="$reason"$'\n\n'"$spent$where"$'\n\n'"$scope_text No answer in $HARD_ASK_TIMEOUT seconds stops this session."
     asked_at=$SECONDS
     # Without --default-cancel Enter would press Allow in zenity.
     case "$program" in

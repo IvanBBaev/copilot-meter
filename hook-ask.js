@@ -32,7 +32,8 @@ const ASK_RE = /^vscode-ask-([A-Za-z0-9-]{16,64})\.json$/;
 /**
  * both: the hook can also lift a limit for one session or for all of them, so both buttons are
  * shown and the answer is "allow-session" or "allow-all". Without it the hook lifts what `allow` says.
- * @typedef {{ id: string, at: number, expires: number, text: string, allow: string, both: boolean }} Ask
+ * folder: the name of the asking session's folder; '' when unknown or from an older hook.
+ * @typedef {{ id: string, at: number, expires: number, text: string, allow: string, both: boolean, folder?: string }} Ask
  */
 /** @typedef {'stop' | 'allow' | 'allow-session' | 'allow-all'} Answer */
 
@@ -92,7 +93,8 @@ function readAsk(stateDir, id, now) {
   const text = plainText(v.text, 500);
   const allow = plainText(v.allow, 60);
   if (!text || !allow || allow === STOP || fs.existsSync(path.join(stateDir, `vscode-answer-${id}.json`))) return null;
-  return { id, at: v.at, expires: v.expires, text, allow, both: v.both === true };
+  const folder = typeof v.folder === 'string' ? plainText(v.folder, 120) : '';
+  return { id, at: v.at, expires: v.expires, text, allow, both: v.both === true, folder };
 }
 
 /**
@@ -132,8 +134,9 @@ function answerAsk(stateDir, id, answer, now) {
 }
 
 /**
- * The dialog for a question: what was reached, the amounts, and what continuing means, each in its
- * own paragraph. Stop comes first: it is the default button, and Escape and Cancel mean the same.
+ * The dialog for a question: what was reached, the amounts with the session's folder, and what
+ * continuing means, each in its own paragraph. Stop comes first: it is the default button, and
+ * Escape and Cancel mean the same.
  * @param {Ask} a
  * @returns {{ title: string, detail: string, buttons: Array<{ title: string, answer: Answer }> }}
  */
@@ -150,9 +153,10 @@ function dialogOf(a) {
   const go = a.both && !effort ? [{ title: 'Continue this session', answer: 'allow-session' }, { title: 'Continue all sessions', answer: 'allow-all' }]
     : more || rest || effort ? [{ title: effort || /in this session|of this session/.test(a.allow) ? 'Continue this session' : 'Continue all sessions', answer: 'allow' }]
       : [{ title: a.allow, answer: 'allow' }];
+  const where = a.folder ? `\nFolder: ${a.folder}` : '';
   return {
     title: 'Copilot Spend Guard: hard stop',
-    detail: [...(parts ? [parts[1], parts[2]] : [a.text]), `${then} ${until}`.trim()].join('\n\n'),
+    detail: [...(parts ? [parts[1], parts[2] + where] : [a.text + where]), `${then} ${until}`.trim()].join('\n\n'),
     buttons: [{ title: STOP, answer: 'stop' }, ...go],
   };
 }
