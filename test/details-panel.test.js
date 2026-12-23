@@ -5,10 +5,17 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-function fixture() {
+function fixture(settings = {}) {
   const commands = new Map();
+  /** @type {Map<Function, number>} */
+  const timers = new Map();
+  const schedule = (/** @type {Function} */ run, /** @type {number} */ delay) => {
+    timers.set(run, delay);
+    return run;
+  };
   /** @type {Map<string, unknown>} */
   const config = new Map([['importHistory', false]]);
+  for (const [key, value] of Object.entries(settings)) config.set(key, value);
   /** @type {Array<{period: string, resolve: (value: unknown) => void, reject: (error: string) => void}>} */
   const pending = [];
   const webview = {
@@ -17,13 +24,15 @@ function fixture() {
   };
   const vscode = {
     ThemeColor: class {}, StatusBarAlignment: {}, ViewColumn: {},
-    commands: { registerCommand: commands.set.bind(commands) },
+    commands: {
+      registerCommand(/** @type {string} */ name, /** @type {Function} */ run) { commands.set(name, run); },
+    },
     workspace: {
       getConfiguration: () => ({ get: (/** @type {string} */ key, /** @type {unknown} */ fallback) => config.get(key) ?? fallback }),
       onDidChangeConfiguration(/** @type {Function} */ listener) { commands.set('configuration', listener); },
     },
     window: {
-      createStatusBarItem: () => ({ show() {}, hide() {} }),
+      createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
       createWebviewPanel: () => ({ webview, onDidDispose() {} }),
       onDidChangeWindowState() {},
     },
@@ -42,13 +51,46 @@ function fixture() {
   }));
   const sandbox = {
     module: { exports: /** @type {any} */ ({}) }, require: modules.get.bind(modules),
-    process: { platform: 'darwin', env: {} }, setInterval() {}, setTimeout() {}, clearInterval() {},
+    process: { platform: 'darwin', env: {} }, setInterval: schedule, setTimeout: schedule,
+    clearInterval: timers.delete.bind(timers), clearTimeout: timers.delete.bind(timers),
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension'), 'utf8'), sandbox);
-  sandbox.module.exports.activate({ subscriptions: [], globalStorageUri: { fsPath: '/fixture' }, globalState: new Map() });
+  /** @type {Array<{dispose(): void} | undefined>} */
+  const subscriptions = [];
+  sandbox.module.exports.activate({ subscriptions, globalStorageUri: { fsPath: '/fixture' }, globalState: new Map() });
 
-  return { commands, config, pending, webview };
+  return { commands, config, pending, webview, timers, subscriptions };
 }
+
+test('refresh repeats at the configured interval and rescheduling cancels the previous timer', () => {
+  const { commands, config, timers } = fixture();
+  const refresh = [...timers].find(([, delay]) => delay === 30000);
+  assert.ok(refresh);
+  timers.delete(refresh[0]);
+  refresh[0]();
+  assert.ok([...timers.values()].includes(30000));
+  config.set('refreshSeconds', 45);
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  assert.deepEqual([...timers.values()].sort((a, b) => a - b), [5000, 45000]);
+});
+
+test('long refresh intervals never overflow into a one-millisecond timer', () => {
+  const month = 30 * 24 * 60;
+  const { timers, subscriptions } = fixture({
+    refreshSeconds: month * 60, importHistory: true, historyRebuildMinutes: month,
+  });
+  const max = 2147483647;
+  assert.ok([...timers.values()].every((delay) => delay > 0 && delay <= max));
+  const chunks = [...timers].filter(([, delay]) => delay === max);
+  assert.equal(chunks.length, 2);
+  for (const [run] of chunks) {
+    timers.delete(run);
+    run();
+  }
+  assert.deepEqual([...timers.values()].sort((a, b) => a - b), [5000, month * 60000 - max, month * 60000 - max]);
+  for (const item of subscriptions) item?.dispose();
+  assert.equal(timers.size, 0);
+});
 
 /** @param {Record<string, unknown>} [overrides] */
 async function renderDetails(overrides = {}) {

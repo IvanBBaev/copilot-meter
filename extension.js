@@ -111,6 +111,27 @@ function highestLevel(pct, levels) {
   return hit;
 }
 
+/**
+ * Node converts intervals above its signed 32-bit limit to one millisecond.
+ * Wait in chunks so a monthly rebuild still runs once a month.
+ * @param {() => Promise<void>} run
+ * @param {number} interval
+ */
+function repeat(run, interval) {
+  /** @type {NodeJS.Timeout} */
+  let timer;
+  const wait = (remaining = interval) => {
+    const delay = Math.min(remaining, 2147483647);
+    timer = setTimeout(() => {
+      if (remaining > delay) return wait(remaining - delay);
+      wait();
+      void run();
+    }, delay);
+  };
+  wait();
+  return () => clearTimeout(timer);
+}
+
 /** @param {vscode.ExtensionContext} context */
 function activate(context) {
   // Notifications, the sqlite3 command line and the Copilot/VS Code storage paths used here are macOS ones.
@@ -121,8 +142,8 @@ function activate(context) {
   let cfg = readConfig();
   let item = createItem();
   let lamps = createLamps();
-  /** @type {NodeJS.Timeout | undefined} */
-  let timer;
+  /** @type {(() => void) | undefined} */
+  let stopRefresh;
   /** @type {vscode.WebviewPanel | undefined} */
   let panel;
   /** @type {Period} */
@@ -133,8 +154,8 @@ function activate(context) {
   /** @type {import('./history').HistoryStats | null} */
   let historyStats = null;
   let rebuilding = false;
-  /** @type {NodeJS.Timeout | undefined} */
-  let historyTimer;
+  /** @type {(() => void) | undefined} */
+  let stopHistory;
   /** Sessions already warned about, so each warning shows once per session. */
   const warnedMaxEffort = new Set();
   const warnedContext = new Set();
@@ -431,10 +452,10 @@ function activate(context) {
   }
 
   function schedule() {
-    if (timer) clearInterval(timer);
-    timer = setInterval(refresh, cfg.refreshSeconds * 1000);
-    if (historyTimer) clearInterval(historyTimer);
-    historyTimer = setInterval(rebuildHistory, cfg.historyRebuildMinutes * 60 * 1000);
+    stopRefresh?.();
+    stopHistory?.();
+    stopRefresh = repeat(refresh, cfg.refreshSeconds * 1000);
+    stopHistory = cfg.importHistory ? repeat(rebuildHistory, cfg.historyRebuildMinutes * 60000) : undefined;
   }
 
   context.subscriptions.push(
@@ -469,13 +490,19 @@ function activate(context) {
       if (panel) renderSafe(panel);
     }),
     vscode.window.onDidChangeWindowState((s) => { if (s.focused) refresh(); }),
-    { dispose: () => { if (timer) clearInterval(timer); if (historyTimer) clearInterval(historyTimer); item.dispose(); for (const it of Object.values(lamps)) it.dispose(); } }
+    { dispose: () => {
+      stopRefresh?.();
+      stopHistory?.();
+      clearTimeout(startup);
+      item.dispose();
+      for (const it of Object.values(lamps)) it.dispose();
+    } }
   );
 
   schedule();
   refresh();
   // Parsing older sessions takes a second or two; keep it off the startup path.
-  setTimeout(rebuildHistory, 5000);
+  const startup = setTimeout(rebuildHistory, 5000);
   writeHookConfig(cfg, pausedUntil());
 }
 
