@@ -83,6 +83,14 @@ if [[ "$CYCLE_DAY" =~ ^0*([1-9]|1[0-9]|2[0-8])([.]0+)?$ ]]; then
 else
   CYCLE_DAY=1
 fi
+# Compare decimal epoch seconds on the same whole-second clock as date.
+# Round a fractional deadline up so the pause never ends early.
+if [[ "$HARD_PAUSED_UNTIL" =~ ^0*([0-9]{1,12})([.][0-9]+)?$ ]]; then
+  HARD_PAUSED_UNTIL=$((10#${BASH_REMATCH[1]}))
+  [[ "${BASH_REMATCH[2]:-}" =~ [1-9] ]] && (( HARD_PAUSED_UNTIL += 1 ))
+else
+  HARD_PAUSED_UNTIL=0
+fi
 
 [ -r "$DB" ] || exit 0
 

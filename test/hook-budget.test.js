@@ -381,3 +381,17 @@ test('the hook report includes the local date of a pause expiry', options, (t) =
   const local = execFileSync('/bin/date', ['-r', String(until), '+%Y-%m-%d %H:%M'], { encoding: 'utf8' });
   assert.ok(hook.run('report').includes('Hard stops: paused until ' + local.trim()));
 });
+
+test('padded decimal pause times agree in reports and hard-stop decisions', options, (t) => {
+  const hook = fixture(t, 1000000000, '10', '1');
+  const config = path.join(path.dirname(hook.dbPath), 'config.env');
+  const until = Math.floor(Date.now() / 60000) * 60 + 86400;
+  const local = execFileSync('/bin/date', ['-r', String(until), '+%Y-%m-%d %H:%M'], { encoding: 'utf8' });
+  for (const value of ['0' + until, until + '.0', '00' + until + '.00', (until - 1) + '.5']) {
+    fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP=1\nTOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=' + value);
+    assert.equal(hook.checkStop('SESSION'), '');
+    assert.ok(hook.run('report').includes('Hard stops: paused until ' + local.trim()));
+  }
+  fs.writeFileSync(config, 'TOKEN_ALERT_HARD_STOP_PAUSED_UNTIL=00008.0');
+  assert.equal(JSON.parse(hook.checkStop('SESSION')).permissionDecision, 'deny');
+});
