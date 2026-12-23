@@ -483,3 +483,20 @@ test('partial journal measurements retain the other token count from the same sn
     { request_id: 'b', prompt_tokens: 20, output_tokens: 8 },
   ]);
 });
+
+test('large journal splices retain every entry and later edits', async (t) => {
+  const f = fixture(t);
+  const file = path.join(f.chats, 'large.jsonl');
+  const count = 200000;
+  const ops = [
+    { kind: 0, v: { requests: [{ requestId: 'keep' }, { requestId: 'replace' }] } },
+    { kind: 2, k: ['requests'], i: 1, v: Array(count).fill(null) },
+    { kind: 1, k: ['requests', count], v: { requestId: 'last' } },
+  ];
+  fs.writeFileSync(file, ops.map((op) => JSON.stringify(op)).join('\n'));
+  const state = await require('../history').loadChatSession(file);
+  assert.equal(state.requests.length, count + 1);
+  assert.equal(state.requests[0].requestId, 'keep');
+  assert.equal(state.requests[1], null);
+  assert.equal(state.requests[count].requestId, 'last');
+});

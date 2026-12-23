@@ -192,7 +192,10 @@ async function loadChatSession(file) {
       if (!Array.isArray(target[last])) target[last] = [];
       const arr = target[last];
       if (typeof op.i === 'number') arr.length = Math.min(arr.length, op.i);
-      if (Array.isArray(op.v)) arr.push(...op.v);
+      // A spread call can exceed the engine's argument limit after truncation.
+      if (Array.isArray(op.v)) {
+        for (const item of op.v) arr.push(item);
+      }
     } else if (op.kind === 3) {
       delete target[last];
     }
