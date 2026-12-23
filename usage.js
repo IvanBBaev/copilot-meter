@@ -13,7 +13,7 @@
 
 const fs = require('fs');
 const db = require('./db');
-const { computeStatus, toBudget, billingCycle, insights } = require('./stats');
+const { computeStatus, toBudget, billingCycle, insights, isoWeek } = require('./stats');
 /** @typedef {import('./stats').Budget} Budget */
 /** @typedef {import('./stats').Status} Status */
 
@@ -415,8 +415,10 @@ function getSummary(dbPath, historyPath = '', opts = {}) {
 /**
  * @typedef {Object} Details
  * @property {Period} period
- * @property {Record<string, any>} totals Calls, credits, tokens, latency, sessions, prompts and activity.
- * @property {Record<string, any>} percentiles p50/p95 of latency and context size.
+ * @property {Record<string, any>} totals Calls, credits, tokens, latency, sessions, prompts and activity. totalDurationMs is
+ *   model time, which counts parallel calls each; busyMs is the time with at least one call running.
+ * @property {Record<string, any>} percentiles p50/p95 of latency and context size, p50/p90 of model calls per prompt.
+ * @property {{ calls: number, credits: number }} [coldStarts] Calls that read less than 10% of their input from the prompt cache.
  * @property {Array<Record<string, any>>} byTokenType Cost split into input / cache read / cache write / output.
  * @property {Array<Record<string, any>>} byInitiator user / agent / sub-agent / compaction.
  * @property {Array<Record<string, any>>} byEffort
@@ -492,6 +494,40 @@ function periodPercentiles(conn) {
     durationP50: quantile(sd, 0.5), durationP95: quantile(sd, 0.95), ttftP95: quantile(st, 0.95),
     contextP50: quantile(si, 0.5), contextP95: quantile(si, 0.95),
   };
+}
+
+/**
+ * Prompts of the period table pe and how many model calls each made. A prompt is a turn with a call
+ * in the period, so prompts, calls and cost all cover the same time (DATA-12).
+ * @param {any} conn
+ */
+function promptStats(conn) {
+  const calls = Float64Array.from(conn.prepare('SELECT COUNT(*) AS n FROM pe WHERE turn_index IS NOT NULL GROUP BY session_id, turn_index ORDER BY n').all(),
+    (/** @type {any} */ r) => r.n);
+  return { prompts: calls.length, callsPerPromptP50: quantile(calls, 0.5), callsPerPromptP90: quantile(calls, 0.9) };
+}
+
+/**
+ * Time during which at least one call of the period table pe was running. Calls of sub-agents
+ * overlap, so this is less than the sum of the durations (DATA-4). created_at is the end of a call.
+ * @param {any} conn
+ */
+function busyMs(conn) {
+  /** @type {Array<[number, number]>} */
+  const spans = [];
+  for (const r of conn.prepare('SELECT created_at AS t, duration_ms AS d FROM pe WHERE duration_ms > 0').iterate()) {
+    const end = Date.parse(r.t);
+    if (!Number.isNaN(end)) spans.push([end - num(r.d), end]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  let busy = 0;
+  let until = -Infinity;
+  for (const [start, end] of spans) {
+    if (end <= until) continue;
+    busy += end - Math.max(start, until);
+    until = end;
+  }
+  return busy;
 }
 
 /**
@@ -592,6 +628,10 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
         MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
       FROM pe e`);
     const percentiles = q('percentiles', () => [periodPercentiles(conn)]);
+    const prompts = q('prompts', () => [promptStats(conn)])[0] || {};
+    const busy = q('busy', () => [{ ms: busyMs(conn) }])[0] || {};
+    const coldStarts = q('coldStarts', `SELECT COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits
+      FROM pe e WHERE e.input_tokens > 0 AND e.cache_read_tokens < e.input_tokens * 0.1`)[0];
     // Parsed here rather than with json_extract per element, which is four times slower.
     const byTokenType = q('byTokenType', () => tokenTypeSplit(conn, since));
     const byInitiator = q('byInitiator', `SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
@@ -621,10 +661,10 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
       GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`);
     const topSessions = q('topSessions', `WITH top AS (
         SELECT e.session_id AS id, COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits,
-               MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt, MAX(e.input_tokens) AS maxContext
+               MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt, MAX(e.input_tokens) AS maxContext,
+               COUNT(DISTINCT e.turn_index) AS prompts
         FROM pe e GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, s.summary AS summary, s.cwd AS cwd, s.branch AS branch,
-        (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> '') AS prompts,
         ${has('session_files') ? '(SELECT COUNT(*) FROM main.session_files f WHERE f.session_id = top.id)' : '0'} AS files,
         ${latestEffortSql('top.id', hasHistory)} AS effort
       FROM top LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`);
@@ -646,15 +686,15 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
         COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
         SUM(e.output_tokens) AS outputTokens, COUNT(DISTINCT e.session_id) AS sessions
       FROM pe e GROUP BY day ORDER BY day DESC LIMIT 3700`);
-    const weekly = q('weekly', `SELECT strftime('%Y-W%W', e.lt) AS week, MIN(date(e.lt)) AS fromDay,
+    // Grouped by the week's Monday, so a week across New Year stays one row (DATA-13).
+    const weekly = q('weekly', `SELECT date(e.lt, 'weekday 0', '-6 days') AS week, MIN(date(e.lt)) AS fromDay,
         COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits
-      FROM pe e GROUP BY week ORDER BY week DESC LIMIT 520`);
+      FROM pe e GROUP BY 1 ORDER BY 1 DESC LIMIT 520`)
+      .map((r) => ({ ...r, week: r.week ? isoWeek(new Date(`${r.week}T12:00:00`)).label : null }));
     const files = has('session_files') ? q('files', `WITH ${P} SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
       FROM main.session_files f, p WHERE replace(f.first_seen_at, ' ', 'T') >= p.s GROUP BY tool ORDER BY files DESC`) : [];
     const refs = has('session_refs') ? q('refs', `WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count
       FROM main.session_refs r, p WHERE replace(r.created_at, ' ', 'T') >= p.s GROUP BY refType ORDER BY count DESC`) : [];
-    const prompts = q('prompts', `WITH ${P} SELECT COUNT(*) AS prompts
-      FROM trn t, p WHERE replace(t.timestamp, ' ', 'T') >= p.s AND t.user_message <> ''`);
     const monthly = q('monthly', `SELECT strftime('%Y-%m', e.lt) AS month, COUNT(*) AS calls,
         COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, COUNT(DISTINCT e.session_id) AS sessions,
         COUNT(DISTINCT date(e.lt)) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
@@ -684,8 +724,9 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
 
     return {
       period,
-      totals: { ...(totals[0] || {}), prompts: Number(prompts[0]?.prompts || 0) },
-      percentiles: percentiles[0] || {},
+      totals: { ...(totals[0] || {}), prompts: num(prompts.prompts), busyMs: num(busy.ms) },
+      percentiles: { ...percentiles[0], callsPerPromptP50: prompts.callsPerPromptP50 ?? null, callsPerPromptP90: prompts.callsPerPromptP90 ?? null },
+      coldStarts: { calls: num(coldStarts?.calls), credits: num(coldStarts?.credits) },
       byTokenType, byInitiator, byEffort, byModel, byFinish, byContext, byRepo,
       topSessions, topPrompts, hourly, weekday, daily, weekly, files, refs, monthly,
       vscode: { totals: vscTotals[0] || {}, byModel: vscByModel, daily: vscDaily, byWorkspace: vscByWorkspace },

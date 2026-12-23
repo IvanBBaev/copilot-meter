@@ -154,6 +154,59 @@ test('QA-14: a call without a context size is not counted as "> 400K"', async ()
   close(d.totals.credits, 3);
 });
 
+test('DATA-12: prompts are the turns with a call in the period; calls per prompt has a median', async () => {
+  const today = new Date().toISOString();
+  const old = '2020-01-15T12:00:00.000Z';
+  const calls = (/** @type {number} */ turn, /** @type {number} */ n, at = today) => Array.from({ length: n }, () => ({ session_id: 's', turn_index: turn, credits: 1, created_at: at }));
+  const turn = (/** @type {number} */ i, /** @type {string} */ timestamp) => ({ session_id: 's', turn_index: i, user_message: 'p', timestamp });
+  const dbPath = createStore(tempDir(), {
+    events: [...calls(0, 1, old), ...calls(1, 1), ...calls(2, 2), ...calls(3, 30)],
+    // Turn 0 ended today although its call is old; turn 4 made no call.
+    turns: [turn(0, today), turn(1, today), turn(2, today), turn(3, today), turn(4, today)],
+  });
+  const d = await getDetails(dbPath, 'today');
+  assert.equal(d.totals.prompts, 3);
+  assert.equal(d.topSessions[0].prompts, 3);
+  assert.deepEqual([d.percentiles.callsPerPromptP50, d.percentiles.callsPerPromptP90], [2, 30]);
+  assert.match(usage.insights(d).join('\n'), /The median prompt triggers 2 model calls; one prompt in ten triggers 30 or more/);
+});
+
+test('DATA-4: busy time counts parallel calls once', async () => {
+  const at = (/** @type {number} */ sec) => new Date(Date.UTC(2026, 11, 1, 12, 0, sec)).toISOString();
+  const dbPath = createStore(tempDir(), {
+    events: [
+      { session_id: 's', duration_ms: 10000, created_at: at(10) }, // 0-10 s
+      { session_id: 's', duration_ms: 2000, created_at: at(6) }, // 4-6 s, inside the first
+      { session_id: 's', duration_ms: 7000, created_at: at(15) }, // 8-15 s
+      { session_id: 's', duration_ms: 5000, created_at: at(40) }, // 35-40 s
+      { session_id: 's', duration_ms: null, created_at: at(50) },
+    ],
+  });
+  const { totals } = await getDetails(dbPath, 'all');
+  assert.equal(totals.totalDurationMs, 24000);
+  assert.equal(totals.busyMs, 20000);
+});
+
+test('DATA-3: cold starts are the calls that read under 10% of their input from the cache', async () => {
+  const dbPath = createStore(tempDir(), {
+    events: [
+      { session_id: 's', credits: 5, input_tokens: 1000, cache_read_tokens: 0 },
+      { session_id: 's', credits: 2, input_tokens: 1000, cache_read_tokens: 99 },
+      { session_id: 's', credits: 1, input_tokens: 1000, cache_read_tokens: 100 },
+      { session_id: 's', credits: 1, input_tokens: 1000, cache_read_tokens: null },
+      { session_id: 's', credits: 1, input_tokens: null, cache_read_tokens: 0 },
+    ],
+  });
+  assert.deepEqual((await getDetails(dbPath, 'all')).coldStarts, { calls: 2, credits: 7 });
+});
+
+test('DATA-13: a week across New Year is one row with its ISO number', async () => {
+  const noon = (/** @type {number} */ y, /** @type {number} */ m, /** @type {number} */ d) => ({ session_id: 's', credits: 1, created_at: new Date(y, m - 1, d, 12).toISOString() });
+  const dbPath = createStore(tempDir(), { events: [noon(2026, 12, 14), noon(2026, 12, 30), noon(2027, 1, 3), noon(2027, 1, 4)] });
+  const d = await getDetails(dbPath, 'all');
+  assert.deepEqual(d.weekly.map((r) => [r.week, r.fromDay, r.calls]), [['2027-W01', '2027-01-04', 1], ['2026-W53', '2026-12-30', 2], ['2026-W51', '2026-12-14', 1]]);
+});
+
 /**
  * QA-6 fixture: session s1 is fully in the store (1 credit); s2 has rows in sessions and turns
  * but its usage only in events.jsonl (100 credits); s9 exists only in events.jsonl (100 credits).

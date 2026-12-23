@@ -319,11 +319,8 @@ function computeStatus(summary, budget, now = new Date()) {
  * the Details object. Every sentence states only what the cited figures show: shares of cost are
  * shares, not causes, and advice is worded as "may".
  *
- * Optional inputs a query may provide (the sentence that needs them is skipped or reworded
- * without them):
- * - `percentiles.callsPerPromptP50`, `percentiles.callsPerPromptP90`: model calls per prompt.
- * - `coldStarts`: `{ calls, credits }` of calls that read less than 10% of their input from the
- *   prompt cache.
+ * The calls-per-prompt percentiles and `coldStarts` are optional: the sentence that needs them is
+ * skipped or reworded without them.
  * @param {import('./usage').Details} d
  * @returns {string[]}
  */
@@ -373,7 +370,7 @@ function insights(d) {
     if (inputTokens > 0 && num(write.tokens) > 0) {
       s = `Cache writes are ${pct(write.credits)}% of the cost for ${Math.round((num(write.tokens) / inputTokens) * 100)}% of the input tokens.`;
     }
-    const cold = /** @type {{ calls?: number, credits?: number }|undefined} */ (/** @type {any} */ (d).coldStarts);
+    const cold = d.coldStarts;
     if (cold && num(cold.calls) > 0) {
       s += ` ${int(cold.calls)} calls that read less than 10% of their input from the cache (a new sub-agent or an expired cache) account for ${pct(cold.credits)}% of the cost.`;
     }
