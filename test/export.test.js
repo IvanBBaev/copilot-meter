@@ -4,7 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { tempDir, sqlite } = require('./helpers');
+const { tempDir, sqlite, createStore } = require('./helpers');
 const ex = require('../export');
 
 const NOW = new Date(2026, 11, 22, 12, 0, 0);
@@ -180,7 +180,7 @@ test('6.5: the export command writes the chosen format to the chosen file', asyn
   assert.ok(vs2.shown.some((s) => s.save && s.save.endsWith('copilot-spend-report-2026-11.md')));
   const text = fs.readFileSync(md, 'utf8');
   assert.match(text, /monthly report/);
-  assert.match(text, /\| Budget used \| 0\.3% \|/);
+  assert.match(text, /\| Budget used \| 0\.2% \|/);
   assert.doesNotMatch(text, /Nov work|fix, the/);
 
   // Cancelling the save dialog writes nothing.
@@ -233,4 +233,30 @@ test('the monthly report counts VS Code Chat of the cycle, except sessions the C
   const d = await ex.queryRange(db, '', nov, 15);
   const md = ex.markdownReport(d, { title: 't', label: 'l', range: nov, cfg, includePrompts: false, now: NOW, budget: { budgetCredits: 1900, usedPct: 1, overCredits: 0, chatCredits: 8 } });
   assert.match(md, /Local chat, counted in the budget \| \$0\.08/);
+});
+
+test('exports keep unrecorded figures apart from zero and leave future calls out of open periods', async () => {
+  const db = createStore(tempDir(), {
+    events: [
+      { session_id: 'a', turn_index: 0, model: 'm1', credits: 5, input_tokens: 10, created_at: new Date(2026, 10, 10, 12).toISOString() },
+      { session_id: 'a', turn_index: 1, model: 'm2', created_at: new Date(2026, 10, 11, 12).toISOString() },
+      { session_id: '  ', turn_index: 0, model: 'm1', credits: 1, created_at: new Date(2026, 10, 12, 12).toISOString().replace('T', ' ').replace('Z', '') },
+      { session_id: 'b', turn_index: 0, model: 'm1', credits: 9, created_at: new Date(2026, 11, 22, 15).toISOString() },
+    ],
+  });
+  const range = ex.cycleRange('previous', 1, NOW);
+  const d = await ex.queryRange(db, '', range, 15);
+  assert.deepEqual([d.totals.calls, d.totals.pricedCalls, d.totals.credits, d.totals.sessions, d.totals.prompts, d.totals.outputTokens], [3, 2, 6, 1, 2, null]);
+  assert.deepEqual(d.topSessions.map((r) => r.id), ['a'], 'calls without a session are no session');
+  assert.deepEqual(d.daily.map((r) => r.day), ['2026-11-12', '2026-11-11', '2026-11-10']);
+  const md = ex.markdownReport(d, { title: 't', label: 'l', range, cfg, includePrompts: false, now: NOW, budget: { budgetCredits: 1900, usedPct: 99.96, overCredits: 0 } });
+  assert.match(md, /\| Calls without a recorded cost \| 1 \|/);
+  assert.match(md, /\| m2 \| 1 \| — \| — \|/);
+  assert.match(md, /\| Output tokens \| — \|/);
+  assert.match(md, /\| Budget used \| 99% \|/);
+
+  assert.deepEqual(await ex.queryCalls(db, '', ex.periodRange('month', 1, NOW), NOW), []);
+  assert.equal((await ex.queryCalls(db, '', { start: null, end: null }, NOW)).length, 4);
+  const row = ex.callsCsv(await ex.queryCalls(db, '', { start: new Date(2026, 10, 11), end: new Date(2026, 10, 12) }), cfg).split('\r\n')[1];
+  assert.match(row, /,,,\d*$/, 'no price: credits and dollars are empty');
 });

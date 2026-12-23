@@ -17,6 +17,7 @@
  * - "Snooze today" silences budget alerts until local midnight in every window.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { usd, tokens, plainText } = require('./format');
@@ -214,15 +215,25 @@ function hookNotifiedEffort(stateDir, sid) {
 }
 
 /**
+ * Part of the marker names that keeps the alerts of another session store apart: '' for the default
+ * store, else a short hash, because the path itself can name the user.
+ * @param {Record<string, any>} cfg
+ */
+function storeKey(cfg) {
+  return cfg.dbPathRaw ? `s${crypto.createHash('sha256').update(path.resolve(String(cfg.dbPath))).digest('hex').slice(0, 12)}-` : '';
+}
+
+/**
  * Marker names: a billing month or day key and the budget, followed by the level. Levels are
  * percentages, so those shown for one budget say nothing about another.
  * @param {Date} now
  * @param {number} cycleStartDay
  * @param {number} budget Monthly budget in credits.
+ * @param {string} store From storeKey.
  */
-function periodPrefixes(now, cycleStartDay, budget) {
+function periodPrefixes(now, cycleStartDay, budget, store) {
   const b = `b${Math.round(Number(budget) || 0)}`;
-  return { month: `month-${cycleKey(cycleStartDay, now)}-${b}-`, day: `day-${localDay(now)}-${b}-` };
+  return { month: `month-${cycleKey(cycleStartDay, now)}-${store}${b}-`, day: `day-${localDay(now)}-${store}${b}-` };
 }
 
 /**
@@ -353,12 +364,13 @@ function prune(dir, now, maxAgeDays = 40) {
  * @param {Date} now
  * @param {number} cycleStartDay
  * @param {number} budget Monthly budget in credits.
+ * @param {string} [store] From storeKey.
  */
-function migrateLegacy(dir, entries, now, cycleStartDay, budget) {
+function migrateLegacy(dir, entries, now, cycleStartDay, budget, store = '') {
   const start = billingCycle(cycleStartDay, now).start;
   const monthKey = `month-${start.getFullYear()}-${start.getMonth() + 1}-${start.getDate()}`;
   const dayKey = `day-${now.toDateString()}`;
-  const prefixes = periodPrefixes(now, cycleStartDay, budget);
+  const prefixes = periodPrefixes(now, cycleStartDay, budget, store);
   /** @type {string[]} */
   const legacy = [];
   for (const [k, v] of entries) {
@@ -475,7 +487,7 @@ function collect(input) {
 
   if (cfg.notifyThresholds) {
     const hookBudget = !!stateDir && cfg.hookSystemAlerts !== false && cfg.hookPopups !== false;
-    const prefixes = periodPrefixes(now, cycleStartDay, cfg.monthlyBudget);
+    const prefixes = periodPrefixes(now, cycleStartDay, cfg.monthlyBudget, storeKey(cfg));
     const since = budgetSince(dir, cfg.monthlyBudget, ms);
     const alert = decideBudgetAlert({
       monthPct: st.monthPct,
@@ -514,5 +526,5 @@ function collect(input) {
 module.exports = {
   PRODUCT, MONTH_STEPS, DAY_STEPS, ACTION_DETAILS, ACTION_PAUSE, ACTION_SNOOZE,
   monthLevel, dayLevel, decideBudgetAlert, budgetActions, budgetMessage, Grace,
-  readHookLevels, readHookNotice, hookNotifiedEffort, noteHookEffort, shownLevels, claim, isSnoozed, snoozeToday, prune, migrateLegacy, collect,
+  storeKey, readHookLevels, readHookNotice, hookNotifiedEffort, noteHookEffort, shownLevels, claim, isSnoozed, snoozeToday, prune, migrateLegacy, collect,
 };

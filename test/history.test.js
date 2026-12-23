@@ -321,3 +321,223 @@ test('SEC-10: history.db keeps no more text than the views show, and only its ow
   assert.deepEqual(query(o.outPath, 'SELECT session_id AS id, title FROM vscode_requests'), [{ id: 'v1', title: null }]);
   if (process.platform !== 'win32') assert.equal(fs.statSync(o.outPath).mode & 0o777, 0o600);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Replaying chat journals.
+
+/**
+ * @param {any[]} ops
+ * @returns {Promise<any>} The replayed state.
+ */
+function replay(ops) {
+  const file = path.join(tempDir(), 's.jsonl');
+  fs.writeFileSync(file, ops.map((op) => JSON.stringify(op)).join('\n'));
+  return loadChatSession(file);
+}
+
+test('a journal splice larger than an argument list keeps every entry', async () => {
+  const count = 200000;
+  const state = await replay([
+    { kind: 0, v: { requests: [{ requestId: 'keep' }, { requestId: 'replace' }] } },
+    { kind: 2, k: ['requests'], i: 1, v: Array(count).fill(null) },
+    { kind: 1, k: ['requests', count], v: { requestId: 'last' } },
+  ]);
+  assert.equal(state.requests.length, count + 1);
+  assert.deepEqual([state.requests[0], state.requests[1], state.requests[count]], [{ requestId: 'keep' }, null, { requestId: 'last' }]);
+});
+
+test('malformed journal edits change nothing; valid ones append, truncate and delete', async () => {
+  const start = { kind: 0, v: { requests: [{ requestId: 'a', draft: true }, { requestId: 'b' }] } };
+  /** @type {any[]} */
+  const malformed = [
+    { kind: 0 }, { kind: 0, v: [] }, { kind: 0, v: 'text' },
+    { kind: 1, k: ['requests'] },
+    { kind: 2, k: ['requests'], i: 0, v: { not: 'a list' } }, { kind: 2, k: ['requests'], i: '0', v: [{}] },
+    { kind: 2, k: ['requests'], i: -1, v: [{}] }, { kind: 2, k: ['requests'], i: 0.5, v: [{}] },
+    { kind: 3, k: ['absent', 'field'] }, { kind: 9, k: ['new', 'field'], v: 1 },
+  ];
+  for (const op of malformed) assert.deepEqual(await replay([start, op]), start.v, JSON.stringify(op));
+  assert.deepEqual(await replay([start,
+    { kind: 2, k: ['requests'], i: 1 },
+    { kind: 2, k: ['requests'], v: [{ requestId: 'c' }] },
+    { kind: 3, k: ['requests', 0, 'draft'] },
+    { kind: 1, k: ['requests', 1, 'result', 'metadata', 'outputTokens'], v: 0 },
+  ]), { requests: [{ requestId: 'a' }, { requestId: 'c', result: { metadata: { outputTokens: 0 } } }] });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Times and measurements that are not what they should be.
+
+test('impossible, numeric-text and future times are stored as unknown, not as another day', async () => {
+  const day = 24 * 3600 * 1000;
+  /** @type {Array<[unknown, string|null]>} */
+  const cases = [
+    ['2025-02-29T10:00:00Z', null], ['2024-04-31T23:15:00-03:00', null], ['0', null], ['12', null], [true, null], [[2024], null],
+    ['not a date', null], [1e17, null], [Date.now() + day, null], [new Date(Date.now() + day).toISOString(), null],
+    [0, '1970-01-01T00:00:00.000Z'], ['2024-02-29T23:59:59-05:00', '2024-03-01T04:59:59.000Z'],
+  ];
+  const dir = tempDir();
+  writeChat(dir, cases.map(([timestamp], i) => ({ requestId: String(i).padStart(2, '0'), timestamp, result: { metadata: { promptTokens: 7 } } })));
+  writeSessionEvents(dir, 's', cases.flatMap(([timestamp]) => [{ type: 'user.message', timestamp, data: { content: 'x' } }, { ...usageRecord(1), timestamp }]));
+  const o = opts(dir);
+  await buildHistory(o);
+  const expected = cases.map(([, stored]) => stored);
+  const column = (/** @type {string} */ sql) => query(o.outPath, sql).map((/** @type {any} */ r) => r.t);
+  assert.deepEqual(column('SELECT created_at AS t FROM vscode_requests ORDER BY request_id'), expected);
+  assert.deepEqual(column('SELECT created_at AS t FROM extra_usage ORDER BY rowid'), expected);
+  assert.deepEqual(column('SELECT timestamp AS t FROM extra_turns ORDER BY rowid'), expected);
+});
+
+test('malformed token counts, times and charges of a CLI call are unknown and do not lower the spend', async () => {
+  const record = (/** @type {unknown} */ totalNanoAiu, /** @type {Record<string, any>} */ u) => ({ type: 'session.usage_record', timestamp: T, data: { usage: { model: 'm', copilotUsage: { totalNanoAiu }, ...u } } });
+  const { o } = await importEvents([
+    record('1500000000', { inputTokens: '100', outputTokens: 10, cacheReadTokens: 30, duration: 200, timeToFirstTokenMs: '50.5', cost: '0.5' }),
+    record(1e9, { inputTokens: 'many', outputTokens: -5, cacheReadTokens: '2bad', reasoningTokens: 0.5, duration: -100, timeToFirstTokenMs: false, cost: -1 }),
+    record('3000000000bad', { cost: '10bad' }), record(-1e9, { cost: [4] }), record(true, { cost: true }), record([2e9], {}), record(0, { cost: 0 }),
+    compaction(-7, {}, { inputTokens: 5, outputTokens: 'x', duration: 'y' }),
+  ]);
+  assert.deepEqual(query(o.outPath, `SELECT total_nano_aiu AS n, input_tokens AS i, output_tokens AS o, cache_read_tokens AS c, reasoning_tokens AS r,
+    duration_ms AS d, time_to_first_token_ms AS t, request_multiplier AS m FROM extra_usage ORDER BY rowid`), [
+    { n: 1.5e9, i: 100, o: 10, c: 30, r: null, d: 200, t: 50.5, m: 0.5 },
+    { n: 1e9, i: null, o: null, c: null, r: null, d: null, t: null, m: null },
+    ...[null, null, null, null].map((n) => ({ n, i: null, o: null, c: null, r: null, d: null, t: null, m: null })),
+    { n: 0, i: null, o: null, c: null, r: null, d: null, t: null, m: 0 },
+    { n: null, i: 5, o: null, c: null, r: null, d: null, t: null, m: null },
+  ]);
+});
+
+test('only an explicit content filter hit is stored as one', async () => {
+  const flags = [true, 1, 'true', '1', false, 0, 'false', '0', 2, -1, null, {}, 'unknown'];
+  const { o } = await importEvents(flags.map((contentFilterTriggered) => usageRecord(1, { contentFilterTriggered })));
+  assert.deepEqual(query(o.outPath, 'SELECT content_filter_triggered AS f FROM extra_usage ORDER BY rowid').map((/** @type {any} */ r) => r.f), flags.map((_, i) => (i < 4 ? 1 : 0)));
+});
+
+test('calls before the first prompt belong to the session, not to that prompt', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 's', [usageRecord(2), compaction(4), { type: 'user.message', timestamp: T, data: { content: 'first' } }, usageRecord(1)]);
+  const o = { ...opts(dir), dbPath: createStore(path.join(dir, 'store')) };
+  await buildHistory(o);
+  const d = await getDetails(o.dbPath, 'all', o.outPath);
+  assert.equal(d.topSessions[0].credits, 7);
+  assert.deepEqual(d.topPrompts.map((p) => [p.prompt, p.calls, p.credits]), [['first', 1, 1]]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// One VS Code Chat session in several files: an old .json snapshot next to its .jsonl journal.
+
+/**
+ * Imports chat files and returns the stored requests and the statistics.
+ * @param {Record<string, any>} files Session states by path under workspaceStorage, e.g. 'w/s.json'.
+ * @param {string} [columns]
+ */
+async function importChats(files, columns = 'request_id AS id, prompt_tokens AS p, output_tokens AS o') {
+  const dir = tempDir();
+  const o = opts(dir);
+  for (const [name, state] of Object.entries(files)) {
+    const file = path.join(o.vscodeUserDir, 'workspaceStorage', path.dirname(name), 'chatSessions', path.basename(name));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(name.endsWith('.jsonl') ? { kind: 0, v: state } : state));
+  }
+  const stats = await buildHistory(o);
+  return { o, stats, rows: query(o.outPath, `SELECT ${columns} FROM vscode_requests ORDER BY session_id, request_id, prompt_tokens`) };
+}
+/** @param {string|null} requestId @param {Record<string, any>} metadata @param {Record<string, any>} [result] @param {Record<string, any>} [more] */
+const chat = (requestId, metadata, result = {}, more = {}) => ({ requestId, ...more, result: { metadata, ...result } });
+
+test('a journal wins over the snapshot of the same chat; requests only the snapshot has are kept', async () => {
+  const { stats, rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: [chat('a', { promptTokens: 10 }, { details: 'M • 1 credit' }), chat('old', { promptTokens: 1 })] },
+    'w/one.jsonl': { sessionId: 'one', requests: [chat('a', { promptTokens: 12 }, { details: 'M • 5 credits' }), chat('new', { promptTokens: 2 })] },
+    'w/two.json': { sessionId: 'two', requests: [chat('a', { promptTokens: 5 })] },
+  }, 'session_id AS s, request_id AS id, prompt_tokens AS p, credits AS c');
+  assert.deepEqual(rows, [
+    { s: 'one', id: 'a', p: 12, c: 5 }, { s: 'one', id: 'new', p: 2, c: null }, { s: 'one', id: 'old', p: 1, c: null }, { s: 'two', id: 'a', p: 5, c: null },
+  ]);
+  assert.deepEqual([stats.vscodeSessions, stats.vscodeRequests], [2, 4]);
+});
+
+test('invalid chat token counts are unknown, and the snapshot fills what the journal lacks', async () => {
+  const { rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: [chat('a', { promptTokens: 32, outputTokens: 8 }), chat('b', { promptTokens: 20, outputTokens: 4 }), chat('c', { promptTokens: 9, outputTokens: 7 })] },
+    'w/one.jsonl': { sessionId: 'one', requests: [
+      chat('a', { promptTokens: null, outputTokens: null }), chat('b', { outputTokens: 8 }), chat('c', { promptTokens: 0 }),
+      chat('bad', { promptTokens: -50, outputTokens: 0.5 }), chat('part', { promptTokens: -10, outputTokens: '4' }),
+    ] },
+  });
+  assert.deepEqual(rows, [{ id: 'a', p: 32, o: 8 }, { id: 'b', p: 20, o: 8 }, { id: 'c', p: 0, o: 7 }, { id: 'part', p: null, o: 4 }]);
+});
+
+test('model, time taken, tool rounds and pricing are filled from a snapshot of the same model only', async () => {
+  const full = { details: 'M • 0.25x', timings: { totalElapsed: 50 } };
+  const { rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: ['a', 'b', 'c'].map((id) => chat(id, { promptTokens: 100, resolvedModel: 'm', toolCallRounds: [{}] }, full)) },
+    'w/one.jsonl': { sessionId: 'one', requests: [
+      chat('a', { outputTokens: 7 }),
+      chat('b', { outputTokens: 4, resolvedModel: 'm', toolCallRounds: [] }, { details: 'M • 0x', timings: { totalElapsed: 0 } }),
+      chat('c', { outputTokens: 2, resolvedModel: 'retry' }),
+    ] },
+  }, 'request_id AS id, model AS m, prompt_tokens AS p, details AS d, multiplier AS x, elapsed_ms AS ms, tool_rounds AS r');
+  assert.deepEqual(rows, [
+    { id: 'a', m: 'm', p: 100, d: 'M • 0.25x', x: 0.25, ms: 50, r: 1 },
+    { id: 'b', m: 'm', p: 100, d: 'M • 0x', x: 0, ms: 0, r: 0 },
+    { id: 'c', m: 'retry', p: null, d: null, x: null, ms: null, r: null },
+  ]);
+});
+
+test('the journal decides when a request was made; only a missing time comes from the snapshot', async () => {
+  const at = Date.UTC(2026, 10, 1);
+  const old = Date.UTC(2001, 0, 1);
+  const timed = (/** @type {string} */ id, /** @type {any} */ timestamp, /** @type {Record<string, any>} */ m = {}) => chat(id, m, {}, { timestamp });
+  const { rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: ['dated', 'future', 'missing', 'tokenless'].map((id) => timed(id, at, { promptTokens: 1 })) },
+    'w/one.jsonl': { sessionId: 'one', requests: [
+      timed('dated', old, { promptTokens: 1 }), timed('future', Date.now() + 864e5, { promptTokens: 1 }), timed('missing', undefined, { promptTokens: 1 }),
+      timed('tokenless', old), timed('nothing', old),
+    ] },
+  }, 'request_id AS id, created_at AS t');
+  const [early, late] = [old, at].map((t) => new Date(t).toISOString());
+  assert.deepEqual(rows, [{ id: 'dated', t: early }, { id: 'future', t: null }, { id: 'missing', t: late }, { id: 'tokenless', t: early }]);
+});
+
+test('chats and requests without a usable id are not merged with each other', async () => {
+  const requests = [chat('\t', { promptTokens: 7 }), chat('\t', { promptTokens: 7 }), chat(/** @type {any} */ ({}), { promptTokens: 7 }), chat(null, { promptTokens: 7 }), chat('ok', { promptTokens: 7 }), chat('ok', { promptTokens: 7 })];
+  const { stats } = await importChats({
+    'left/same.json': { requests }, 'right/same.json': { requests },
+    'w/1.json': { sessionId: '  ', requests }, 'w/2.json': { sessionId: '  ', requests }, 'w/3.json': { sessionId: {}, requests }, 'w/4.json': { sessionId: {}, requests },
+    'w/5.json': { sessionId: 'v', requests }, 'w/6.json': { sessionId: 'v\u0000', requests },
+  });
+  assert.deepEqual([stats.vscodeSessions, stats.vscodeRequests], [8, 40]);
+});
+
+test('invalid response times fall back to the other measurement', async () => {
+  const { rows } = await importChats({ 'w/s.json': { sessionId: 's', requests: [0, -1, 'unknown', 12.5].map((totalElapsed, i) => (
+    chat(String(i), { promptTokens: 1 }, { timings: { totalElapsed } }, { elapsedMs: i === 1 ? 20.5 : null }))) } }, 'request_id AS id, elapsed_ms AS ms');
+  assert.deepEqual(rows.map((/** @type {any} */ r) => r.ms), [0, 20.5, null, 12.5]);
+});
+
+test('only a multiplier that stands alone is read from the details text', async () => {
+  const values = ['M • 0.25x', 'M · 0.5×', '0x', 'M • .5x', 'M • -3x', '1e2x', '0,5x', 'M2x', '1.2.3x', `${'9'.repeat(320)}x`];
+  const { rows } = await importChats({ 'w/s.json': { sessionId: 's', requests: values.map((details, i) => chat(String(i), { promptTokens: 1 }, { details })) } }, 'request_id AS id, multiplier AS x');
+  assert.deepEqual(rows.map((/** @type {any} */ r) => r.x), [0.25, 0.5, 0, 0.5, null, null, null, null, null, null]);
+});
+
+test('a session without usage leaves no prompt behind; the database names the store it belongs to', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 'pending', [{ type: 'user.message', timestamp: T, data: { content: 'x' } }]);
+  const o = opts(dir);
+  assert.equal((await buildHistory(o)).cliSessions, 0);
+  assert.deepEqual(query(o.outPath, 'SELECT * FROM extra_turns'), []);
+  assert.deepEqual(query(o.outPath, "SELECT value FROM meta WHERE key = 'cliStore'"), [{ value: path.resolve(o.dbPath) }]);
+});
+
+test('concurrent rebuilds do not disturb each other, and a failed one leaves no file behind', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 's', [usageRecord(1)]);
+  const o = opts(dir);
+  await Promise.all([buildHistory(o), buildHistory(o), buildHistoryInline(o)]);
+  assert.equal(query(o.outPath, 'SELECT COUNT(*) AS n FROM extra_usage')[0].n, 1);
+  const blocked = path.join(dir, 'blocked', 'history.db');
+  fs.mkdirSync(path.join(blocked, 'in the way'), { recursive: true });
+  await assert.rejects(buildHistory({ ...o, outPath: blocked }));
+  assert.deepEqual([fs.readdirSync(path.dirname(o.outPath)), fs.readdirSync(path.dirname(blocked))], [['history.db'], ['history.db']]);
+});

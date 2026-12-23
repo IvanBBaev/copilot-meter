@@ -424,7 +424,7 @@ test('DATA-3: insights state shares, not causes', () => {
   assert.match(text, /Sub-agent calls account for 72% of the cost \(113,235 calls\)\. Fewer or narrower sub-agents may reduce it\./);
   assert.match(text, /Cache writes are 39% of the cost for 10% of the input tokens\.$/m);
   assert.match(text, /average call sends 313K tokens/);
-  assert.match(text, /more than 400K tokens of context are 57% of the cost/);
+  assert.match(text, /at least 400K tokens of context are 57% of the cost/);
 });
 
 test('DATA-3: calls per prompt uses the median when the details provide it', () => {
@@ -452,4 +452,13 @@ test('DATA-3: insights is pure and tolerates empty or partial details', () => {
   assert.deepEqual(insights(/** @type {any} */ ({ totals: { credits: 10 } })), []);
   const small = insights(details({ byEffort: [{ effort: 'max', calls: 1, credits: 100 }], byInitiator: [], byTokenType: [], byContext: [], totals: { credits: 1000, calls: 10, prompts: 10, avgContext: 1000 } }));
   assert.deepEqual(small, []);
+});
+
+test('a spend of exactly a threshold reaches it, for the month and for a day', () => {
+  const at = (/** @type {number} */ monthCredits, /** @type {number} */ dayCredits, /** @type {number} */ monthlyBudget, workdays = 20) =>
+    stats.computeStatus({ monthCredits, dayCredits }, { monthlyBudget, workdays }, new Date(2026, 11, 10));
+  assert.equal(at(901.8, 0, 1002).monthPct, 90);
+  assert.equal(at(37.65, 37.65, 1004).dayPct, 75);
+  assert.equal(stats.budgetPercent(5, 0), 0);
+  assert.equal(stats.budgetPercent(5, 100, 0), 0);
 });

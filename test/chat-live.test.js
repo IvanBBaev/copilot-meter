@@ -141,3 +141,40 @@ test('review 6: one unreadable folder does not cost the other chats', { skip: pr
     fs.chmodSync(locked, 0o700);
   }
 });
+
+test('a request dated after now counts only once that time has come; an impossible date never', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10), s.req('ahead', NOW + 2 * HOUR, 100), s.req('bad', /** @type {any} */ ('2026-11-31T10:00:00Z'), 1000)]);
+  assert.deepEqual(await s.figures(), [10, 10, 10, 10]);
+  assert.deepEqual(await s.figures({ now: NOW + 3 * HOUR }), [110, 110, 110, 100]);
+});
+
+test('a chat in a snapshot and a journal costs the same live and in the history', async () => {
+  const s = setup();
+  const snapshot = (/** @type {string} */ id, /** @type {any[]} */ requests) => fs.writeFileSync(s.file(id).replace(/l$/, ''), JSON.stringify({ sessionId: id, requests }));
+  const earlier = NOW - 3 * DAY;
+  // The journal's cost and time win; what it lacks comes from the snapshot, also after another model answered.
+  snapshot('c1', [s.req('a', NOW - 1000, 1), s.req('b', NOW - 1000, 20), s.req('c', NOW - 1000, 40), { ...s.req('d', NOW - 1000, 80), modelId: 'x' }, s.req('gone', NOW - 1000, 160)]);
+  s.write('c1', [s.req('a', NOW - 1000, 5), s.req('b', earlier, null), { ...s.req('c', NOW, 0), timestamp: undefined }, { ...s.req('d', NOW - 1000, null), modelId: 'y', result: { metadata: { promptTokens: 1 } } }]);
+  // Equal requests without an id are separate ones.
+  s.write('c2', [{ ...s.req('', NOW - 1000, 320) }, { ...s.req('', NOW - 1000, 320) }]);
+  const month = 5 + 20 + 80 + 160 + 640;
+  assert.deepEqual(await s.figures(), [month, month, month - 20, month - 20]);
+  assert.deepEqual(await s.figures(), [month, month, month - 20, month - 20], 'a second read of unchanged files gives the same');
+  const out = path.join(s.dir, 'history.db');
+  await buildHistoryInline({ dbPath: s.o.dbPath, copilotDir: s.dir, outPath: out, vscodeUserDir: s.o.vscodeUserDir });
+  assert.deepEqual(query(out, `SELECT SUM(credits) AS all_, SUM(CASE WHEN created_at < '${new Date(NOW - DAY).toISOString()}' THEN credits END) AS early FROM vscode_requests`), [{ all_: month, early: 20 }]);
+});
+
+test('a session imported for another Copilot CLI store does not hide the cost of its chat', async () => {
+  const s = setup();
+  s.write('c1', [s.req('a', NOW, 10)]);
+  const historyPath = path.join(s.dir, 'history.db');
+  const conn = openWritable(historyPath);
+  conn.exec("CREATE TABLE extra_usage (session_id TEXT); INSERT INTO extra_usage VALUES ('c1'); CREATE TABLE meta (key TEXT, value TEXT)");
+  assert.equal((await s.figures({ historyPath }))[2], 0, 'built before the store was recorded');
+  conn.prepare("INSERT INTO meta VALUES ('cliStore', ?)").run(path.resolve(s.o.dbPath));
+  assert.equal((await s.figures({ historyPath }))[2], 0, 'the same store');
+  assert.equal((await s.figures({ historyPath, dbPath: path.join(s.dir, 'other', 'session-store.db') }))[2], 10);
+  conn.close();
+});

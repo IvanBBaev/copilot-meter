@@ -470,3 +470,22 @@ test('the summary and watch add the VS Code Chat cost that the extension left in
   assert.equal(h.json('report', '--json').summary.monthCredits, 100);
   assert.deepEqual(readHookConfig(path.join(h.hookDir, 'config.env')).unknownKeys, []);
 });
+
+test('report: unpriced calls, blank sessions, odd timestamps and completed per cent', () => {
+  const h = home();
+  const now = Date.now();
+  h.config('TOKEN_ALERT_MONTHLY_BUDGET=1000\n');
+  h.usage('a', 999.9, { at: new Date(now - 1000) });
+  h.usage('  ', 0.0004, { at: new Date(now - 1000), model: 'small' });
+  h.usage('later', 50, { at: new Date(now + 3 * 86400000) });
+  sqlite(h.db, `INSERT INTO assistant_usage_events (session_id, model, total_nano_aiu, created_at) VALUES ('a', 'free?', NULL, '${new Date(now - 1000).toISOString().slice(0, 19).replace('T', ' ')}');`);
+  const r = h.json('report', '--period', 'today', '--json');
+  assert.deepEqual([r.totals.calls, r.totals.pricedCalls, r.totals.sessions, r.totals.credits], [3, 2, 1, 999.9004]);
+  const free = r.rows.find((/** @type {any} */ x) => x.key === 'free?');
+  assert.deepEqual([free.credits, free.usd], [null, null]);
+  const text = h.run('report', '--period', 'month').stdout;
+  assert.match(text, /free\? +— +— +—/);
+  assert.match(text, /small +\$0\.00 +0\.0004/);
+  assert.match(text, /1 calls without a recorded cost · 99% of the 1,000-credit/);
+  assert.match(h.run('report').stdout, /This month .* 999\.9004 \/ 1,000 credits · 99%/);
+});

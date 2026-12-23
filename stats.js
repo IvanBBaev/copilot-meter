@@ -264,6 +264,23 @@ function forecast(summary, c) {
   };
 }
 
+const NANO = 1e9;
+
+/**
+ * Percent of a budget spent; 0 without a budget. Divides last, in the store's native units, so a
+ * spend of exactly 75% of the budget is 75 and not 74.99999999999999.
+ * @param {number} spent Credits.
+ * @param {number} monthlyBudget Credits.
+ * @param {number} [periods] Parts the monthly budget is divided into: the workdays for a daily budget.
+ */
+function budgetPercent(spent, monthlyBudget, periods = 1) {
+  if (!(monthlyBudget > 0 && periods > 0)) return 0;
+  const budgetNano = Math.round(monthlyBudget * NANO);
+  const spentNano = Math.round(spent * NANO);
+  if (budgetNano / NANO === monthlyBudget && spentNano / NANO === spent) return (spentNano * periods * 100) / budgetNano;
+  return (spent * periods * 100) / monthlyBudget;
+}
+
 /**
  * Compares spend with the budget. Percentages are unrounded and compared with >=, so a level is
  * reached exactly at its threshold and not before. Zero, negative or unusable budgets and
@@ -279,8 +296,8 @@ function computeStatus(summary, budget, now = new Date()) {
   const monthCredits = num(summary.monthCredits);
   const dayCredits = num(summary.dayCredits);
   const dayBudget = monthlyBudget > 0 && workdays > 0 ? monthlyBudget / workdays : 0;
-  const dayPct = dayBudget > 0 ? (dayCredits / dayBudget) * 100 : 0;
-  const monthPct = monthlyBudget > 0 ? (monthCredits / monthlyBudget) * 100 : 0;
+  const dayPct = budgetPercent(dayCredits, monthlyBudget, workdays);
+  const monthPct = budgetPercent(monthCredits, monthlyBudget);
   const c = cycleDays(budget.cycleStartDay, now);
   const f = forecast(summary, c);
   const overBudgetCredits = Math.max(0, monthCredits - Math.max(0, monthlyBudget));
@@ -392,7 +409,7 @@ function insights(d) {
       out.push(`The median prompt triggers ${int(p50)} model calls${tail}. Long autonomous runs are where calls accumulate.`);
     }
   } else if (prompts > 0) {
-    const mean = num(totals.calls) / prompts;
+    const mean = num(totals.promptCalls ?? totals.calls) / prompts;
     if (mean >= 20) {
       out.push(`Prompts trigger ${int(mean)} model calls on average (the mean; a few long runs can raise it well above a typical prompt).`);
     }
@@ -400,7 +417,7 @@ function insights(d) {
 
   const big = byContext.find((r) => r.bucket === 5);
   if (big && pct(big.credits) >= 30) {
-    out.push(`Calls with more than 400K tokens of context are ${pct(big.credits)}% of the cost.`);
+    out.push(`Calls with at least 400K tokens of context are ${pct(big.credits)}% of the cost.`);
   }
   return out;
 }
@@ -418,6 +435,7 @@ module.exports = {
   isoWeek,
   toBudget,
   forecast,
+  budgetPercent,
   computeStatus,
   insights,
 };

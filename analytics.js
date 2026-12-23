@@ -20,7 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
-const { runQuery } = require('./usage');
+const { runQuery, sessionId: cleanSession } = require('./usage');
 
 const NANO = 1e9;
 /** Minutes without a call after which a cache write counts as a rebuild; Copilot's shortest cache TTL is 5 minutes. */
@@ -56,6 +56,8 @@ function sinceLiteral(since) {
 
 /** @param {unknown} v */
 const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+/** Like n, but null for a figure no call recorded. @param {unknown} v */
+const known = (v) => (v === null || v === undefined ? null : n(v));
 
 /**
  * @typedef {Object} Scope
@@ -92,12 +94,12 @@ const q = (dbPath, sql, scope) => runQuery(dbPath, sql, scope.historyPath || '')
  * @property {string} models Distinct models, comma-separated.
  * @property {number|null} turnIndex The prompt (turn) during which the run started.
  * @property {number} calls
- * @property {number} credits
- * @property {number} inputTokens
- * @property {number} outputTokens
- * @property {number} cacheReadTokens
- * @property {number} cacheWriteTokens
- * @property {number} maxContext
+ * @property {number|null} credits null when no call has a recorded price; the token figures likewise.
+ * @property {number|null} inputTokens
+ * @property {number|null} outputTokens
+ * @property {number|null} cacheReadTokens
+ * @property {number|null} cacheWriteTokens
+ * @property {number|null} maxContext
  * @property {string} firstAt
  * @property {string} lastAt
  */
@@ -113,10 +115,10 @@ async function getSubagentRuns(dbPath, scope = {}) {
   const limit = Math.min(100000, Math.max(1, Math.floor(n(scope.limit) || 100000)));
   const rows = await q(dbPath, `SELECT e.session_id AS sessionId, e.agent_id AS agentId,
       group_concat(DISTINCT e.model) AS models, MIN(e.turn_index) AS turnIndex, COUNT(*) AS calls,
-      COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO}.0 AS credits,
-      COALESCE(SUM(e.input_tokens), 0) AS inputTokens, COALESCE(SUM(e.output_tokens), 0) AS outputTokens,
-      COALESCE(SUM(e.cache_read_tokens), 0) AS cacheReadTokens, COALESCE(SUM(e.cache_write_tokens), 0) AS cacheWriteTokens,
-      COALESCE(MAX(e.input_tokens), 0) AS maxContext, MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
+      SUM(e.total_nano_aiu) / ${NANO}.0 AS credits,
+      SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens,
+      SUM(e.cache_read_tokens) AS cacheReadTokens, SUM(e.cache_write_tokens) AS cacheWriteTokens,
+      MAX(e.input_tokens) AS maxContext, MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
     FROM ev e WHERE e.agent_id IS NOT NULL AND e.agent_id <> '' AND ${where(scope)}
     GROUP BY e.session_id, e.agent_id ORDER BY credits DESC, firstAt LIMIT ${limit}`, scope);
 
@@ -148,12 +150,12 @@ async function getSubagentRuns(dbPath, scope = {}) {
       models: String(r.models || ''),
       turnIndex: r.turnIndex === null || r.turnIndex === undefined ? null : n(r.turnIndex),
       calls: n(r.calls),
-      credits: n(r.credits),
-      inputTokens: n(r.inputTokens),
-      outputTokens: n(r.outputTokens),
-      cacheReadTokens: n(r.cacheReadTokens),
-      cacheWriteTokens: n(r.cacheWriteTokens),
-      maxContext: n(r.maxContext),
+      credits: known(r.credits),
+      inputTokens: known(r.inputTokens),
+      outputTokens: known(r.outputTokens),
+      cacheReadTokens: known(r.cacheReadTokens),
+      cacheWriteTokens: known(r.cacheWriteTokens),
+      maxContext: known(r.maxContext),
       firstAt: String(r.firstAt || ''),
       lastAt: String(r.lastAt || ''),
     };
@@ -165,9 +167,9 @@ async function getSubagentRuns(dbPath, scope = {}) {
  * @property {string} name Agent name, or "(name not recorded)" for runs without an events.jsonl entry.
  * @property {number} runs
  * @property {number} calls
- * @property {number} credits
- * @property {number} avgCredits Per run.
- * @property {number} maxCredits Most expensive single run.
+ * @property {number|null} credits null when no run has a recorded price; avgCredits and maxCredits likewise.
+ * @property {number|null} avgCredits Per run with a price.
+ * @property {number|null} maxCredits Most expensive single run.
  */
 
 /**
@@ -176,18 +178,21 @@ async function getSubagentRuns(dbPath, scope = {}) {
  * @returns {AgentTypeRow[]}
  */
 function costByAgentType(runs) {
-  /** @type {Map<string, AgentTypeRow>} */
+  /** @type {Map<string, AgentTypeRow & { priced: number }>} */
   const by = new Map();
   for (const r of runs) {
     const name = r.name || '(name not recorded)';
-    const row = by.get(name) || { name, runs: 0, calls: 0, credits: 0, avgCredits: 0, maxCredits: 0 };
+    const row = by.get(name) || { name, runs: 0, calls: 0, credits: null, avgCredits: null, maxCredits: null, priced: 0 };
     row.runs += 1;
     row.calls += r.calls;
-    row.credits += r.credits;
-    row.maxCredits = Math.max(row.maxCredits, r.credits);
+    if (r.credits !== null) {
+      row.priced += 1;
+      row.credits = n(row.credits) + r.credits;
+      row.maxCredits = Math.max(n(row.maxCredits), r.credits);
+    }
     by.set(name, row);
   }
-  return [...by.values()].map((r) => ({ ...r, avgCredits: r.runs ? r.credits / r.runs : 0 })).sort((a, b) => b.credits - a.credits);
+  return [...by.values()].map(({ priced, ...r }) => ({ ...r, avgCredits: r.credits === null ? null : r.credits / priced })).sort((a, b) => n(b.credits) - n(a.credits));
 }
 
 /**
@@ -198,10 +203,10 @@ function costByAgentType(runs) {
 async function getAgentSplit(dbPath, scope = {}) {
   const rows = await q(dbPath, `SELECT
       CASE WHEN e.agent_id IS NOT NULL AND e.agent_id <> '' THEN 'sub-agent' WHEN e.initiator = 'compaction' THEN 'compaction' ELSE 'main' END AS who,
-      COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO}.0 AS credits,
+      COUNT(*) AS calls, SUM(e.total_nano_aiu) / ${NANO}.0 AS credits,
       COUNT(DISTINCT CASE WHEN e.agent_id <> '' THEN e.session_id || ' ' || e.agent_id END) AS runs
     FROM ev e WHERE ${where(scope)} GROUP BY who ORDER BY credits DESC`, scope);
-  return rows.map((r) => ({ who: String(r.who), calls: n(r.calls), credits: n(r.credits), runs: n(r.runs) }));
+  return rows.map((r) => ({ who: String(r.who), calls: n(r.calls), credits: known(r.credits), runs: n(r.runs) }));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -217,7 +222,7 @@ async function getAgentSplit(dbPath, scope = {}) {
  * @property {number} gapMinutes Idle time before the call: its start minus the end of the previous call of the same agent.
  * @property {number} cacheWriteTokens
  * @property {number} cacheReadTokens
- * @property {number} credits Full cost of the call.
+ * @property {number|null} credits Full cost of the call; null without a recorded price.
  * @property {number} writeCredits What the cache write of this call cost.
  * @property {number} excessCredits writeCredits minus the same tokens at the cache-read price.
  */
@@ -310,7 +315,7 @@ async function getCacheRebuilds(dbPath, scope = {}) {
         sessionId: String(r.sessionId), agentId: r.agentId ? String(r.agentId) : null,
         turnIndex: r.turnIndex === null || r.turnIndex === undefined ? null : n(r.turnIndex),
         at: String(r.at), gapMinutes, cacheWriteTokens: cw, cacheReadTokens: n(r.cacheReadTokens),
-        credits: n(r.nano) / NANO, writeCredits, excessCredits,
+        credits: r.nano == null ? null : n(r.nano) / NANO, writeCredits, excessCredits,
       });
     }
   }
@@ -330,8 +335,8 @@ async function getCacheRebuilds(dbPath, scope = {}) {
  */
 async function listSessions(dbPath, opts = {}) {
   const limit = Math.min(200, Math.max(1, Math.floor(n(opts.limit) || 15)));
-  const base = `WITH s AS (SELECT e.session_id AS id, COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO}.0 AS credits,
-      MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt FROM ev e GROUP BY e.session_id)
+  const base = `WITH s AS (SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) / ${NANO}.0 AS credits,
+      MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt FROM ev e WHERE ${cleanSession('e.session_id')} IS NOT NULL GROUP BY e.session_id)
     SELECT s.*, (SELECT x.summary FROM ses x WHERE x.id = s.id LIMIT 1) AS summary,
       (SELECT x.cwd FROM ses x WHERE x.id = s.id LIMIT 1) AS cwd FROM s`;
   const scope = { historyPath: opts.historyPath };
@@ -340,7 +345,7 @@ async function listSessions(dbPath, opts = {}) {
     q(dbPath, `${base} ORDER BY s.credits DESC LIMIT ${limit}`, scope),
   ]);
   /** @param {Record<string, any>} r */
-  const map = (r) => ({ id: String(r.id), calls: n(r.calls), credits: n(r.credits), firstAt: String(r.firstAt || ''), lastAt: String(r.lastAt || ''), summary: r.summary == null ? null : String(r.summary), cwd: r.cwd == null ? null : String(r.cwd) });
+  const map = (r) => ({ id: String(r.id), calls: n(r.calls), credits: known(r.credits), firstAt: String(r.firstAt || ''), lastAt: String(r.lastAt || ''), summary: r.summary == null ? null : String(r.summary), cwd: r.cwd == null ? null : String(r.cwd) });
   return { recent: recent.map(map), top: top.map(map) };
 }
 
@@ -351,21 +356,21 @@ async function listSessions(dbPath, opts = {}) {
  * @property {string} startedAt First model call of the turn (or the prompt's timestamp without calls).
  * @property {string} endedAt Last model call of the turn.
  * @property {number} calls
- * @property {number} credits
+ * @property {number|null} credits null when no call has a recorded price.
  * @property {number} subCalls Calls made by sub-agents.
- * @property {number} subCredits
+ * @property {number|null} subCredits
  * @property {number} subagents Distinct sub-agent runs.
  * @property {number} compactions
- * @property {number} maxContext Largest main-agent input of the turn.
- * @property {number} cacheWriteTokens
+ * @property {number|null} maxContext Largest main-agent input of the turn.
+ * @property {number|null} cacheWriteTokens
  */
 
 /**
  * @typedef {Object} CompactionRow
  * @property {string} at
  * @property {number|null} turn
- * @property {number} credits What the compaction call cost.
- * @property {number} inputTokens Input of the compaction call.
+ * @property {number|null} credits What the compaction call cost.
+ * @property {number|null} inputTokens Input of the compaction call.
  * @property {number|null} before Main-agent context of the last call before it.
  * @property {number|null} after Main-agent context of the first call after it.
  * @property {string|null} title Title of the matching checkpoint in the store.
@@ -397,33 +402,33 @@ async function getSessionDrill(dbPath, sessionId, opts = {}) {
   const S = sqlText(sessionId);
   const MAIN = `(e.agent_id IS NULL OR e.agent_id = '') AND e.initiator IS NOT 'compaction'`;
   const [head, turns, prompts, series, compactions, subagents, cache, checkpoints] = await Promise.all([
-    q(dbPath, `SELECT COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO}.0 AS credits,
+    q(dbPath, `SELECT COUNT(*) AS calls, SUM(e.total_nano_aiu) / ${NANO}.0 AS credits, COUNT(e.total_nano_aiu) AS pricedCalls,
         MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt,
         COALESCE(SUM(CASE WHEN e.agent_id <> '' THEN 1 END), 0) AS subCalls,
-        COALESCE(SUM(CASE WHEN e.agent_id <> '' THEN e.total_nano_aiu END), 0) / ${NANO}.0 AS subCredits,
+        SUM(CASE WHEN e.agent_id <> '' THEN e.total_nano_aiu END) / ${NANO}.0 AS subCredits,
         COALESCE(SUM(e.initiator = 'compaction'), 0) AS compactions,
-        COALESCE(MAX(CASE WHEN ${MAIN} THEN e.input_tokens END), 0) AS maxContext,
-        COALESCE(SUM(e.input_tokens), 0) AS inputTokens, COALESCE(SUM(e.cache_read_tokens), 0) AS cacheReadTokens,
-        COALESCE(SUM(e.cache_write_tokens), 0) AS cacheWriteTokens, COALESCE(SUM(e.output_tokens), 0) AS outputTokens,
+        MAX(CASE WHEN ${MAIN} THEN e.input_tokens END) AS maxContext,
+        SUM(e.input_tokens) AS inputTokens, SUM(e.cache_read_tokens) AS cacheReadTokens,
+        SUM(e.cache_write_tokens) AS cacheWriteTokens, SUM(e.output_tokens) AS outputTokens,
         (SELECT x.summary FROM ses x WHERE x.id = ${S} LIMIT 1) AS summary,
         (SELECT x.cwd FROM ses x WHERE x.id = ${S} LIMIT 1) AS cwd,
         (SELECT x.repository FROM ses x WHERE x.id = ${S} LIMIT 1) AS repository,
         (SELECT x.branch FROM ses x WHERE x.id = ${S} LIMIT 1) AS branch
       FROM ev e WHERE e.session_id = ${S}`, scope),
     q(dbPath, `SELECT e.turn_index AS turn, MIN(e.created_at) AS startedAt, MAX(e.created_at) AS endedAt, COUNT(*) AS calls,
-        COALESCE(SUM(e.total_nano_aiu), 0) / ${NANO}.0 AS credits,
+        SUM(e.total_nano_aiu) / ${NANO}.0 AS credits,
         COALESCE(SUM(CASE WHEN e.agent_id <> '' THEN 1 END), 0) AS subCalls,
-        COALESCE(SUM(CASE WHEN e.agent_id <> '' THEN e.total_nano_aiu END), 0) / ${NANO}.0 AS subCredits,
+        SUM(CASE WHEN e.agent_id <> '' THEN e.total_nano_aiu END) / ${NANO}.0 AS subCredits,
         COUNT(DISTINCT NULLIF(e.agent_id, '')) AS subagents,
         COALESCE(SUM(e.initiator = 'compaction'), 0) AS compactions,
-        COALESCE(MAX(CASE WHEN ${MAIN} THEN e.input_tokens END), 0) AS maxContext,
-        COALESCE(SUM(e.cache_write_tokens), 0) AS cacheWriteTokens
+        MAX(CASE WHEN ${MAIN} THEN e.input_tokens END) AS maxContext,
+        SUM(e.cache_write_tokens) AS cacheWriteTokens
       FROM ev e WHERE e.session_id = ${S} GROUP BY e.turn_index ORDER BY e.turn_index IS NULL, e.turn_index`, scope),
     q(dbPath, `SELECT t.turn_index AS turn, substr(t.user_message, 1, 300) AS prompt, t.timestamp AS at
       FROM trn t WHERE t.session_id = ${S} ORDER BY t.turn_index`, scope),
-    q(dbPath, `SELECT e.created_at AS at, COALESCE(e.input_tokens, 0) AS inputTokens, e.turn_index AS turn
-      FROM ev e WHERE e.session_id = ${S} AND ${MAIN} ORDER BY e.created_at`, scope),
-    q(dbPath, `SELECT c.created_at AS at, c.turn_index AS turn, COALESCE(c.total_nano_aiu, 0) / ${NANO}.0 AS credits, c.input_tokens AS inputTokens,
+    q(dbPath, `SELECT e.created_at AS at, e.input_tokens AS inputTokens, e.turn_index AS turn
+      FROM ev e WHERE e.session_id = ${S} AND ${MAIN} AND e.input_tokens IS NOT NULL ORDER BY e.created_at`, scope),
+    q(dbPath, `SELECT c.created_at AS at, c.turn_index AS turn, c.total_nano_aiu / ${NANO}.0 AS credits, c.input_tokens AS inputTokens,
         (SELECT e.input_tokens FROM ev e WHERE e.session_id = ${S} AND ${MAIN} AND e.created_at < c.created_at ORDER BY e.created_at DESC LIMIT 1) AS before,
         (SELECT e.input_tokens FROM ev e WHERE e.session_id = ${S} AND ${MAIN} AND e.created_at > c.created_at ORDER BY e.created_at LIMIT 1) AS after
       FROM ev c WHERE c.session_id = ${S} AND c.initiator = 'compaction' ORDER BY c.created_at`, scope),
@@ -442,15 +447,15 @@ async function getSessionDrill(dbPath, sessionId, opts = {}) {
     const p = turn === null ? undefined : promptBy.get(turn);
     return {
       turn, prompt: p ? p.prompt : null, startedAt: String(t.startedAt || ''), endedAt: String(t.endedAt || ''),
-      calls: n(t.calls), credits: n(t.credits), subCalls: n(t.subCalls), subCredits: n(t.subCredits), subagents: n(t.subagents),
-      compactions: n(t.compactions), maxContext: n(t.maxContext), cacheWriteTokens: n(t.cacheWriteTokens),
+      calls: n(t.calls), credits: known(t.credits), subCalls: n(t.subCalls), subCredits: t.subCalls ? known(t.subCredits) : 0, subagents: n(t.subagents),
+      compactions: n(t.compactions), maxContext: known(t.maxContext), cacheWriteTokens: known(t.cacheWriteTokens),
     };
   });
   // Prompts that made no model call still belong on the timeline.
   const seen = new Set(turnRows.map((t) => t.turn));
   for (const [turn, p] of promptBy) {
     if (!seen.has(turn) && p.prompt) {
-      turnRows.push({ turn, prompt: p.prompt, startedAt: p.at, endedAt: p.at, calls: 0, credits: 0, subCalls: 0, subCredits: 0, subagents: 0, compactions: 0, maxContext: 0, cacheWriteTokens: 0 });
+      turnRows.push({ turn, prompt: p.prompt, startedAt: p.at, endedAt: p.at, calls: 0, credits: 0, subCalls: 0, subCredits: 0, subagents: 0, compactions: 0, maxContext: null, cacheWriteTokens: 0 });
     }
   }
   turnRows.sort((a, b) => (a.turn === null ? 1 : b.turn === null ? -1 : a.turn - b.turn));
@@ -475,16 +480,16 @@ async function getSessionDrill(dbPath, sessionId, opts = {}) {
   return {
     session: {
       id: sessionId, summary: h.summary ?? null, cwd: h.cwd ?? null, repository: h.repository ?? null, branch: h.branch ?? null,
-      calls: n(h.calls), credits: n(h.credits), firstAt: String(h.firstAt || ''), lastAt: String(h.lastAt || ''),
-      subCalls: n(h.subCalls), subCredits: n(h.subCredits), compactions: n(h.compactions), maxContext: n(h.maxContext),
-      inputTokens: n(h.inputTokens), cacheReadTokens: n(h.cacheReadTokens), cacheWriteTokens: n(h.cacheWriteTokens), outputTokens: n(h.outputTokens),
+      calls: n(h.calls), pricedCalls: n(h.pricedCalls), credits: known(h.credits), firstAt: String(h.firstAt || ''), lastAt: String(h.lastAt || ''),
+      subCalls: n(h.subCalls), subCredits: h.subCalls ? known(h.subCredits) : 0, compactions: n(h.compactions), maxContext: known(h.maxContext),
+      inputTokens: known(h.inputTokens), cacheReadTokens: known(h.cacheReadTokens), cacheWriteTokens: known(h.cacheWriteTokens), outputTokens: known(h.outputTokens),
       prompts: prompts.filter((p) => p.prompt).length,
     },
     turns: turnRows,
     context: downsample(series.map((r) => ({ at: String(r.at), inputTokens: n(r.inputTokens), turn: r.turn === null || r.turn === undefined ? null : n(r.turn) })), MAX_SERIES_POINTS),
     contextPoints: series.length,
     compactions: compactions.map((c, i) => ({
-      at: String(c.at), turn: c.turn == null ? null : n(c.turn), credits: n(c.credits), inputTokens: n(c.inputTokens),
+      at: String(c.at), turn: c.turn == null ? null : n(c.turn), credits: known(c.credits), inputTokens: known(c.inputTokens),
       before: c.before == null ? null : n(c.before), after: c.after == null ? null : n(c.after),
       title: titleFor(i, String(c.at)),
     })),

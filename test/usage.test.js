@@ -61,7 +61,7 @@ test('QA-5 / DATA-10: credits keep their fraction everywhere', async () => {
   const s = await getSummary(dbPath);
   for (const k of /** @type {const} */ (['monthCredits', 'weekCredits', 'dayCredits', 'hourCredits'])) close(s[k], 1.5);
   assert.ok(s.lastSession);
-  close(s.lastSession.credits, 1.5);
+  close(Number(s.lastSession.credits), 1.5);
   assert.equal(s.lastSession.calls, 1);
   for (const period of /** @type {const} */ (['today', 'week', 'month', '30d', 'all'])) {
     const d = await getDetails(dbPath, period);
@@ -90,8 +90,8 @@ test('getSummary and getDetails numbers on a mixed store', async () => {
   const s = await getSummary(dbPath);
   close(s.dayCredits, 5);
   assert.equal(s.dayCalls, 2);
-  assert.equal(s.lastSession?.id, 'b', 'the latest row by id');
-  close(Number(s.lastSession?.credits), 0.25);
+  assert.equal(s.lastSession?.id, 'a', 'the latest call by time, not by row id');
+  close(Number(s.lastSession?.credits), 5);
 
   const all = await getDetails(dbPath, 'all');
   assert.deepEqual(all.errors, []);
@@ -134,8 +134,7 @@ test('QA-13: token_details_json of an unexpected shape does not fail the view', 
   assert.deepEqual(d.errors, []);
   assert.equal(d.totals.calls, 7);
   assert.deepEqual(d.byTokenType, [
-    { tokenType: 'output', tokens: 6, credits: 1 },
-    { tokenType: '(unknown)', tokens: 1, credits: 0 },
+    { tokenType: 'output', tokens: 2, credits: 1 },
   ]);
 });
 
@@ -167,7 +166,7 @@ test('DATA-14: getSummary lists every session with a call in the last two minute
   });
   const s = await getSummary(dbPath);
   assert.equal(s.lastSession?.id, 'b');
-  assert.deepEqual(s.liveSessions?.map((l) => [l.id, l.credits, l.calls, l.effort, l.contextTokens, l.cwd]), [['b', 4, 1, null, 0, null], ['a', 5, 2, 'max', 7, '/w/a']]);
+  assert.deepEqual(s.liveSessions?.map((l) => [l.id, l.credits, l.calls, l.effort, l.contextTokens, l.cwd]), [['b', 4, 1, null, null, null], ['a', 5, 2, 'max', 7, '/w/a']]);
   const idle = await getSummary(createStore(tempDir(), { events: [{ session_id: 'old', credits: 1, created_at: ago(600) }] }));
   assert.equal(idle.lastSession?.id, 'old');
   assert.deepEqual(idle.liveSessions, []);
@@ -221,9 +220,9 @@ test('DATA-3: cold starts are the calls that read under 10% of their input from 
 
 test('DATA-13: a week across New Year is one row with its ISO number', async () => {
   const noon = (/** @type {number} */ y, /** @type {number} */ m, /** @type {number} */ d) => ({ session_id: 's', credits: 1, created_at: new Date(y, m - 1, d, 12).toISOString() });
-  const dbPath = createStore(tempDir(), { events: [noon(2026, 12, 14), noon(2026, 12, 30), noon(2027, 1, 3), noon(2027, 1, 4)] });
+  const dbPath = createStore(tempDir(), { events: [noon(2020, 12, 14), noon(2020, 12, 30), noon(2021, 1, 3), noon(2021, 1, 4)] });
   const d = await getDetails(dbPath, 'all');
-  assert.deepEqual(d.weekly.map((r) => [r.week, r.fromDay, r.calls]), [['2027-W01', '2027-01-04', 1], ['2026-W53', '2026-12-30', 2], ['2026-W51', '2026-12-14', 1]]);
+  assert.deepEqual(d.weekly.map((r) => [r.week, r.fromDay, r.calls]), [['2021-W01', '2021-01-04', 1], ['2020-W53', '2020-12-30', 2], ['2020-W51', '2020-12-14', 1]]);
 });
 
 /**
@@ -419,7 +418,7 @@ test('DATA-1: a history database without the credits column still answers every 
  */
 async function chatHistory(dir, requests, importedSessions = []) {
   const historyPath = path.join(dir, 'history.db');
-  await buildHistory({ dbPath: path.join(dir, 'none.db'), copilotDir: path.join(dir, 'none'), outPath: historyPath, vscodeUserDir: path.join(dir, 'none') });
+  await buildHistory({ dbPath: path.join(dir, 'session-store.db'), copilotDir: path.join(dir, 'none'), outPath: historyPath, vscodeUserDir: path.join(dir, 'none') });
   const conn = openDb(historyPath);
   insertRows(conn, 'vscode_requests', requests.map((r) => ({ session_id: r.session || 'chat', created_at: new Date(r.at).toISOString(), credits: r.credits })));
   insertRows(conn, 'extra_usage', importedSessions.map((id) => ({ session_id: id, total_nano_aiu: 1e9, created_at: new Date().toISOString() })));
@@ -514,4 +513,211 @@ test('getSummary: chat credits are 0 without a usable history database', async (
   conn.exec('ALTER TABLE vscode_requests DROP COLUMN credits');
   conn.close();
   assert.deepEqual(chatFigures(await getSummary(dbPath, historyPath)), [0, 0, 0, 0], 'a history built before the credits column');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Partial, missing and out-of-range measurements.
+
+/** @param {Array<Record<string, any>>} events @param {import('./helpers').StoreFixture} [more] */
+const storeOf = (events, more = {}) => createStore(tempDir(), { events, ...more });
+const ahead = () => new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+
+test('percentiles: the median averages the middle pair, p95 is the nearest rank', () => {
+  const of = (/** @type {number[]} */ values) => detailsSync(storeOf(values.map((v) => ({ session_id: 's', duration_ms: v, input_tokens: v, time_to_first_token_ms: v }))), 'all').percentiles;
+  assert.equal(of([100, 300]).durationP50, 200);
+  assert.equal(of([100, 300]).contextP50, 200);
+  assert.equal(of([1, 2, 30]).durationP50, 2);
+  const twenty = of(Array.from({ length: 20 }, (_, i) => i + 1));
+  assert.deepEqual([twenty.durationP95, twenty.contextP95, twenty.ttftP95], [19, 19, 19]);
+  assert.equal(of([]).durationP50, null);
+});
+
+test('exactly 400,000 tokens of context is in the largest bucket', () => {
+  const d = detailsSync(storeOf([{ session_id: 's', credits: 1, input_tokens: 399999 }, { session_id: 's', credits: 1, input_tokens: 400000 }]), 'all');
+  assert.deepEqual(d.byContext.map((r) => [r.bucket, r.calls]), [[4, 1], [5, 1]]);
+});
+
+test('missing and empty initiators are one row', () => {
+  const d = detailsSync(storeOf([{ session_id: 's', credits: 1, initiator: null }, { session_id: 's', credits: 2, initiator: '' }]), 'all');
+  assert.deepEqual(d.byInitiator.map((r) => [r.initiator, r.calls, r.credits]), [['(unknown)', 2, 3]]);
+});
+
+test('the files of a session are those of the period, like its calls', () => {
+  const now = new Date().toISOString();
+  const dbPath = storeOf([{ session_id: 's', credits: 1 }], { files: [
+    { session_id: 's', file_path: 'a', tool_name: 'edit', first_seen_at: now },
+    { session_id: 's', file_path: 'b', tool_name: 'edit', first_seen_at: '2020-01-01 10:00:00' },
+  ] });
+  assert.equal(detailsSync(dbPath, 'today').topSessions[0].files, 1);
+  assert.equal(detailsSync(dbPath, 'all').topSessions[0].files, 2);
+});
+
+test('output speed, cache hits and cost per hour pair the figures of the same calls', () => {
+  const s = { session_id: 's' };
+  const t = detailsSync(storeOf([
+    { ...s, credits: 2, duration_ms: 3000, time_to_first_token_ms: 1000, output_tokens: 100, input_tokens: 1000, cache_read_tokens: 500 },
+    { ...s, credits: 50, duration_ms: null, output_tokens: 9000, input_tokens: 1000, cache_read_tokens: null },
+    { ...s, duration_ms: 60000, output_tokens: null, input_tokens: null, cache_read_tokens: 700, created_at: new Date(Date.now() - 3600e3).toISOString() },
+  ]), 'all').totals;
+  assert.equal(t.outputTokensPerSec, 50);
+  assert.deepEqual([t.cacheMeasuredReads, t.cacheMeasuredInput], [500, 1000]);
+  assert.equal(t.timedCredits, 2);
+  assert.deepEqual([t.busyMs, t.pricedBusyMs], [63000, 3000]);
+  const none = detailsSync(storeOf([{ ...s, credits: 1, output_tokens: 5 }]), 'all').totals;
+  assert.equal(none.outputTokensPerSec, null);
+  assert.equal(none.cacheMeasuredInput, null);
+});
+
+test('what no call recorded is null, not zero; a recorded zero stays zero', () => {
+  const none = detailsSync(storeOf([{ session_id: 's', initiator: 'user' }]), 'all');
+  for (const k of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'premiumRequests']) assert.equal(none.totals[k], null, k);
+  assert.equal(none.totals.missingMultipliers, 1);
+  assert.deepEqual([none.totals.calls, none.totals.pricedCalls, none.totals.credits], [1, 0, 0]);
+  for (const rows of [none.byModel, none.byInitiator, none.byEffort, none.byFinish, none.byContext, none.byRepo, none.topSessions, none.hourly, none.weekday, none.daily, none.weekly, none.monthly]) assert.equal(rows[0].credits, null);
+  const zero = detailsSync(storeOf([{ session_id: 's', initiator: 'user', credits: 0, input_tokens: 0, output_tokens: 0, request_multiplier: 0 }]), 'all');
+  assert.deepEqual([zero.totals.inputTokens, zero.totals.outputTokens, zero.totals.premiumRequests, zero.totals.missingMultipliers, zero.totals.pricedCalls, zero.byModel[0].credits], [0, 0, 0, 0, 1, 0]);
+  const last = summarySync(storeOf([{ session_id: 's' }])).lastSession;
+  assert.deepEqual([last?.credits, last?.contextTokens], [null, null]);
+});
+
+test('averages per prompt and per session use only the calls that have one, and only complete costs', () => {
+  const s = { session_id: 's', turn_index: 0 };
+  const events = [{ ...s, credits: 2 }, { ...s, credits: 4 }, { session_id: 's', turn_index: null, credits: 100 }, { session_id: ' ', turn_index: 1, credits: 1000 }];
+  const t = detailsSync(storeOf(events), 'all').totals;
+  assert.deepEqual([t.credits, t.prompts, t.promptCalls, t.promptCredits, t.sessions, t.sessionCredits], [1106, 1, 2, 6, 1, 106]);
+  const partial = detailsSync(storeOf([...events, s]), 'all').totals;
+  assert.deepEqual([partial.promptCredits, partial.sessionCredits, partial.credits, partial.pricedCalls], [null, null, 1106, 4]);
+});
+
+test('a call without a session id counts in the totals, but is no session', () => {
+  const now = Date.now();
+  const at = (/** @type {number} */ sec) => new Date(now - sec * 1000).toISOString();
+  const dbPath = storeOf([
+    { session_id: 's', turn_index: 0, credits: 1, created_at: at(20) },
+    { session_id: '', turn_index: 0, credits: 5, created_at: at(10) },
+    { session_id: '\t\u00a0 ', turn_index: 0, credits: 7, created_at: at(5) },
+  ]);
+  const d = detailsSync(dbPath, 'all');
+  assert.deepEqual([d.totals.calls, d.totals.credits, d.totals.sessions, d.totals.prompts], [3, 13, 1, 1]);
+  assert.deepEqual(d.topSessions.map((r) => r.id), ['s']);
+  assert.deepEqual(d.topPrompts.map((r) => r.sid), ['s']);
+  assert.deepEqual([d.byRepo[0].sessions, d.daily[0].sessions, d.monthly[0].sessions], [1, 1, 1]);
+  const s = summarySync(dbPath);
+  assert.equal(s.lastSession?.id, 's');
+  assert.deepEqual(s.liveSessions?.map((l) => l.id), ['s']);
+  assert.equal(s.monthCredits >= 13, true);
+});
+
+test('records dated in the future count in no period, and never as the live session', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir, { events: [{ session_id: 's', credits: 1 }, { session_id: 'future', credits: 10, created_at: ahead() }] });
+  const historyPath = await chatHistory(dir, [{ at: Date.now(), credits: 2 }, { at: Date.parse(ahead()), credits: 20 }]);
+  const conn = openDb(historyPath);
+  insertRows(conn, 'extra_usage', [{ session_id: 'log', total_nano_aiu: 30e9, created_at: ahead() }]);
+  conn.close();
+  const s = summarySync(dbPath, historyPath);
+  assert.deepEqual([s.monthCredits, s.weekCredits, s.dayCredits, s.hourCredits, s.monthCalls, s.importedMonthCredits], [1, 1, 1, 1, 1, 0]);
+  assert.deepEqual(chatFigures(s), [2, 2, 2, 2]);
+  assert.equal(s.lastSession?.id, 's');
+  assert.deepEqual(s.liveSessions?.map((l) => l.id), ['s']);
+  for (const period of /** @type {const} */ (['today', 'week', 'month', '30d'])) {
+    const d = detailsSync(dbPath, period, historyPath);
+    assert.deepEqual([d.totals.credits, d.vscode.totals.credits, d.vscode.daily.length], [1, 2, 1], period);
+  }
+  // All time keeps what was spent, but no day has it yet.
+  const all = detailsSync(dbPath, 'all', historyPath);
+  assert.equal(all.totals.credits, 41);
+  assert.deepEqual([all.daily, all.hourly, all.weekday, all.weekly, all.monthly].map((rows) => rows.reduce((a, r) => a + r.credits, 0)), [1, 1, 1, 1, 1]);
+  assert.deepEqual([all.vscode.totals.credits, all.vscode.daily.reduce((a, r) => a + r.credits, 0)], [22, 2]);
+});
+
+test('times without a zone are UTC, and compare with ISO times as instants', () => {
+  const now = new Date();
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const sqlite = (/** @type {number} */ ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+  const dbPath = storeOf([
+    { session_id: 'iso', credits: 1, created_at: new Date(now.getTime() - 60000).toISOString() },
+    { session_id: 'plain', credits: 2, created_at: sqlite(now.getTime() - 20000) },
+    { session_id: 'edge', credits: 4, created_at: sqlite(midnight) },
+    { session_id: 'before', credits: 8, created_at: sqlite(midnight - 1000) },
+  ]);
+  const inDay = (/** @type {number} */ ms) => ms >= midnight;
+  const day = 4 + (inDay(now.getTime() - 60000) ? 1 : 0) + (inDay(now.getTime() - 20000) ? 2 : 0);
+  const s = summarySync(dbPath);
+  assert.equal(s.dayCredits, day);
+  assert.equal(s.lastSession?.id, 'plain');
+  assert.equal(s.lastSession?.lastAt, `${sqlite(now.getTime() - 20000).replace(' ', 'T')}.000Z`);
+  assert.deepEqual(s.liveSessions?.map((l) => l.id), ['plain', 'iso']);
+  assert.equal(detailsSync(dbPath, 'today').totals.credits, day);
+  assert.equal(detailsSync(dbPath, 'all').totals.lastAt, s.lastSession?.lastAt);
+});
+
+test('undated calls count in all time only, and on no day', () => {
+  const dbPath = storeOf([{ session_id: 's', credits: 1 }, { session_id: 's', credits: 2, created_at: null }, { session_id: 's', credits: 4, created_at: 'soon' }]);
+  assert.equal(summarySync(dbPath).monthCredits, 1);
+  assert.equal(detailsSync(dbPath, 'month').totals.credits, 1);
+  const all = detailsSync(dbPath, 'all');
+  assert.equal(all.totals.credits, 7);
+  assert.deepEqual(all.daily.map((r) => r.credits), [1]);
+});
+
+test('the token split leaves out entries with an impossible count, price or batch', () => {
+  const part = (/** @type {Record<string, any>} */ over) => ({ tokenType: 'input', tokenCount: 10, costPerBatch: 1e9, batchSize: 10, ...over });
+  const bad = [{ tokenCount: -5 }, { tokenCount: 1.5 }, { tokenCount: '7' }, { tokenCount: true }, { costPerBatch: -1 }, { costPerBatch: '1' }, { costPerBatch: null }, { batchSize: 0 }, { batchSize: -1 }, { batchSize: 0.5 }, { tokenType: '' }, { tokenType: null }, { tokenType: 7 }, { costPerBatch: 1e308, tokenCount: 1e15 }];
+  const d = detailsSync(storeOf([{ session_id: 's', credits: 1, token_details_json: JSON.stringify([part({}), ...bad.map(part), part({ costPerBatch: 0, tokenCount: 3 })]) }]), 'all');
+  assert.deepEqual(d.byTokenType, [{ tokenType: 'input', tokens: 13, credits: 1 }]);
+});
+
+test('Local chat: unrecorded tokens, rounds and multipliers are null, and each average has its own sample', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir, { events: [{ session_id: 's', credits: 1 }] });
+  const historyPath = await chatHistory(dir, []);
+  const add = (/** @type {Array<Record<string, any>>} */ rows) => {
+    const conn = openDb(historyPath);
+    insertRows(conn, 'vscode_requests', rows.map((r) => ({ session_id: 'c', created_at: new Date().toISOString(), ...r })));
+    conn.close();
+    return detailsSync(dbPath, 'all', historyPath).vscode;
+  };
+  const none = add([{}]);
+  assert.deepEqual([none.totals.promptTokens, none.totals.outputTokens, none.totals.toolRounds, none.totals.premiumRequests, none.byModel[0].promptTokens, none.daily[0].promptTokens, none.byWorkspace[0].outputTokens], [null, null, null, null, null, null, null]);
+  const some = add([{ tool_rounds: 4, multiplier: 0.33, prompt_tokens: 0 }]).totals;
+  assert.deepEqual([some.requests, some.toolRounds, some.toolRoundSamples, some.premiumRequests, some.missingMultipliers, some.promptTokens], [2, 4, 1, 0.33, 1, 0]);
+});
+
+test('usage without a known time counts in the lifetime totals only', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir);
+  const vscodeUserDir = path.join(dir, 'vscode');
+  const chats = path.join(vscodeUserDir, 'workspaceStorage', 'w', 'chatSessions');
+  fs.mkdirSync(chats, { recursive: true });
+  const times = ['not a date', Date.now() + 864e5, '2001-01-10T12:00:00Z'];
+  fs.writeFileSync(path.join(chats, 's.json'), JSON.stringify({ sessionId: 'v', requests: times.map((timestamp, i) => ({ requestId: String(i), timestamp, result: { details: 'M • 2 credits', metadata: { promptTokens: 10 } } })) }));
+  writeSessionEvents(dir, 'x', times.map((timestamp) => ({ ...usageRecord(1), timestamp })));
+  const historyPath = path.join(dir, 'history.db');
+  await require('../history').buildHistory({ dbPath, copilotDir: dir, outPath: historyPath, vscodeUserDir });
+  const all = await getDetails(dbPath, 'all', historyPath);
+  assert.deepEqual([all.totals.calls, all.totals.credits, all.byRepo[0].calls, all.topSessions[0].calls], [3, 3, 3, 3]);
+  for (const rows of [all.hourly, all.weekday, all.daily, all.weekly, all.monthly, all.vscode.daily]) assert.deepEqual(rows.map((r) => r.calls ?? r.requests), [1]);
+  const v = all.vscode;
+  assert.deepEqual([v.totals.requests, v.totals.credits, v.byModel[0].requests, v.byWorkspace[0].requests], [3, 6, 3, 3]);
+  const today = await getDetails(dbPath, 'today', historyPath);
+  assert.deepEqual([today.totals.calls, today.vscode.totals.requests], [0, 0]);
+  assert.equal((await getSummary(dbPath, historyPath)).monthCredits, 0);
+});
+
+test('sessions imported for another store are left out until the history is rebuilt', async () => {
+  const dir = tempDir();
+  const dbPath = createStore(dir);
+  const other = createStore(path.join(dir, 'other'));
+  writeSessionEvents(dir, 'x', [usageRecord(3)]);
+  const historyPath = path.join(dir, 'history.db');
+  await require('../history').buildHistory({ dbPath, copilotDir: dir, outPath: historyPath, vscodeUserDir: path.join(dir, 'none') });
+  const figures = async (/** @type {string} */ p) => { const s = await getSummary(p, historyPath); return [s.monthCredits, s.importedMonthCredits]; };
+  assert.deepEqual(await figures(dbPath), [3, 3]);
+  assert.deepEqual(await figures(other), [0, 0]);
+});
+
+test('content filter hits count only affirmative flags', async () => {
+  const dbPath = createStore(tempDir(), { events: [1, 0, 7, -1, 'true', 'false'].map((f) => ({ session_id: 's', content_filter_triggered: f })) });
+  assert.equal((await getDetails(dbPath, 'all')).totals.contentFilterHits, 2);
 });

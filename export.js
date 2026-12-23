@@ -17,8 +17,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const usage = require('./usage');
+const { budgetPercent } = require('./stats');
 const { withChat } = require('./chat-budget');
-const { num, usd, escapeMd } = require('./format');
+const { num, usd, credits, percent, escapeMd } = require('./format');
 const { PRODUCT } = require('./alerts');
 
 const DAY_MS = 86400000;
@@ -77,10 +78,12 @@ function rangeLabel(r, now) {
 }
 
 /**
- * SQL condition on e.created_at, which is stored as UTC ISO-8601 and compared as a string.
+ * SQL condition on e.created_at, which is stored as UTC ISO-8601 and compared as a string. A period
+ * without an end runs up to now, as in the details view: calls dated later are only in "All time".
  * @param {Range} r
+ * @param {Date} [now]
  */
-function rangeSql(r) {
+function rangeSql(r, now = new Date()) {
   /** @param {Date} d */
   const iso = (d) => {
     const s = d.toISOString().slice(0, 19);
@@ -90,6 +93,7 @@ function rangeSql(r) {
   const parts = [];
   if (r.start) parts.push(`e.created_at >= ${iso(r.start)}`);
   if (r.end) parts.push(`e.created_at < ${iso(r.end)}`);
+  else if (r.start) parts.push(`e.created_at <= ${usage.untilExpr(now)}`);
   return parts.length ? parts.join(' AND ') : '1';
 }
 
@@ -144,7 +148,7 @@ const CALL_COLUMNS = [
  */
 function callsCsv(rows, cfg) {
   const rate = num(cfg.usdPerCredit);
-  return toCsv(CALL_COLUMNS, rows.map((r) => ({ ...r, usd: Math.round(num(r.credits) * rate * 1e6) / 1e6 })));
+  return toCsv(CALL_COLUMNS, rows.map((r) => ({ ...r, usd: r.credits == null ? null : Math.round(num(r.credits) * rate * 1e6) / 1e6 })));
 }
 
 // ---------------------------------------------------------------- JSON
@@ -239,8 +243,8 @@ function mdTable(headers, rows) {
   return [head, align, ...rows].map((r) => `| ${r.join(' | ')} |`).join('\n') + '\n';
 }
 
-/** @param {unknown} p Whole percent, one decimal below 10 %. */
-const pctText = (p) => `${num(p) < 10 ? Math.round(num(p) * 10) / 10 : Math.round(num(p))}%`;
+/** Completed per cent, one decimal below 10 %. @param {unknown} p */
+const pctText = (p) => `${num(p) < 10 ? Math.floor(num(p) * 10) / 10 : percent(p)}%`;
 
 /**
  * @typedef {Object} ReportContext
@@ -262,9 +266,12 @@ function markdownReport(d, ctx) {
   const { cfg } = ctx;
   const $ = (/** @type {unknown} */ c) => usd(c, cfg);
   const n = (/** @type {unknown} */ v) => Math.round(num(v)).toLocaleString('en-US');
+  const tok = (/** @type {unknown} */ v) => (v == null ? '—' : n(v));
   const t = d.totals || {};
   const total = num(t.credits);
-  const share = (/** @type {unknown} */ c) => (total > 0 ? `${Math.round((num(c) / total) * 100)}%` : '—');
+  const calls = num(t.calls);
+  const priced = num(t.pricedCalls ?? calls);
+  const share = (/** @type {unknown} */ c) => (c != null && total > 0 ? `${Math.round((num(c) / total) * 100)}%` : '—');
   const list = (/** @type {string} */ k) => (Array.isArray(d[k]) ? d[k] : []);
   const out = [];
 
@@ -273,14 +280,15 @@ function markdownReport(d, ctx) {
 
   out.push('## Summary\n');
   const summary = [
-    ['Cost', $(total)],
-    ['AI credits', n(total)],
-    ['Model calls', n(t.calls)],
+    ['Cost', calls && !priced ? '—' : $(total)],
+    ['AI credits', calls && !priced ? '—' : credits(total)],
+    ['Model calls', n(calls)],
+    ...(priced < calls ? [['Calls without a recorded cost', n(calls - priced)]] : []),
     ['Sessions', n(t.sessions)],
     ['Prompts', n(t.prompts)],
-    ['Input tokens', n(t.inputTokens)],
-    ['Cache read tokens', n(t.cacheReadTokens)],
-    ['Output tokens', n(t.outputTokens)],
+    ['Input tokens', tok(t.inputTokens)],
+    ['Cache read tokens', tok(t.cacheReadTokens)],
+    ['Output tokens', tok(t.outputTokens)],
   ];
   if (ctx.budget) {
     const b = ctx.budget;
@@ -346,8 +354,9 @@ const SES = 'LEFT JOIN (SELECT id, MAX(repository) AS repository, MAX(cwd) AS cw
  * @param {string} dbPath
  * @param {string} historyPath
  * @param {Range} range
+ * @param {Date} [now]
  */
-async function queryCalls(dbPath, historyPath, range) {
+async function queryCalls(dbPath, historyPath, range, now = new Date()) {
   /** @type {Array<Record<string, any>>} */
   const rows = [];
   for (let offset = 0; ; offset += PAGE) {
@@ -356,7 +365,7 @@ async function queryCalls(dbPath, historyPath, range) {
         e.reasoning_effort AS effort, e.input_tokens AS inputTokens, e.cache_read_tokens AS cacheReadTokens,
         e.cache_write_tokens AS cacheWriteTokens, e.output_tokens AS outputTokens, e.reasoning_tokens AS reasoningTokens,
         e.total_nano_aiu ${CR} AS credits, e.duration_ms AS durationMs
-      FROM ev e ${SES} WHERE ${rangeSql(range)}
+      FROM ev e ${SES} WHERE ${rangeSql(range, now)}
       ORDER BY e.created_at, e.session_id, e.turn_index LIMIT ${PAGE} OFFSET ${offset}`, historyPath);
     for (const r of page) rows.push({ ...r, repo: folderName(r.repo) });
     if (page.length < PAGE) return rows;
@@ -387,34 +396,36 @@ async function queryCalls(dbPath, historyPath, range) {
  */
 async function queryRange(dbPath, historyPath, range, topN) {
   const W = rangeSql(range);
+  // Calls without a session count in the totals but are no session or prompt.
+  const SID = usage.sessionId('e.session_id');
   const TOP = Math.min(200, Math.max(1, Math.floor(Number(topN) || 15)));
   const q = (/** @type {string} */ sql) => usage.runQuery(dbPath, sql, historyPath);
   const by = (/** @type {string} */ expr, /** @type {string} */ as) =>
     q(`SELECT ${expr} AS ${as}, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits FROM ev e WHERE ${W} GROUP BY 1 ORDER BY credits DESC`);
   const [totals, prompts, byModel, byEffort, byInitiator, byRepo, topSessions, topPrompts, daily] = await Promise.all([
-    q(`SELECT COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits,
-        COALESCE(SUM(e.input_tokens), 0) AS inputTokens, COALESCE(SUM(e.output_tokens), 0) AS outputTokens,
-        COALESCE(SUM(e.cache_read_tokens), 0) AS cacheReadTokens, COALESCE(SUM(e.cache_write_tokens), 0) AS cacheWriteTokens,
-        COALESCE(SUM(e.reasoning_tokens), 0) AS reasoningTokens, COUNT(DISTINCT e.session_id) AS sessions,
+    q(`SELECT COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, COUNT(e.total_nano_aiu) AS pricedCalls,
+        SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens,
+        SUM(e.cache_read_tokens) AS cacheReadTokens, SUM(e.cache_write_tokens) AS cacheWriteTokens,
+        SUM(e.reasoning_tokens) AS reasoningTokens, COUNT(DISTINCT ${SID}) AS sessions,
         MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
       FROM ev e WHERE ${W}`),
     // As in the details view: the turns with a model call in the period.
-    q(`SELECT COUNT(*) AS prompts FROM (SELECT 1 FROM ev e WHERE ${W} AND e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index)`),
+    q(`SELECT COUNT(*) AS prompts FROM (SELECT 1 FROM ev e WHERE ${W} AND e.turn_index IS NOT NULL AND ${SID} IS NOT NULL GROUP BY e.session_id, e.turn_index)`),
     by('e.model', 'model'),
     by("COALESCE(NULLIF(e.reasoning_effort, ''), '(none)')", 'effort'),
     by("COALESCE(NULLIF(e.initiator, ''), '(unknown)')", 'initiator'),
-    q(`SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo, COUNT(DISTINCT e.session_id) AS sessions,
+    q(`SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo, COUNT(DISTINCT ${SID}) AS sessions,
         COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ev e ${SES} WHERE ${W} GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
     q(`SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits, MIN(e.created_at) AS firstAt,
         MAX(e.created_at) AS lastAt, s.cwd AS cwd, s.summary AS summary
-      FROM ev e ${SES} WHERE ${W} GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP}`),
+      FROM ev e ${SES} WHERE ${W} AND ${SID} IS NOT NULL GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP}`),
     q(`WITH top AS (SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
-        FROM ev e WHERE ${W} AND e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
+        FROM ev e WHERE ${W} AND e.turn_index IS NOT NULL AND ${SID} IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, (SELECT substr(t.user_message, 1, 160) FROM trn t WHERE t.session_id = top.sid AND t.turn_index = top.turn LIMIT 1) AS prompt
       FROM top ORDER BY top.credits DESC`),
-    q(`SELECT date(e.created_at, 'localtime') AS day, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
-        COUNT(DISTINCT e.session_id) AS sessions
+    q(`SELECT date(local_time(e.created_at)) AS day, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        COUNT(DISTINCT ${SID}) AS sessions
       FROM ev e WHERE ${W} GROUP BY day ORDER BY day DESC`),
   ]);
   return {
@@ -507,7 +518,7 @@ async function exportCommand(vscode, deps) {
   try {
     let text;
     if (format === 'csv') {
-      text = callsCsv(await queryCalls(cfg.dbPath, historyPath, range), cfg);
+      text = callsCsv(await queryCalls(cfg.dbPath, historyPath, range, now), cfg);
     } else {
       const opts = { cycleStartDay, topN: cfg.topN };
       /** @type {Record<string, any>} */
@@ -518,7 +529,7 @@ async function exportCommand(vscode, deps) {
         data = await queryRange(cfg.dbPath, historyPath, range, cfg.topN);
         const chatCredits = await chatInRange(cfg.dbPath, historyPath, range);
         const used = num(data.totals.credits) + chatCredits;
-        budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: num(cfg.monthlyBudget) > 0 ? (used / num(cfg.monthlyBudget)) * 100 : 0, overCredits: Math.max(0, used - num(cfg.monthlyBudget)), chatCredits };
+        budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: budgetPercent(used, num(cfg.monthlyBudget)), overCredits: Math.max(0, used - num(cfg.monthlyBudget)), chatCredits };
       } else {
         data = await usage.getDetails(cfg.dbPath, what.id, historyPath, opts);
         if (what.cycle) {

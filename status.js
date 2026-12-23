@@ -6,7 +6,7 @@
  * copies these models onto the VS Code items; nothing here requires the `vscode` module.
  */
 
-const { num, int, usd, tokens, escapeMd, localTime } = require('./format');
+const { num, int, credits, percent, usd, tokens, escapeMd, localTime } = require('./format');
 const { FOREVER_CREDITS, noOverrides } = require('./hook-state');
 const { LIVE_WINDOW_MS } = require('./usage');
 
@@ -58,7 +58,8 @@ function isLive(summary, now = Date.now()) {
   const last = summary.lastSession;
   if (!last) return false;
   const at = new Date(String(last.lastAt)).getTime();
-  return Number.isFinite(at) && now - at < LIVE_WINDOW_MS;
+  // A call dated in the future (a clock that was wrong) is not one that is running.
+  return at <= now && now - at < LIVE_WINDOW_MS;
 }
 
 /**
@@ -74,7 +75,7 @@ function liveSessions(summary, live) {
 }
 
 /** Cost and calls of several sessions together. @param {import('./usage').LastSession[]} list */
-const together = (list) => ({ credits: list.reduce((a, l) => a + num(l.credits), 0), calls: list.reduce((a, l) => a + num(l.calls), 0) });
+const together = (list) => ({ credits: list.some((l) => l.credits != null) ? list.reduce((a, l) => a + num(l.credits), 0) : null, calls: list.reduce((a, l) => a + num(l.calls), 0) });
 
 /**
  * What makes the live sessions expensive, in words.
@@ -155,7 +156,7 @@ function statusLabel(summary, status, cfg, live) {
   const amounts = [`${usd(by[main], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (main)]}`];
   if (second) amounts.unshift(`${usd(by[second], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (second)]}`);
   const level = status.level === 'error' ? ', over the red limit' : status.level === 'warning' ? ', above the yellow limit' : '';
-  return `Copilot Spend Guard: ${amounts.join(', ')}. ${int(status.monthPct)} percent of the monthly budget used${level}.${live ? ' A Copilot CLI session is running.' : ''}`;
+  return `Copilot Spend Guard: ${amounts.join(', ')}. ${percent(status.monthPct)} percent of the monthly budget used${level}.${live ? ' A Copilot CLI session is running.' : ''}`;
 }
 
 /**
@@ -169,18 +170,18 @@ function tooltipMarkdown(summary, status, cfg, live) {
   const last = summary.lastSession;
   const budget = num(cfg.monthlyBudget);
   const month = num(summary.monthCredits);
-  let md = `**Copilot Spend Guard** · budget ${escapeMd(usd(budget, cfg))}/month (${int(budget)} credits) · ${escapeMd(usd(1, cfg))}/credit\n\n`;
+  let md = `**Copilot Spend Guard** · budget ${escapeMd(usd(budget, cfg))}/month (${credits(budget)} credits) · ${escapeMd(usd(1, cfg))}/credit\n\n`;
   md += '| | Cost | Credits | |\n|---|---:|---:|---|\n';
-  md += `| Last hour | ${usd(summary.hourCredits, cfg)} | ${int(summary.hourCredits)} | burn rate per hour |\n`;
-  md += `| Today | ${usd(summary.dayCredits, cfg)} | ${int(summary.dayCredits)} | ${int(status.dayPct)}% of ${int(status.dayBudget)}/day |\n`;
-  md += `| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${int(summary.weekCredits)} | |\n`;
-  md += `| This month | ${usd(month, cfg)} | ${int(month)} | ${int(status.monthPct)}% of ${int(budget)} |\n`;
+  md += `| Last hour | ${usd(summary.hourCredits, cfg)} | ${credits(summary.hourCredits)} | burn rate per hour |\n`;
+  md += `| Today | ${usd(summary.dayCredits, cfg)} | ${credits(summary.dayCredits)} | ${percent(status.dayPct)}% of ${credits(status.dayBudget)}/day |\n`;
+  md += `| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${credits(summary.weekCredits)} | |\n`;
+  md += `| This month | ${usd(month, cfg)} | ${credits(month)} | ${percent(status.monthPct)}% of ${credits(budget)} |\n`;
   const chat = num(/** @type {any} */ (summary).chatMonthCredits);
-  if (chat > 0) md += `| of it Local chat | ${usd(chat, cfg)} | ${int(chat)} | where VS Code recorded a cost |\n`;
+  if (chat > 0) md += `| of it Local chat | ${usd(chat, cfg)} | ${credits(chat)} | where VS Code recorded a cost |\n`;
   if (status.overBudgetCredits > 0) {
-    md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${int(status.overBudgetCredits)} | above your monthly budget |\n`;
+    md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${credits(status.overBudgetCredits)} | above your monthly budget |\n`;
   } else {
-    md += `| Remaining | ${usd(budget - month, cfg)} | ${int(budget - month)} | this month |\n`;
+    md += `| Remaining | ${usd(budget - month, cfg)} | ${credits(budget - month)} | this month |\n`;
   }
   md += status.forecastInsufficientData
     ? '| Forecast | — | — | not enough data yet |\n'
@@ -189,9 +190,9 @@ function tooltipMarkdown(summary, status, cfg, live) {
   if (last) {
     if (running.length > 1) {
       const all = together(running);
-      md += `| $(pulse) ${running.length} live sessions | ${usd(all.credits, cfg)} | ${int(all.credits)} | ${int(all.calls)} calls |\n`;
+      md += `| $(pulse) ${running.length} live sessions | ${usd(all.credits, cfg)} | ${credits(all.credits)} | ${int(all.calls)} calls |\n`;
     }
-    md += `| ${running.length > 1 ? 'of it the latest' : live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${int(last.credits)} | ${int(last.calls)} calls |\n`;
+    md += `| ${running.length > 1 ? 'of it the latest' : live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${credits(last.credits)} | ${int(last.calls)} calls |\n`;
     md += `\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`;
     if (running.length > 1) md += costlySettings(running, cfg).map((s) => `\n\n$(warning) Live sessions: ${s}.`).join('');
     else if (last.effort === 'max') md += '\n\n$(warning) Max reasoning effort is the most expensive setting.';
@@ -244,7 +245,7 @@ function hookView(hook, problem) {
 
 /**
  * @typedef {Object} HardStopState
- * @property {'off' | 'paused' | 'stopped' | 'reached' | 'allowed' | 'armed'} state
+ * @property {'off' | 'paused' | 'stopped' | 'reached' | 'allowed' | 'unset' | 'armed'} state unset: on, but without any limit.
  * @property {string[]} blocking Limits reached and not lifted: the hook blocks or asks.
  * @property {string[]} allowed Limits reached but lifted by "Allow", with how far.
  * @property {string} text
@@ -322,6 +323,9 @@ function hardStopState(o) {
     };
   }
   if (allowed.length) return { state: 'allowed', blocking, allowed, text: allowedText };
+  if (!cfg.hardStopMaxEffort && ![cfg.hardStopSessionCredits, cfg.hardStopDailyCredits, cfg.hardStopMonthlyCredits].some((v) => num(v) > 0)) {
+    return { state: 'unset', blocking, allowed, text: 'Hard stops are on, but no limit is set' };
+  }
   return { state: 'armed', blocking, allowed, text: `Hard stops are armed (Copilot CLI hook version ${o.hookVersion ?? '?'})` };
 }
 
@@ -342,7 +346,7 @@ function lampStates(o) {
 
   /** @type {LampColor} */
   const budgetColor = status.level === 'error' ? 'error' : status.level === 'warning' ? 'warning' : 'ok';
-  const budgetTip = `Budget: ${int(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${int(status.dayPct)}% of today's share`;
+  const budgetTip = `Budget: ${percent(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${percent(status.dayPct)}% of today's share`;
   const budgetWord = budgetColor === 'error' ? 'over the red limit' : budgetColor === 'warning' ? 'above the yellow limit' : 'within budget';
 
   const costly = costlySettings(running, cfg);
@@ -363,7 +367,7 @@ function lampStates(o) {
     stopTip = `Hard stops are not enforced: ${stopProblem.text}${fixHint}`;
   } else {
     stopColor = hs.state === 'reached' || hs.state === 'stopped' ? 'error'
-      : stopProblem || hs.state === 'paused' || hs.state === 'allowed' ? 'warning' : '';
+      : stopProblem || hs.state === 'paused' || hs.state === 'allowed' ? 'warning' : hs.state === 'unset' ? 'off' : '';
     stopTip = stopProblem ? `${hs.text}. Warning: ${stopProblem.text}${fixHint}` : hs.text;
   }
   // The hook compares chat amounts this extension last read; say how old they are (HS-1).

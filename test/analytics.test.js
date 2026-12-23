@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const a = require('../analytics');
 const sv = require('../session-view');
-const { ROOT, tempDir, sqlite } = require('./helpers');
+const { ROOT, tempDir, sqlite, createStore } = require('./helpers');
 
 // The columns of Copilot CLI's session store (schema version 11) that the queries read.
 const SCHEMA = `
@@ -93,7 +93,7 @@ function fixture() {
 }
 
 const fx = fixture();
-const close = (/** @type {number} */ actual, /** @type {number} */ expected, msg = '') => assert.ok(Math.abs(actual - expected) < 1e-9, `${msg} ${actual} != ${expected}`);
+const close = (/** @type {number | null} */ actual, /** @type {number} */ expected, msg = '') => assert.ok(actual !== null && Math.abs(actual - expected) < 1e-9, `${msg} ${actual} != ${expected}`);
 
 test('6.1: cost per sub-agent run, with names from events.jsonl and parent tool call ids', async () => {
   const runs = await a.getSubagentRuns(fx.db, { copilotDir: fx.dir });
@@ -176,7 +176,7 @@ test('6.3: session drill-down: prompt timeline, cost per turn, context growth, c
   assert.equal(d.session.prompts, 3);
   assert.equal(d.session.summary, 'Summary <one>');
 
-  assert.deepEqual(d.turns.map((t) => [t.turn, t.calls, t.subagents, t.compactions, t.maxContext]), [[0, 4, 1, 0, 1500], [1, 3, 0, 1, 2000], [2, 0, 0, 0, 0]]);
+  assert.deepEqual(d.turns.map((t) => [t.turn, t.calls, t.subagents, t.compactions, t.maxContext]), [[0, 4, 1, 0, 1500], [1, 3, 0, 1, 2000], [2, 0, 0, 0, null]]);
   close(d.turns[0].credits, 5.18);
   close(d.turns[0].subCredits, 2.205);
   close(d.turns[1].credits, 4.575);
@@ -358,4 +358,25 @@ test('copilotMeter.showSession: argument, quick pick, hardened panel, package.js
   const items = sv.sessionPickItems({ recent: [{ id: S1, summary: 's', credits: 1, calls: 2, lastAt: '' }], top: [{ id: S1 }, { id: S2, summary: 't', credits: 5, calls: 1, lastAt: '', cwd: '/x/y' }] }, { usdPerCredit: 0.01, hidePrompts: true }, -1);
   assert.deepEqual(items.map((i) => i.label), ['Recent', 'Session sess-111', 'Most expensive', 'Session sess-222']);
   assert.match(String(items[3].detail), /· y ·/);
+});
+
+test('calls without a price or a session: a dash in the session view, no session in the list', async () => {
+  const db = createStore(tempDir(), {
+    events: [
+      { session_id: 'free', turn_index: 0, credits: 0, created_at: '2026-12-01T10:00:00Z' },
+      { session_id: 'none', turn_index: 0, created_at: '2026-12-01T11:00:00Z' },
+      { session_id: 'none', turn_index: 0, agent_id: 'x', created_at: '2026-12-01T11:01:00Z' },
+      { session_id: ' ', credits: 3, created_at: '2026-12-01T12:00:00Z' },
+    ],
+  });
+  const l = await a.listSessions(db);
+  assert.deepEqual(l.recent.map((s) => [s.id, s.credits]), [['none', null], ['free', 0]]);
+  const drill = await a.getSessionDrill(db, 'none');
+  assert.equal(drill.session.credits, null);
+  assert.equal(drill.turns[0].credits, null);
+  assert.deepEqual(drill.byAgentType.map((r) => [r.credits, r.avgCredits, r.maxCredits]), [[null, null, null]]);
+  const cfg = { usdPerCredit: 0.01 };
+  assert.match(sv.sessionHtml({ cfg, drill }, 'N'), /Cost<\/div><div class="v">—<\/div><div class="s">no cost recorded/);
+  assert.match(sv.sessionHtml({ cfg, drill: await a.getSessionDrill(db, 'free') }, 'N'), /Cost<\/div><div class="v">\$0\.00</);
+  assert.match(sv.sessionPickItems(l, cfg, -1)[1].description || '', /^— · 2 calls/);
 });
