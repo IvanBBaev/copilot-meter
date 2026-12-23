@@ -273,7 +273,7 @@ rely on it.
 
 - It needs the VS Code setting `chat.useHooks`, a preview feature of VS Code, and a trusted workspace. The
   hard-stop lamp warns when either is missing.
-- It stops **tool calls**, not plain text answers.
+- It stops new prompts and **tool calls**, not an answer that is already being written.
 - Only the daily and monthly limits apply. There is no session limit and no max-effort block.
 - VS Code seems to record the cost of a request only when it ends, so one long request can run past a limit
   before the hook knows. The tooltip of the hard-stop lamp says when the chat cost was last read.

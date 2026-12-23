@@ -167,8 +167,8 @@ test('stop lamp: armed, paused, reached, and every hook health state', () => {
   assert.match(armed.stop.tooltip, /armed \(Copilot CLI hook version 4\)/);
   const reached = lamps(on);
   assert.equal(reached.stop.color, 'error');
-  assert.match(reached.stop.tooltip, /Hard stop reached \(daily\): Copilot CLI asks before the next tool call/);
-  assert.match(lamps({ ...on, hardStopAskToContinue: false }).stop.tooltip, /blocks the next tool call/);
+  assert.match(reached.stop.tooltip, /Hard stop reached \(daily\): Copilot CLI asks before the next prompt or tool call/);
+  assert.match(lamps({ ...on, hardStopAskToContinue: false }).stop.tooltip, /blocks the next prompt or tool call/);
   const paused = lamps(on, { pausedUntil: NOW / 1000 + 3600 });
   assert.equal(paused.stop.color, 'warning');
   assert.equal(paused.stop.icon, 'debug-pause', 'paused differs by shape, not only colour');
@@ -222,7 +222,7 @@ test('Bug A: "stopped" while the user chose Stop, also after the session stops b
   const stopped = { ...noOverrides(), stopped: true };
   const l = lamps(on, { live: false, overrides: stopped });
   assert.equal(l.stop.color, 'error');
-  assert.match(l.stop.tooltip, /Hard stop stopped the session \(session\): you chose Stop.*until you send it a new prompt/);
+  assert.match(l.stop.tooltip, /Hard stop stopped the session \(session\): you chose Stop.*send it a new prompt to be asked again/);
   assert.match(l.stop.label, /hard stop lamp, stopped/);
   // A Stop holds only while a limit blocks (the hook checks it after finding a reached limit).
   assert.match(lamps(cfg({ hardStopEnabled: true, hardStopSessionCredits: 100 }), { overrides: stopped }).stop.tooltip, /armed/);

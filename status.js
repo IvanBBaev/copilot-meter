@@ -314,8 +314,8 @@ function hardStopState(o) {
   const allowedText = allowed.length ? `Hard stop reached (${allowed.join('; ')})` : '';
   if (blocking.length) {
     const action = ov.stopped
-      ? 'you chose Stop or did not answer in time, so Copilot CLI blocks tool calls in this session until you send it a new prompt'
-      : `Copilot CLI ${cfg.hardStopAskToContinue ? 'asks before' : 'blocks'} the next tool call`;
+      ? 'you chose Stop or did not answer in time, so Copilot CLI blocks tool calls in this session; send it a new prompt to be asked again'
+      : `Copilot CLI ${cfg.hardStopAskToContinue ? 'asks before' : 'blocks'} the next prompt or tool call`;
     return {
       state: ov.stopped ? 'stopped' : 'reached',
       blocking,

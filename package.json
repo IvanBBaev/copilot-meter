@@ -331,7 +331,7 @@
         "copilotMeter.hardStopEnabled": {
           "type": "boolean",
           "default": false,
-          "description": "Let the hook block Copilot CLI tool calls once a limit below is reached. This includes \"Copilot\" sessions in VS Code. Blocking tool calls of Local agent sessions in VS Code is experimental and needs the VS Code setting chat.useHooks. After Stop, the session stays blocked until you send it a new prompt, raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.",
+          "description": "Let the hook block Copilot CLI prompts and tool calls once a limit below is reached. This includes \"Copilot\" sessions in VS Code. Blocking tool calls of Local agent sessions in VS Code is experimental and needs the VS Code setting chat.useHooks. After Stop, the session stays blocked until you send it a new prompt, which asks again, or you raise the limit, pause hard stops, or the period resets. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.",
           "scope": "application"
         },
         "copilotMeter.hardStopSessionUsd": {
@@ -375,7 +375,7 @@
         "copilotMeter.hardStopFailClosed": {
           "type": "boolean",
           "default": true,
-          "description": "When hard stops are on and the hook cannot read the Copilot usage database (missing, locked, changed format), block tool calls. Turn this off to allow them instead. Either way the failure is logged and notified.",
+          "description": "When hard stops are on and the hook cannot read the Copilot usage database (missing, locked, changed format), block tool calls. Prompts are always let through in that case. Turn this off to allow tool calls too. Either way the failure is logged and notified.",
           "scope": "application"
         },
         "copilotMeter.hardStopMaxEffort": {
