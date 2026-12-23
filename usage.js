@@ -257,6 +257,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const datedCalls = `ev e, p WHERE ${datedFilter}`;
   // Both sums must describe the same calls. Use full duration when first-token timing is absent.
   const generationMs = '(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0))';
+  const cacheSample = 'FILTER (WHERE e.input_tokens > 0 AND e.cache_read_tokens BETWEEN 0 AND e.input_tokens)';
   const timedOutput = `FILTER (WHERE e.output_tokens >= 0 AND COALESCE(e.time_to_first_token_ms, 0) >= 0 AND ${generationMs} > 0)`;
   // Undated chat requests belong to lifetime totals, never to a particular day.
   const datedChats = `vsc v, p WHERE ${dated('v.created_at')}`;
@@ -274,6 +275,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         COALESCE(SUM(e.input_tokens), 0) AS inputTokens,
         COALESCE(SUM(e.output_tokens), 0) AS outputTokens,
         COALESCE(SUM(e.cache_read_tokens), 0) AS cacheReadTokens,
+        SUM(e.input_tokens) ${cacheSample} AS cacheMeasuredInput,
+        SUM(e.cache_read_tokens) ${cacheSample} AS cacheMeasuredReads,
         COALESCE(SUM(e.cache_write_tokens), 0) AS cacheWriteTokens,
         COALESCE(SUM(e.reasoning_tokens), 0) AS reasoningTokens,
         COUNT(DISTINCT e.session_id) AS sessions,

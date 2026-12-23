@@ -290,3 +290,12 @@ test('a new monthly warning preserves the highest daily warning after a correcti
   await commands.get('copilotMeter.refresh')();
   assert.equal(warnings.length, 2);
 });
+
+test('cache rate distinguishes missing measurements from measured misses', async () => {
+  const totals = { inputTokens: 180, cacheReadTokens: 341, cacheMeasuredInput: 150, cacheMeasuredReads: 30 };
+  const rendered = async (/** @type {Record<string, unknown>} */ data) =>
+    (await renderDetails({ totals: data })).match(/Cache hit rate<\/div><div class="v">([^<]+)/)?.[1];
+  assert.match(await rendered(totals) ?? '', /^20(?:\.0)?%$/);
+  assert.match(await rendered({ ...totals, cacheMeasuredReads: 0 }) ?? '', /^0(?:\.0)?%$/);
+  assert.equal(await rendered({ cacheMeasuredInput: null, cacheMeasuredReads: null }), '—');
+});

@@ -687,3 +687,18 @@ test('invalid token breakdown rows cannot reduce spend or invent token types', a
   assert.equal(details.totals.credits, 12e-9);
   assert.deepEqual(details.byTokenType, [{ tokenType: 'output', tokens: 6, credits: 5e-9 }]);
 });
+
+test('cache hit measurements use matched calls while preserving independent token totals', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (input_tokens, cache_read_tokens)
+    VALUES (100, 30), (50, 0), (20, NULL), (NULL, 300), (10, 11), (0, 0);
+  ` });
+  const { totals } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.inputTokens, 180);
+  assert.equal(totals.cacheReadTokens, 341);
+  assert.equal(totals.cacheMeasuredInput, 150);
+  assert.equal(totals.cacheMeasuredReads, 30);
+});
