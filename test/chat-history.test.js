@@ -463,3 +463,23 @@ test('archived calls before the first prompt count only towards session spend', 
   assert.equal(details.topPrompts[0].credits, 1);
   assert.equal(details.topPrompts[0].calls, 1);
 });
+
+test('partial journal measurements retain the other token count from the same snapshot request', async (t) => {
+  const f = fixture(t);
+  const snapshot = { sessionId: 'one', requests: [
+    { requestId: 'a', result: { metadata: { promptTokens: 10, outputTokens: 7 } } },
+    { requestId: 'b', result: { metadata: { promptTokens: 20, outputTokens: 4 } } },
+  ] };
+  const journal = { sessionId: 'one', requests: [
+    { requestId: 'a', result: { metadata: { promptTokens: 0 } } },
+    { requestId: 'b', result: { metadata: { outputTokens: 8 } } },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  assert.equal((await f.rebuild()).vscodeRequests, 2);
+  const rows = await runQuery(f.outPath, 'SELECT request_id, prompt_tokens, output_tokens FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows, [
+    { request_id: 'a', prompt_tokens: 0, output_tokens: 7 },
+    { request_id: 'b', prompt_tokens: 20, output_tokens: 8 },
+  ]);
+});

@@ -249,10 +249,12 @@ async function importVscodeChat(vscodeUserDir, out) {
     for (const f of fs.readdirSync(empty)) if (/\.jsonl?$/.test(f)) files.push({ file: path.join(empty, f), workspace: '(no folder)' });
   }
 
-  let requests = 0;
+  /** @typedef {{ prompt_tokens: number|null, output_tokens: number|null } & Record<string, unknown>} ChatRow */
+  /** @type {ChatRow[]} */
+  const rows = [];
   // Prefer replayed journal records, retaining snapshot-only requests.
   files.sort((a, b) => Number(b.file.endsWith('.jsonl')) - Number(a.file.endsWith('.jsonl')));
-  /** @type {Map<string, Set<string>>} */
+  /** @type {Map<string, Map<string, ChatRow>>} */
   const sessions = new Map();
   for (const { file, workspace } of files) {
     let state;
@@ -264,20 +266,25 @@ async function importVscodeChat(vscodeUserDir, out) {
     const reqs = Array.isArray(state?.requests) ? state.requests : [];
     // No stable id: keep files separate even when two workspaces use the same filename.
     const sessionId = state?.sessionId || `anonymous:${sessions.size}:${path.basename(file)}`;
-    const seen = sessions.get(sessionId) ?? new Set();
+    /** @type {Map<string, ChatRow>} */
+    const seen = sessions.get(sessionId) ?? new Map();
     for (const r of reqs) {
       const m = r?.result?.metadata || {};
       const promptTokens = tokenCount(m.promptTokens);
       const outputTokens = tokenCount(m.outputTokens);
       if (promptTokens === null && outputTokens === null) continue;
       // Without a stable request id even identical token counts can be separate calls.
-      if (typeof r.requestId === 'string' && r.requestId.length > 0) {
-        if (seen.has(r.requestId)) continue;
-        seen.add(r.requestId);
+      const id = typeof r.requestId === 'string' && r.requestId.length > 0 ? r.requestId : null;
+      const previous = id && seen.get(id);
+      if (previous) {
+        // Fill missing measurements without overwriting journal values, including zero.
+        previous.prompt_tokens ??= promptTokens;
+        previous.output_tokens ??= outputTokens;
+        continue;
       }
       const details = r?.result?.details || null;
       const mult = details ? /([\d.]+)x\s*$/.exec(String(details)) : null;
-      out.push(insert('vscode_requests', {
+      const row = {
         session_id: sessionId,
         request_id: r.requestId || null,
         created_at: eventTimestamp(r.timestamp),
@@ -291,12 +298,14 @@ async function importVscodeChat(vscodeUserDir, out) {
         agent: m.agentId || null,
         workspace,
         title: state.customTitle || null,
-      }));
-      requests += 1;
+      };
+      rows.push(row);
+      if (id) seen.set(id, row);
       sessions.set(sessionId, seen);
     }
   }
-  return { sessions: sessions.size, requests };
+  for (const row of rows) out.push(insert('vscode_requests', row));
+  return { sessions: sessions.size, requests: rows.length };
 }
 
 /**
