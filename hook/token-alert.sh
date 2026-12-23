@@ -73,6 +73,10 @@ esac
 cache="$STATE_DIR/hard-$state_id"
 marker="$STATE_DIR/hard-notified-$state_id"
 allow_file="$STATE_DIR/allow-$state_id"
+if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ]; then
+  # A missing or busy store can prevent the summary, but the session still ended.
+  trap 'rm -f "$STATE_DIR/max-$state_id" "$cache" "$marker" "$allow_file"' EXIT
+fi
 # Strip leading zeros before Bash arithmetic can interpret a day as octal.
 if [[ "$CYCLE_DAY" =~ ^0*([1-9]|1[0-9]|2[0-8])([.]0+)?$ ]]; then
   CYCLE_DAY="${BASH_REMATCH[1]}"
@@ -362,7 +366,6 @@ fi
 if [ "$EVENT" = "sessionEnd" ] && [ -n "$session_id" ]; then
   [ "$SESSION_SUMMARY" = "1" ] && notify "Copilot session cost: $(num "$sess_cr") credits ($(usd "$sess_cr"))" \
     "Today $(num "$day_cr") cr ($(usd "$day_cr")) · Month $(num "$month_cr")/$(num "$MONTHLY_BUDGET") ($(usd "$month_cr"))"
-  rm -f "$STATE_DIR/max-$state_id" "$cache" "$marker" "$allow_file"
 fi
 
 # Keep state small: drop day markers and stale per-session files older than 40 days.

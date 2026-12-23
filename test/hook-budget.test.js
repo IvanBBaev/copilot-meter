@@ -83,6 +83,21 @@ test('ending a session named all preserves the monthly continuation', options, (
   assert.equal(hook.checkStop('MONTH', false, false, 'another'), '');
 });
 
+for (const unavailable of ['missing', 'incompatible']) {
+  test(`session end expires local decisions when the store is ${unavailable}`, options, (t) => {
+    const hook = fixture(t, 1000000000, '10', '1');
+    assert.equal(hook.checkStop('SESSION', true), '');
+    assert.equal(fs.existsSync(hook.sessionOverride), true);
+    const backup = hook.dbPath + '.saved';
+    fs.renameSync(hook.dbPath, backup);
+    if (unavailable !== 'missing') execFileSync('sqlite3', [hook.dbPath, 'CREATE TABLE unrelated(id);']);
+    hook.run('sessionEnd', JSON.stringify({ sessionId: 'sample' }));
+    assert.equal(fs.existsSync(hook.sessionOverride), false);
+    fs.renameSync(backup, hook.dbPath);
+    assert.equal(JSON.parse(hook.checkStop('SESSION')).permissionDecision, 'deny');
+  });
+}
+
 test('a session named none cannot approve calls with missing or malformed IDs', options, (t) => {
   const hook = fixture(t, 1000000000, '1', '1');
   assert.equal(hook.checkStop('DAY', true, false, 'none'), '');
