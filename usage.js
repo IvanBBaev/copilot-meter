@@ -293,7 +293,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.duration_ms) ${pricedTime} AS pricedDurationMs,
         SUM(e.total_nano_aiu) ${pricedTime} ${CR} AS timedCredits,
         SUM(e.output_tokens) ${timedOutput} * 1000.0 / SUM(${generationMs}) ${timedOutput} AS outputTokensPerSec,
-        COALESCE(SUM(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END), 0) AS premiumRequests,
+        SUM(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END) AS premiumRequests,
+        COUNT(CASE WHEN e.initiator = 'user' AND e.request_multiplier IS NULL THEN 1 END) AS missingMultipliers,
         COALESCE(SUM(CASE WHEN e.initiator = 'compaction' THEN 1 END), 0) AS compactions,
         COUNT(CASE WHEN e.content_filter_triggered IN (1, '1', 'true') THEN 1 END) AS contentFilterHits,
         ${timeRange('e.created_at')}
@@ -400,7 +401,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     q(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COUNT(v.tool_rounds) AS toolRoundSamples,
-        COALESCE(SUM(v.multiplier), 0) AS premiumRequests,
+        SUM(v.multiplier) AS premiumRequests, COUNT(*) - COUNT(v.multiplier) AS missingMultipliers,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, ${timeRange('v.created_at')}
       FROM ${chats}`),
     q(`WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,

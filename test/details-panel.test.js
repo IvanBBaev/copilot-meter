@@ -425,3 +425,13 @@ test('budget labels never announce the next whole percentage before it is reache
   assert.ok(webview.html.includes('99% of the 5-credit daily budget'));
   assert.ok(webview.html.includes('74.99 / 100 credits · 74%'));
 });
+
+test('premium requests distinguish unavailable pricing from a measured zero and flag partial totals', async () => {
+  const html = await renderDetails({
+    totals: { premiumRequests: null, missingMultipliers: 1 },
+    vscode: { totals: { requests: 3, premiumRequests: 0, missingMultipliers: 2 }, byModel: [], byWorkspace: [], daily: [] },
+  });
+  assert.ok(html.includes('Premium requests</div><div class="v">—</div>'));
+  assert.ok(html.includes('Premium requests</div><div class="v">0</div>'));
+  assert.ok(html.includes('Partial total · 2 missing multipliers'));
+});

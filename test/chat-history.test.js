@@ -570,6 +570,7 @@ test('malformed archived CLI charges cannot change spend or premium requests', a
   assert.equal(totals.inputTokens, 10 * samples.length);
   assert.equal(totals.credits, 1.5);
   assert.equal(totals.premiumRequests, 1.5);
+  assert.equal(totals.missingMultipliers, 5);
   assert.equal(byModel[0].multiplier, 0.5);
 });
 
@@ -721,6 +722,7 @@ test('partial chat journals retain snapshot metrics without replacing zero value
   f.createStore();
   const { totals } = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
   assert.equal(totals.premiumRequests, 0.25);
+  assert.equal(totals.missingMultipliers, 1);
   assert.equal(totals.avgElapsedMs, 25);
   assert.equal(totals.toolRounds, 1);
   const rows = await runQuery(f.outPath, 'SELECT model, details, multiplier FROM vscode_requests ORDER BY request_id');
@@ -916,4 +918,23 @@ test('blank or malformed chat IDs cannot merge independent sessions or requests'
   assert.equal(totals.sessions, 5);
   assert.equal(totals.promptTokens, 175);
   assert.deepEqual(await runQuery(f.outPath, 'SELECT COUNT(request_id) AS identified FROM vscode_requests'), [{ identified: 5 }]);
+});
+
+test('missing premium multipliers remain unknown without counting non-user calls', async (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({
+    requests: [{ result: { metadata: { promptTokens: 1 } } }],
+  }));
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events (session_id, created_at, initiator, request_multiplier)
+    VALUES ('live', datetime('now'), 'user', NULL), ('live', datetime('now'), 'agent', 2),
+      ('live', datetime('now'), 'agent', NULL);
+  `]);
+  const { totals, vscode } = await getDetails(f.dbPath, 'all', f.outPath);
+  for (const row of [totals, vscode.totals]) {
+    assert.equal(row.premiumRequests, null);
+    assert.equal(row.missingMultipliers, 1);
+  }
 });

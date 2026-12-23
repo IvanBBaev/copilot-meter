@@ -608,6 +608,15 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   const tile = (/** @type {string} */ label, /** @type {string} */ value, /** @type {string} */ sub, cls = '') =>
     `<div class="tile ${cls}"><div class="l">${label}</div><div class="v">${value}</div><div class="s">${sub}</div></div>`;
 
+  /** @param {{premiumRequests?: number|null, missingMultipliers?: number}} totals @param {string} description */
+  function premiumTile({ premiumRequests, missingMultipliers = 0 }, description) {
+    if (premiumRequests == null) return tile('Premium requests', '—', 'No multipliers recorded');
+    const note = missingMultipliers
+      ? `Partial total · ${int.format(missingMultipliers)} missing multiplier${missingMultipliers === 1 ? '' : 's'}`
+      : description;
+    return tile('Premium requests', formatCredits(premiumRequests), note);
+  }
+
   // Always-on budget row, independent of the selected period.
   const budgetTiles = [
     tile('Last hour', $(summary.hourCredits), 'burn rate per hour'),
@@ -634,7 +643,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
     tile('Latency', duration(t.avgDurationMs), `p50 ${duration(d.percentiles.durationP50)} · p95 ${duration(d.percentiles.durationP95)}`),
     tile('Time to first token', duration(t.avgTtftMs), `p95 ${duration(d.percentiles.ttftP95)}`),
     tile('Output speed', t.outputTokensPerSec == null ? '—' : `${int.format(t.outputTokensPerSec)} tok/s`, 'output tokens per generating second'),
-    tile('Premium requests', formatCredits(t.premiumRequests || 0), 'legacy-billing equivalent (prompts × multiplier)'),
+    premiumTile(t, 'legacy-billing equivalent (prompts × multiplier)'),
     tile('Compactions', int.format(t.compactions || 0), `${int.format(t.contentFilterHits || 0)} content-filter hits`),
     tile('Files', int.format(Object.values(filesBy).reduce((a, b) => a + Number(b), 0)), Object.entries(filesBy).map(([k, v]) => `${int.format(v)} ${escapeHtml(k)}`).join(' · ')),
     tile('Commits / PRs / issues', `${int.format(refsBy.commit || 0)} / ${int.format(refsBy.pr || 0)} / ${int.format(refsBy.issue || 0)}`, 'referenced by sessions'),
@@ -686,7 +695,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
         ${tile('Output tokens', tokens(vt.outputTokens), '')}
         ${tile('Tool rounds', toolSamples ? int.format(vt.toolRounds) : '—',
           toolSamples ? `${dec1.format(vt.toolRounds / toolSamples)} per measured request (${int.format(toolSamples)} of ${int.format(vt.requests)})` : 'No recorded tool lists')}
-        ${tile('Premium requests', formatCredits(vt.premiumRequests || 0), 'sum of the model multipliers shown per request')}
+        ${premiumTile(vt, 'sum of the model multipliers shown per request')}
         ${tile('Avg response time', duration(vt.avgElapsedMs), `${escapeHtml(localTime(vt.firstAt))} – ${escapeHtml(localTime(vt.lastAt))}`)}
       </div>
       <div class="grid2">
