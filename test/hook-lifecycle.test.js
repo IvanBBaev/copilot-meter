@@ -603,6 +603,19 @@ function withWindowsInstall(fn, pwsh = false) {
   }
 }
 
+/** Renames a program that has just run: Windows can keep it busy for a moment. */
+function moveExe(/** @type {string} */ from, /** @type {string} */ to) {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (i === 50 || !['EBUSY', 'EPERM', 'EACCES'].includes(/** @type {NodeJS.ErrnoException} */ (e).code || '')) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+
 test('WIN-2: status knows the Windows launcher: ok, runtime gone is outdated, launcher or cmd.exe gone blocks', () => {
   withWindowsInstall(({ home, exe, cmd, p, install: again }) => {
     const win = () => status(home, { platform: 'win32', pwsh: false });
@@ -623,11 +636,11 @@ test('WIN-2: status knows the Windows launcher: ok, runtime gone is outdated, la
     again();
     assert.equal(win().state, 'ok', 'installing again forgets it');
 
-    fs.renameSync(exe, `${exe}.bak`);
+    moveExe(exe, `${exe}.bak`);
     assert.equal(win().state, 'outdated', 'the launcher lets tool calls through');
     assert.equal(win().blocking, false);
     assert.match(win().reason, /is gone, so the hook does not run/);
-    fs.renameSync(`${exe}.bak`, exe);
+    moveExe(`${exe}.bak`, exe);
 
     fs.rmSync(p.launcher);
     assert.equal(win().state, 'failing');
@@ -1129,11 +1142,11 @@ test('status: an earlier Windows install (runtime registered directly): outdated
     fs.rmSync(p.nodeScript);
     assert.match(win().reason, /token-alert\.js, is missing\. Copilot CLI blocks/);
     direct();
-    fs.renameSync(exe, `${exe}.bak`);
+    moveExe(exe, `${exe}.bak`);
     assert.equal(win().state, 'failing');
     assert.equal(win().blocking, true);
     assert.match(win().reason, /node\.exe, is missing or not executable\. Copilot CLI blocks every tool call/);
-    fs.renameSync(`${exe}.bak`, exe);
+    moveExe(`${exe}.bak`, exe);
     again();
     assert.equal(win().state, 'ok', 'installing again upgrades it to the launcher');
     // A registration this version would not write is still checked by the paths it names.
