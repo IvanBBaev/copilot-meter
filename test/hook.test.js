@@ -12,8 +12,10 @@ const { spawnSync } = require('child_process');
 const { localDay } = require('../hook-state');
 const { hookHome, decision, eventually, waitFor, assertScratch, BASH_OK, DatabaseSync } = require('./hook-helpers');
 
+// One hook per file, so that the two run at the same time: hook-bash.test.js loads this file for bash.
+const BASH_FILE = require.main !== module;
 /** The bash hook runs on macOS and Linux with /usr/bin/sqlite3. */
-const IMPLS = /** @type {const} */ (['bash', 'node']);
+const IMPLS = /** @type {Array<'bash' | 'node'>} */ (BASH_FILE ? ['bash'] : ['node']);
 /**
  * @param {string} name
  * @param {{ skip?: string | false } | ((impl: 'bash' | 'node') => unknown)} a
@@ -27,6 +29,8 @@ const test = (name, a, b) => {
     nodeTest(`${impl}: ${name}`, { skip }, async () => { await fn(impl); });
   }
 };
+/** A test that is not repeated for each hook. */
+const once = BASH_FILE ? () => {} : nodeTest;
 
 const SESSION = 'sess-parent-1';
 const AGENT = 'agent-child-1';
@@ -1375,7 +1379,7 @@ const ageStop = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string
   fs.utimesSync(path.join(h.state, `stopped-${sid}`), t, t);
 };
 
-nodeTest('HS-3: where the hook never sees a chat prompt, a Stop in chat ends after 5 minutes and the question returns', async () => {
+once('HS-3: where the hook never sees a chat prompt, a Stop in chat ends after 5 minutes and the question returns', async () => {
   const h = vscodeHome('node', { HARD_STOP_SESSION: 0, HARD_STOP_DAY: 100 });
   const env = { TOKEN_ALERT_CHAT_STOP_EXPIRES: '1' };
   for (const session_id of [CHAT, undefined]) {
@@ -1625,7 +1629,7 @@ test('a denial that nobody can lift from VS Code names a command that turns hard
   assert.doesNotMatch(decision(h.run('preToolUse', { sessionId: SESSION }, { TOKEN_ALERT_HARD_STOP: '1' }).stdout)?.permissionDecisionReason, /terminal/);
 });
 
-nodeTest('on Windows that command is one for PowerShell', () => {
+once('on Windows that command is one for PowerShell', () => {
   const h = hookHome({ impl: 'node', platform: 'win32' });
   h.addUsage(SESSION, 500);
   h.config({ SYSTEM_ALERTS: 0, HARD_STOP: 1, HARD_STOP_SESSION: 100 });
@@ -1634,7 +1638,7 @@ nodeTest('on Windows that command is one for PowerShell', () => {
 });
 
 // uutils coreutils (Ubuntu 26.04): mkdir can report success to several processes for one folder.
-nodeTest('bash: a lock has one owner even when mkdir succeeds for several processes', { skip: process.platform === 'win32' }, () => {
+once('bash: a lock has one owner even when mkdir succeeds for several processes', { skip: process.platform === 'win32' }, () => {
   const h = hookHome({ impl: 'bash' });
   const script = fs.readFileSync(path.join(h.hookDir, 'token-alert.sh'), 'utf8');
   const makeLock = /^make_lock\(\) \{\n[\s\S]*?^\}\n/m.exec(script);
