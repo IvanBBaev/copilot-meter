@@ -166,8 +166,8 @@ Copilot CLI hook**. The hook is now version 9, and most changes to alerts and ha
   every number it reads.
 - No environment variable can replace the programs that show the dialogs.
 - [SECURITY.md](SECURITY.md) explains how to report a vulnerability.
-- `history.db` keeps the first 300 characters of a prompt instead of 400, no longer keeps the titles of Local
-  chats, and only your user account can read it.
+- `history.db` no longer holds any text of prompts or titles of chats, and only your user account can read it.
+  Sessions that exist only as old logs are therefore listed by id, without their prompts.
 
 ## [0.5.0] - 2026-12-22
 

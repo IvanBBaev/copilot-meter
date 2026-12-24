@@ -136,8 +136,8 @@ const OPTIONAL_STORE_SCHEMA = {
 /** Tables of the extension's own history database (history.js). */
 const HISTORY_SCHEMA = {
   extra_usage: USAGE_COLUMN_LIST,
-  extra_sessions: ['id', 'cwd', 'repository', 'branch', 'summary'],
-  extra_turns: ['session_id', 'turn_index', 'user_message', 'timestamp'],
+  extra_sessions: ['id', 'cwd', 'repository', 'branch'],
+  extra_turns: ['session_id', 'turn_index', 'timestamp'],
   vscode_requests: VSC_COLUMN_LIST,
 };
 
@@ -254,10 +254,10 @@ function createViews(conn, historyPath, dbPath) {
     ? ` UNION ALL SELECT ${EV_COLUMNS} FROM h.extra_usage x
         WHERE NOT EXISTS (SELECT 1 FROM main.assistant_usage_events m WHERE m.session_id = x.session_id)` : ''}`);
   conn.exec(`CREATE TEMP VIEW ses AS SELECT id, cwd, repository, branch, summary FROM main.sessions${cli
-    ? ` UNION ALL SELECT id, cwd, repository, branch, summary FROM h.extra_sessions x
+    ? ` UNION ALL SELECT id, cwd, repository, branch, NULL FROM h.extra_sessions x
         WHERE NOT EXISTS (SELECT 1 FROM main.sessions m WHERE m.id = x.id)` : ''}`);
   conn.exec(`CREATE TEMP VIEW trn AS SELECT session_id, turn_index, user_message, timestamp FROM main.turns${cli
-    ? ` UNION ALL SELECT session_id, turn_index, user_message, timestamp FROM h.extra_turns x
+    ? ` UNION ALL SELECT session_id, turn_index, NULL, timestamp FROM h.extra_turns x
         WHERE NOT EXISTS (SELECT 1 FROM main.turns m WHERE m.session_id = x.session_id)` : ''}`);
   // A chat session that is also a CLI session, in the store or imported from its events.jsonl, costs
   // 0 here: its cost is in ev, and the views that add chat to the CLI figures would count it twice.

@@ -25,6 +25,7 @@ test('SEC-1: text that once ran sqlite3 dot-commands is stored as data', async (
   const marker = path.join(dir, 'PWNED');
   const evil = `;\n.shell touch ${marker}\n-- ${'p'.repeat(40)}\u0000`;
   writeSessionEvents(dir, 'sess-a', [
+    { type: 'session.start', data: { context: { branch: evil } } },
     { type: 'user.message', timestamp: '2026-12-01T09:59:00.000Z', data: { content: evil } },
     usage,
   ]);
@@ -37,8 +38,6 @@ test('SEC-1: text that once ran sqlite3 dot-commands is stored as data', async (
   const stats = await buildHistory(o);
   assert.equal(fs.existsSync(marker), false);
   assert.equal(stats.cliSessions, 2);
-  const stored = query(o.outPath, "SELECT user_message FROM extra_turns WHERE session_id = 'sess-a'");
-  assert.equal(stored[0].user_message, evil.replace('\u0000', ''));
   assert.equal(query(o.outPath, "SELECT COUNT(*) AS n FROM extra_turns WHERE session_id = 'sess-b'")[0].n, 2);
   assert.deepEqual(fs.readdirSync(path.dirname(o.outPath)), ['history.db'], 'no temp file left');
 });
@@ -46,12 +45,10 @@ test('SEC-1: text that once ran sqlite3 dot-commands is stored as data', async (
 test('quotes, newlines, NUL and unicode survive the import', async () => {
   const dir = tempDir();
   const text = "it's \"quoted\"\nline two\r\n\ttab — ünïcødé 🚀 '); DROP TABLE x; --";
-  writeSessionEvents(dir, 'sess-q', [{ type: 'user.message', timestamp: '2026-12-01T09:59:00.000Z', data: { content: `${text}\u0000\u0007` } }, usage]);
+  writeSessionEvents(dir, 'sess-q', [{ type: 'session.start', data: { context: { branch: `${text}\u0000\u0007` } } }, usage]);
   const o = opts(dir);
   await buildHistory(o);
-  const rows = query(o.outPath, 'SELECT user_message, (SELECT summary FROM extra_sessions) AS summary FROM extra_turns');
-  assert.equal(rows[0].user_message, text, 'control characters other than tab and newlines are dropped');
-  assert.equal(rows[0].summary, `${text}\u0000\u0007`.slice(0, 100).replace(/[\u0000\u0007]/g, ''));
+  assert.equal(query(o.outPath, 'SELECT branch FROM extra_sessions')[0].branch, text, 'control characters other than tab and newlines are dropped');
   assert.deepEqual(query(o.outPath, "SELECT name FROM sqlite_master WHERE name = 'x'"), [], 'no statement was injected');
 });
 
@@ -261,7 +258,7 @@ test('DATA-6: a prompt sent to a sub-agent does not advance the turn', async () 
     user('two'), usageRecord(3),
   ]);
   assert.deepEqual(rows.map((r) => [r.turn_index, r.agent_id, r.credits]), [[0, null, 1], [0, 'ag1', 2], [1, null, 3]]);
-  assert.deepEqual(query(o.outPath, 'SELECT turn_index AS i, user_message AS m FROM extra_turns ORDER BY i'), [{ i: 0, m: 'one' }, { i: 1, m: 'two' }]);
+  assert.deepEqual(query(o.outPath, 'SELECT turn_index AS i FROM extra_turns ORDER BY i'), [{ i: 0 }, { i: 1 }]);
 });
 
 test('DATA-7: usage of a compaction is imported as a call with initiator compaction', async () => {
@@ -309,15 +306,16 @@ test('DATA-8: repeated events and repeated imports give the same rows', async ()
   assert.deepEqual(dump(), first);
 });
 
-test('SEC-10: history.db keeps no more text than the views show, and only its owner can read it', async () => {
+test('SEC-10: history.db keeps no text of prompts or chats, and only its owner can read it', async () => {
   const dir = tempDir();
-  writeSessionEvents(dir, 'sess-p', [{ type: 'user.message', timestamp: '2026-12-01T09:59:00.000Z', data: { content: `\u0007🚀${'p'.repeat(1000)}` } }, usage]);
+  writeSessionEvents(dir, 'sess-p', [{ type: 'user.message', timestamp: '2026-12-01T09:59:00.000Z', data: { content: 'SECRET PROMPT' } }, usage]);
   const o = opts(dir);
   const chats = path.join(o.vscodeUserDir, 'workspaceStorage', 'w', 'chatSessions');
   fs.mkdirSync(chats, { recursive: true });
   fs.writeFileSync(path.join(chats, 's.json'), JSON.stringify({ sessionId: 'v1', customTitle: 'SECRET TITLE', requests: [{ requestId: 'r1', timestamp: 1766400000000, result: { metadata: { promptTokens: 3 } } }] }));
   await buildHistory(o);
-  assert.equal(query(o.outPath, 'SELECT user_message AS m FROM extra_turns')[0].m, `🚀${'p'.repeat(299)}`, '300 characters as SQLite counts them, like the session view');
+  assert.equal(query(o.outPath, 'SELECT COUNT(*) AS n FROM extra_turns')[0].n, 1);
+  assert.ok(!fs.readFileSync(o.outPath).includes('SECRET'));
   assert.deepEqual(query(o.outPath, 'SELECT session_id AS id, title FROM vscode_requests'), [{ id: 'v1', title: null }]);
   if (process.platform !== 'win32') assert.equal(fs.statSync(o.outPath).mode & 0o777, 0o600);
 });
@@ -419,7 +417,7 @@ test('calls before the first prompt belong to the session, not to that prompt', 
   await buildHistory(o);
   const d = await getDetails(o.dbPath, 'all', o.outPath);
   assert.equal(d.topSessions[0].credits, 7);
-  assert.deepEqual(d.topPrompts.map((p) => [p.prompt, p.calls, p.credits]), [['first', 1, 1]]);
+  assert.deepEqual(d.topPrompts.map((p) => [p.prompt, p.calls, p.credits]), [[null, 1, 1]]);
 });
 
 // ---------------------------------------------------------------------------------------------

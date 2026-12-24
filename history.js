@@ -21,9 +21,7 @@ const crypto = require('crypto');
 const db = require('./db');
 const paths = require('./paths');
 
-/** The session view shows this much of a prompt (analytics.js); nothing shows more, so no more is stored. */
-const PROMPT_CHARS = 300;
-
+// No text of a prompt or answer is stored (SEC-10): sessions in Copilot's own store show theirs from there.
 const SCHEMA = `
 CREATE TABLE extra_usage (
   session_id TEXT, turn_index INTEGER, model TEXT,
@@ -35,8 +33,8 @@ CREATE TABLE extra_usage (
 );
 CREATE INDEX extra_usage_created ON extra_usage(created_at);
 CREATE INDEX extra_usage_session ON extra_usage(session_id);
-CREATE TABLE extra_sessions (id TEXT PRIMARY KEY, cwd TEXT, repository TEXT, branch TEXT, summary TEXT, created_at TEXT);
-CREATE TABLE extra_turns (session_id TEXT, turn_index INTEGER, user_message TEXT, timestamp TEXT);
+CREATE TABLE extra_sessions (id TEXT PRIMARY KEY, cwd TEXT, repository TEXT, branch TEXT, created_at TEXT);
+CREATE TABLE extra_turns (session_id TEXT, turn_index INTEGER, timestamp TEXT);
 CREATE INDEX extra_turns_session ON extra_turns(session_id, turn_index);
 CREATE TABLE vscode_requests (
   session_id TEXT, request_id TEXT, created_at TEXT, model TEXT, details TEXT, multiplier REAL,
@@ -64,14 +62,6 @@ function clean(v) {
   if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) return db.bindable(v);
   // Imported JSON can hold anything where a scalar is expected; keep it as text.
   return db.bindable(typeof v === 'object' ? v : String(v));
-}
-
-/**
- * The first PROMPT_CHARS characters of a prompt, counted as SQLite's substr does: an emoji is one.
- * @param {string} text
- */
-function promptStart(text) {
-  return [...String(clean(text)).slice(0, 2 * PROMPT_CHARS)].slice(0, PROMPT_CHARS).join('');
 }
 
 /**
@@ -241,7 +231,6 @@ async function importCliSessions(copilotDir, knownSessions, out) {
       /** @type {string|null} */
       let effort = null;
       /** @type {string|null} */
-      let firstPrompt = null;
       /** @type {Record<string, any>|null} */
       let start = null;
       /** @type {Call[]} */
@@ -269,9 +258,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             // A prompt sent to a sub-agent belongs to the user's current turn (DATA-6).
             if (ev.agentId || d.agentId) break;
             turn += 1;
-            const text = typeof d.content === 'string' ? d.content : '';
-            if (!firstPrompt && text) firstPrompt = text;
-            own.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: promptStart(text), timestamp: pastOrNull(isoOrNull(ev.timestamp)) }));
+            own.push(insert('extra_turns', { session_id: id, turn_index: turn, timestamp: pastOrNull(isoOrNull(ev.timestamp)) }));
             break;
           }
           case 'session.usage_record': {
@@ -320,7 +307,6 @@ async function importCliSessions(copilotDir, knownSessions, out) {
         // session-store.db only fills repository for GitHub remotes and otherwise groups by cwd; match that.
         repository: null,
         branch: s.branch || null,
-        summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
         created_at: pastOrNull(isoOrNull(s.startTime)),
       }));
       out.push(...own);
