@@ -66,6 +66,22 @@ function usd(credits, cfg, compact = false) {
   return compact && value >= 100 ? usdWhole.format(value) : usdFull.format(value);
 }
 
+/**
+ * @param {import('./usage').Summary} summary
+ * @param {string} period
+ * @param {string} value
+ */
+function coveredCost(summary, period, value) {
+  const coverage = summary.pricing?.[period];
+  if (coverage === 'unknown') return '—';
+  return coverage === 'partial' ? value + ' (partial)' : value;
+}
+
+/** @param {import('./usage').Summary} summary */
+function incompleteMonth(summary) {
+  return summary.pricing?.month === 'partial' || summary.pricing?.month === 'unknown';
+}
+
 /** @param {number|null|undefined} n */
 function tokens(n) {
   if (n == null) return '—';
@@ -265,7 +281,9 @@ function activate(context) {
     const last = live ? summary.lastSession : null;
 
     setLamp(lamps.budget, 'spend-guard-dollar', LAMP_COLORS[status.level === 'error' ? 'error' : status.level === 'warning' ? 'warning' : 'ok'],
-      `Budget: ${formatBudgetPercent(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${formatBudgetPercent(status.dayPct)}% of today's share`);
+      incompleteMonth(summary) || summary.pricing?.day === 'unknown' || summary.pricing?.day === 'partial'
+        ? 'Budget: some calls have no recorded price. Thresholds use recorded costs only.'
+        : `Budget: ${formatBudgetPercent(status.monthPct)}% of the month used (${coveredCost(summary, 'month', usd(summary.monthCredits, cfg))}), ${formatBudgetPercent(status.dayPct)}% of today's share`);
 
     const costly = [];
     if (last && last.effort === 'max') costly.push('reasoning effort is max, the most expensive setting');
@@ -340,7 +358,7 @@ function activate(context) {
       /** @param {string} period */
       const cost = (period) => {
         const partial = period === 'session' && live && last && sessionPricingNote(last.pricedCalls, last.calls);
-        return usd(byPeriod[period], cfg, true) + (partial ? ' (partial)' : '');
+        return coveredCost(summary, period, usd(byPeriod[period], cfg, true)) + (partial ? ' (partial)' : '');
       };
       const second = cfg.statusBarSecondPeriod !== 'none' && cfg.statusBarSecondPeriod !== cfg.statusBarPeriod
         ? `${cost(cfg.statusBarSecondPeriod)} · `
@@ -376,16 +394,26 @@ function activate(context) {
     const md = new vscode.MarkdownString(undefined, true);
     md.appendMarkdown(`**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${formatCredits(cfg.monthlyBudget)} credits/month\n\n`);
     md.appendMarkdown('| | Cost | Credits | |\n|---|---:|---:|---|\n');
-    md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${formatSpentCredits(summary.hourCredits)} | burn rate per hour |\n`);
-    md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${formatSpentCredits(summary.dayCredits)} | ${formatBudgetPercent(status.dayPct)}% of ${formatCredits(status.dayBudget)}/day |\n`);
-    md.appendMarkdown(`| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${formatSpentCredits(summary.weekCredits)} | |\n`);
-    md.appendMarkdown(`| This month | ${usd(summary.monthCredits, cfg)} | ${formatSpentCredits(summary.monthCredits)} | ${formatBudgetPercent(status.monthPct)}% of ${formatCredits(cfg.monthlyBudget)} |\n`);
-    if (status.overBudgetCredits > 0) {
-      md.appendMarkdown(`| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${formatCredits(status.overBudgetCredits)} | above your included share |\n`);
-    } else {
-      md.appendMarkdown(`| Remaining | ${usd(cfg.monthlyBudget - summary.monthCredits, cfg)} | ${formatCredits(cfg.monthlyBudget - summary.monthCredits)} | this month |\n`);
+    /** @param {string} label @param {string} period @param {number} amount @param {string} note */
+    function row(label, period, amount, note) {
+      const missing = summary.pricing?.[period] === 'unknown';
+      const cost = coveredCost(summary, period, usd(amount, cfg));
+      md.appendMarkdown(`| ${label} | ${cost} | ${missing ? '—' : formatSpentCredits(amount)} | ${missing ? 'No recorded prices' : note} |\n`);
     }
-    md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
+    row('Last hour', 'hour', summary.hourCredits, 'burn rate per hour');
+    row('Today', 'day', summary.dayCredits, `${formatBudgetPercent(status.dayPct)}% of ${formatCredits(status.dayBudget)}/day`);
+    row('Last 7 days', 'week', summary.weekCredits, '');
+    row('This month', 'month', summary.monthCredits, `${formatBudgetPercent(status.monthPct)}% of ${formatCredits(cfg.monthlyBudget)}`);
+    if (incompleteMonth(summary)) {
+      md.appendMarkdown('| Remaining / forecast | — | — | Incomplete monthly pricing |\n');
+    } else {
+      if (status.overBudgetCredits > 0) {
+        md.appendMarkdown(`| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${formatCredits(status.overBudgetCredits)} | above your included share |\n`);
+      } else {
+        md.appendMarkdown(`| Remaining | ${usd(cfg.monthlyBudget - summary.monthCredits, cfg)} | ${formatCredits(cfg.monthlyBudget - summary.monthCredits)} | this month |\n`);
+      }
+      md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
+    }
     if (last) {
       md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatSpentCredits(last.credits)} | ${int.format(last.calls)} calls${sessionPricingNote(last.pricedCalls, last.calls)} |\n`);
       md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
@@ -427,10 +455,10 @@ function activate(context) {
     if (m > mPrev) {
       context.globalState.update(monthKey, m);
       if (d > dPrev) context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${m}% of the monthly AI credits used — ${usd(summary.monthCredits, cfg)} this month, ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
+      vscode.window.showWarningMessage(`Copilot: ${m}% of the monthly AI credits used — ${coveredCost(summary, 'month', usd(summary.monthCredits, cfg))} this month, ${coveredCost(summary, 'day', usd(summary.dayCredits, cfg))} today.`, 'Details').then(openDetails);
     } else if (d > dPrev) {
       context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${d}% of today's budget used — ${usd(summary.dayCredits, cfg)} today.`, 'Details').then(openDetails);
+      vscode.window.showWarningMessage(`Copilot: ${d}% of today's budget used — ${coveredCost(summary, 'day', usd(summary.dayCredits, cfg))} today.`, 'Details').then(openDetails);
     }
   }
 
@@ -670,13 +698,18 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
 
   // Always-on budget row, independent of the selected period.
   const budgetTiles = [
-    tile('Last hour', $(summary.hourCredits), 'burn rate per hour'),
-    tile('Today', $(summary.dayCredits), `${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
-    tile('This month', $(summary.monthCredits), `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(cfg.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`, levelCls),
-    status.overBudgetCredits > 0
-      ? tile('Over budget', $(status.overBudgetCredits), 'above your included share of the pooled credits', 'bad')
-      : tile('Remaining', $(cfg.monthlyBudget - summary.monthCredits), `${formatCredits(cfg.monthlyBudget - summary.monthCredits)} credits left this month`),
-    tile('Forecast', $(status.forecastCredits), 'month end at the current pace', status.forecastCredits > cfg.monthlyBudget ? 'warn' : ''),
+    tile('Last hour', coveredCost(summary, 'hour', $(summary.hourCredits)), summary.pricing?.hour === 'unknown' ? 'No recorded prices' : 'burn rate per hour'),
+    tile('Today', coveredCost(summary, 'day', $(summary.dayCredits)), summary.pricing?.day === 'unknown' ? 'No recorded prices' : `${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
+    tile('This month', coveredCost(summary, 'month', $(summary.monthCredits)), summary.pricing?.month === 'unknown' ? 'No recorded prices' : `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(cfg.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`, levelCls),
+    ...(incompleteMonth(summary) ? [
+      tile('Remaining', '—', 'Incomplete monthly pricing'),
+      tile('Forecast', '—', 'Incomplete monthly pricing'),
+    ] : [
+      status.overBudgetCredits > 0
+        ? tile('Over budget', $(status.overBudgetCredits), 'above your included share of the pooled credits', 'bad')
+        : tile('Remaining', $(cfg.monthlyBudget - summary.monthCredits), `${formatCredits(cfg.monthlyBudget - summary.monthCredits)} credits left this month`),
+      tile('Forecast', $(status.forecastCredits), 'month end at the current pace', status.forecastCredits > cfg.monthlyBudget ? 'warn' : ''),
+    ]),
   ].join('');
 
   const priced = Number(t.pricedCalls ?? calls);

@@ -160,6 +160,7 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {number} hourCredits Last 60 minutes (burn rate per hour).
  * @property {number} monthCalls
  * @property {number} dayCalls
+ * @property {Record<string, 'unknown'|'partial'|'complete'>} [pricing] Coverage of the numeric spend totals.
  * @property {LastSession|null} lastSession
  */
 
@@ -179,10 +180,11 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
                julianday('now', '-1 hour') AS h
       )
       SELECT
-        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.m THEN e.total_nano_aiu END), 0) ${CR} AS monthCredits,
-        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.w THEN e.total_nano_aiu END), 0) ${CR} AS weekCredits,
-        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.d THEN e.total_nano_aiu END), 0) ${CR} AS dayCredits,
-        COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.h THEN e.total_nano_aiu END), 0) ${CR} AS hourCredits,
+        ${['month', 'week', 'day', 'hour'].map(period => {
+          const within = `julianday(e.created_at) >= b.${period[0]}`;
+          return `SUM(e.total_nano_aiu) FILTER (WHERE ${within}) ${CR} AS ${period}Credits,
+                  COUNT(*) FILTER (WHERE e.total_nano_aiu IS NULL AND ${within}) AS ${period}Missing`;
+        }).join(',\n        ')},
         COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.m THEN 1 END), 0) AS monthCalls,
         COALESCE(SUM(CASE WHEN julianday(e.created_at) >= b.d THEN 1 END), 0) AS dayCalls
       FROM ev e, b
@@ -205,7 +207,13 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
     ),
   ]);
   const t = totalsRows[0] || {};
+  // Keep the numeric totals for budget checks. An empty window has zero spend,
+  // while a window containing only unpriced calls has no known cost.
+  /** @param {string} period */
+  const coverage = (period) => !t[period + 'Missing'] ? 'complete'
+    : t[period + 'Credits'] == null ? 'unknown' : 'partial';
   return {
+    pricing: { month: coverage('month'), week: coverage('week'), day: coverage('day'), hour: coverage('hour') },
     monthCredits: Number(t.monthCredits || 0),
     weekCredits: Number(t.weekCredits || 0),
     dayCredits: Number(t.dayCredits || 0),

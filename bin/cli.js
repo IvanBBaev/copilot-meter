@@ -109,11 +109,20 @@ async function report(asJson) {
     console.log(JSON.stringify({ budget, summary, status }, null, 2));
     return;
   }
-  console.log(`Last hour   ${usd(summary.hourCredits).padStart(12)}  ${formatSpentCredits(summary.hourCredits)} credits`);
-  console.log(`Today       ${usd(summary.dayCredits).padStart(12)}  ${formatSpentCredits(summary.dayCredits)} credits · ${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`);
-  console.log(`Last 7 days ${usd(summary.weekCredits).padStart(12)}  ${formatSpentCredits(summary.weekCredits)} credits`);
-  console.log(`This month  ${usd(summary.monthCredits).padStart(12)}  ${formatSpentCredits(summary.monthCredits)} / ${formatCredits(budget.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`);
-  console.log(`Forecast    ${usd(status.forecastCredits).padStart(12)}  at the current pace`);
+  /** @param {string} label @param {string} period @param {number} amount @param {string} note */
+  function line(label, period, amount, note) {
+    const coverage = summary.pricing?.[period];
+    const missing = coverage === 'unknown';
+    const value = missing ? '—' : usd(amount);
+    const text = missing ? 'No recorded prices' : note + (coverage === 'partial' ? ' (partial)' : '');
+    console.log(`${label.padEnd(12)}${value.padStart(12)}  ${text}`);
+  }
+  line('Last hour', 'hour', summary.hourCredits, `${formatSpentCredits(summary.hourCredits)} credits`);
+  line('Today', 'day', summary.dayCredits, `${formatSpentCredits(summary.dayCredits)} credits · ${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`);
+  line('Last 7 days', 'week', summary.weekCredits, `${formatSpentCredits(summary.weekCredits)} credits`);
+  line('This month', 'month', summary.monthCredits, `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(budget.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`);
+  if (summary.pricing?.month === 'partial') console.log('Forecast               —  Incomplete monthly pricing');
+  else line('Forecast', 'month', status.forecastCredits, 'at the current pace');
   const last = summary.lastSession;
   if (last) {
     const cost = last.credits == null ? '—' : usd(last.credits);

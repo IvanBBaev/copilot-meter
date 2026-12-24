@@ -1135,6 +1135,40 @@ test('unpriced calls keep activity counts without lowering cost averages', async
   assert.equal(priced.totals.promptCredits, 2);
 });
 
+test('CLI reports distinguish unpriced, free, partial and empty time windows', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  const db = path.join(root, 'session-store.db');
+  fs.renameSync(f.dbPath, db);
+  const report = () => execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report'], {
+    env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
+  });
+  assert.match(report(), /Last hour\s+\$0\.00\s+0 credits/);
+  execFileSync('sqlite3', [db, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    VALUES (1, 'sample', datetime('now'), NULL);
+  `]);
+  const missing = report();
+  for (const label of ['Last hour', 'Today', 'Last 7 days', 'This month', 'Forecast']) {
+    assert.match(missing.split('\n').find(line => line.startsWith(label)) ?? '', /—\s+No recorded prices/);
+  }
+  execFileSync('sqlite3', [db, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    VALUES (2, 'sample', datetime('now'), 0);
+  `]);
+  assert.match(report(), /Last hour\s+\$0\.00\s+0 credits \(partial\)/);
+  execFileSync('sqlite3', [db, 'UPDATE assistant_usage_events SET total_nano_aiu = 0']);
+  assert.doesNotMatch(report(), /partial|No recorded prices/);
+  execFileSync('sqlite3', [db, `
+    UPDATE assistant_usage_events SET created_at = datetime('now', '-2 hours'), total_nano_aiu = NULL WHERE id = 1;
+  `]);
+  const { pricing } = await require('../usage').getSummary(db);
+  assert.equal(pricing?.hour, 'complete');
+  assert.equal(pricing?.week, 'partial');
+});
+
 test('session totals flag missing prices while counting measured zero as priced', async (t) => {
   const f = fixture(t);
   await f.rebuild();

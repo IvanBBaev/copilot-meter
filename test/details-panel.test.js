@@ -646,6 +646,22 @@ test('detail rows keep missing prices distinct from zero and floor historical bu
   }
 });
 
+test('period pricing coverage follows each window and hides unsupported forecasts', async () => {
+  const { items, commands, pending, webview } = fixture({ statusBarPeriod: 'month', statusBarSecondPeriod: 'hour' }, {
+    hourCredits: 0, dayCredits: 0, monthCredits: 1, weekCredits: 1,
+    pricing: { month: 'partial', day: 'unknown', hour: 'unknown', week: 'partial' },
+  });
+  const opened = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await opened;
+  const item = items.get('copilotMeter.cost');
+  assert.equal(item.text, '— · $0.01 (partial)');
+  assert.ok(item.tooltip.value.includes('| Today | — | — | No recorded prices |'));
+  assert.ok(item.tooltip.value.includes('| Last 7 days | $0.01 (partial)'));
+  assert.ok(webview.html.includes('Incomplete monthly pricing'));
+  assert.ok(webview.html.includes('No recorded prices'));
+});
+
 test('partial session costs are labelled in the status bar, tooltip and session table', async () => {
   const lastSession = {
     id: 'one', lastAt: new Date().toISOString(), credits: 1, calls: 3, pricedCalls: 2, contextTokens: 10,
