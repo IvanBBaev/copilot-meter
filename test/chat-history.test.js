@@ -787,6 +787,26 @@ test('hourly cost pairs recorded charges with positive durations, including free
   assert.equal(totals.pricedDurationMs, 3600000);
 });
 
+test('sparse journal edits count only recorded requests and surviving tool rounds', async (t) => {
+  const f = fixture(t);
+  const rounds = ['requests', 0, 'result', 'metadata', 'toolCallRounds'];
+  const ops = [
+    { kind: 0, v: { sessionId: 'one', requests: [
+      { requestId: 'first', result: { metadata: { promptTokens: 1, toolCallRounds: [{}, {}] } } },
+    ] } },
+    { kind: 3, k: [...rounds, 0] },
+    { kind: 1, k: [...rounds, 50000], v: {} },
+    { kind: 1, k: ['requests', 100000], v: {
+      requestId: 'later', result: { metadata: { promptTokens: 2, toolCallRounds: [{}] } },
+    } },
+    { kind: 3, k: ['requests', 100000, 'result', 'metadata', 'toolCallRounds', 0] },
+  ];
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), ops.map(op => JSON.stringify(op)).join('\n'));
+  await f.rebuild();
+  const rows = await runQuery(f.outPath, 'SELECT request_id, tool_rounds FROM vscode_requests ORDER BY request_id');
+  assert.deepEqual(rows, [{ request_id: 'first', tool_rounds: 2 }, { request_id: 'later', tool_rounds: 0 }]);
+});
+
 test('chat tool rounds average only requests with a recorded list, including empty lists', async (t) => {
   const f = fixture(t);
   const requests = [undefined, [], [{}, {}, {}]].map((toolCallRounds, i) => ({

@@ -321,7 +321,10 @@ async function importVscodeChat(vscodeUserDir) {
     /** @type {Map<string, string|null>} */
     const times = journalTimes.get(sessionId) ?? new Map();
     const journal = file.endsWith('.jsonl');
-    for (const r of reqs) {
+    // Indexed journal edits and deletions can leave holes. Visit only stored
+    // entries so a distant index does not force a scan through every gap.
+    for (const index of Object.keys(reqs)) {
+      const r = reqs[Number(index)];
       const m = r?.result?.metadata || {};
       const promptTokens = wholeMeasurement(m.promptTokens);
       const outputTokens = wholeMeasurement(m.outputTokens);
@@ -353,7 +356,7 @@ async function importVscodeChat(vscodeUserDir) {
         multiplier: mult ? measurement(Number(mult[1])) : null,
         prompt_tokens: promptTokens,
         output_tokens: outputTokens,
-        tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
+        tool_rounds: Array.isArray(m.toolCallRounds) ? Object.keys(m.toolCallRounds).length : null,
         elapsed_ms: measurement(r.result?.timings?.totalElapsed) ?? measurement(r.elapsedMs),
         agent: m.agentId || null,
         workspace,
