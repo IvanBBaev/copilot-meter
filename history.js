@@ -75,6 +75,16 @@ async function readJsonl(file, onObject) {
 }
 
 /**
+ * Only an omitted field inherits the session setting.
+ * @param {unknown} value
+ * @param {string|null} fallback
+ */
+function archivedEffort(value, fallback) {
+  if (value === undefined) return fallback;
+  return typeof value === 'string' ? value.trim() || null : null;
+}
+
+/**
  * Usage of Copilot CLI sessions that are not in session-store.db.
  * @param {string} copilotDir
  * @param {Set<string>} knownSessions
@@ -102,10 +112,10 @@ async function* importCliSessions(copilotDir, knownSessions) {
       switch (ev.type) {
         case 'session.start':
           start = { cwd: d.context?.cwd, branch: d.context?.branch, startTime: d.startTime };
-          effort = d.reasoningEffort || effort;
+          effort = archivedEffort(d.reasoningEffort, null);
           break;
         case 'session.model_change':
-          effort = d.reasoningEffort || effort;
+          effort = archivedEffort(d.reasoningEffort, effort);
           break;
         case 'user.message': {
           turn += 1;
@@ -134,7 +144,7 @@ async function* importCliSessions(copilotDir, knownSessions) {
             time_to_first_token_ms: measurement(u.timeToFirstTokenMs),
             initiator: u.initiator,
             api_endpoint: u.apiEndpoint,
-            reasoning_effort: u.reasoningEffort || effort,
+            reasoning_effort: archivedEffort(u.reasoningEffort, effort),
             finish_reason: u.finishReason,
             content_filter_triggered: [true, 1, 'true', '1'].includes(u.contentFilterTriggered) ? 1 : 0,
             token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,

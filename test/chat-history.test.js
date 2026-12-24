@@ -550,6 +550,31 @@ test('large journal splices retain every entry and later edits', async (t) => {
   assert.equal(state.requests[count].requestId, 'last');
 });
 
+test('archived CLI effort distinguishes omitted values from explicit resets', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'effort');
+  fs.mkdirSync(dir, { recursive: true });
+  const call = (fields = {}) => ({
+    type: 'session.usage_record',
+    data: { usage: { ...fields, copilotUsage: { totalNanoAiu: 1e9 } } },
+  });
+  const events = [
+    { type: 'session.start', data: { reasoningEffort: 'max' } },
+    call(), call({ reasoningEffort: null }), call({ reasoningEffort: ' high ' }),
+    { type: 'session.model_change', data: {} },
+    call(),
+    { type: 'session.model_change', data: { reasoningEffort: null } },
+    call(), call({ reasoningEffort: ['max'] }), call({ reasoningEffort: '  ' }),
+  ];
+  const timestamp = new Date().toISOString();
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.map(e => JSON.stringify({ ...e, timestamp })).join('\n'));
+  await f.rebuild();
+  f.createStore();
+  const { totals, byEffort } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(totals.credits, 7);
+  assert.deepEqual(byEffort.map(r => [r.effort, r.credits]), [['(none)', 4], ['max', 2], ['high', 1]]);
+});
+
 test('malformed archived CLI charges cannot change spend or premium requests', async (t) => {
   const f = fixture(t);
   const dir = path.join(path.dirname(f.outPath), 'session-state', 'billing');
