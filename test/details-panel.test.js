@@ -646,6 +646,21 @@ test('detail rows keep missing prices distinct from zero and floor historical bu
   }
 });
 
+test('partial session costs are labelled in the status bar, tooltip and session table', async () => {
+  const lastSession = {
+    id: 'one', lastAt: new Date().toISOString(), credits: 1, calls: 3, pricedCalls: 2, contextTokens: 10,
+  };
+  const { items, commands } = fixture({ statusBarPeriod: 'session' }, {
+    dayCredits: 1, monthCredits: 1, lastSession,
+  });
+  await commands.get('copilotMeter.refresh')();
+  const item = items.get('copilotMeter.cost');
+  assert.equal(item.text, '$0.01 (partial)');
+  assert.ok(item.tooltip.value.includes('2 of 3 calls priced'));
+  const html = await renderDetails({ topSessions: [lastSession] });
+  assert.ok(html.includes('2 of 3 calls priced'));
+});
+
 test('unpriced live sessions never borrow the monthly amount or imply zero spend', async () => {
   for (const credits of [null, 0]) {
     const { items, commands, config } = fixture({ statusBarPeriod: 'session' }, {

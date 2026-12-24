@@ -1135,6 +1135,29 @@ test('unpriced calls keep activity counts without lowering cost averages', async
   assert.equal(priced.totals.promptCredits, 2);
 });
 
+test('session totals flag missing prices while counting measured zero as priced', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  const db = path.join(root, 'session-store.db');
+  fs.renameSync(f.dbPath, db);
+  execFileSync('sqlite3', [db, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu) VALUES
+      (1, 'sample', datetime('now'), 1000000000),
+      (2, 'sample', datetime('now'), 0),
+      (3, 'sample', datetime('now'), NULL),
+      (4, 'sample', datetime('now', '+1 day'), 1000000000);
+  `]);
+  const report = execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report'], {
+    env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
+  });
+  assert.match(report, /Last session\s+\$0\.01\s+3 calls · partial cost \(2 of 3 calls priced\)/);
+  const { topSessions } = await getDetails(db, 'week', f.outPath);
+  assert.equal(topSessions[0].pricedCalls, 2);
+  assert.equal(topSessions[0].credits, 1);
+});
+
 test('CLI reports an unpriced last session separately from a free one', async (t) => {
   const f = fixture(t);
   await f.rebuild();

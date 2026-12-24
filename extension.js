@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { createHash } = require('node:crypto');
-const { budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
+const { budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, sessionPricingNote, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
 
@@ -292,7 +292,7 @@ function activate(context) {
     else stopLamp(undefined, 'Hard stops are armed');
 
     setLamp(lamps.live, 'spend-guard-clock', last ? LAMP_COLORS.live : LAMP_COLORS.off,
-      last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls` : 'No Copilot CLI session running');
+      last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls${sessionPricingNote(last.pricedCalls, last.calls)}` : 'No Copilot CLI session running');
   }
 
   // A manual refresh or completed import can invalidate an in-flight read.
@@ -337,10 +337,15 @@ function activate(context) {
         hour: summary.hourCredits,
         session: live && last ? last.credits : 0,
       };
+      /** @param {string} period */
+      const cost = (period) => {
+        const partial = period === 'session' && live && last && sessionPricingNote(last.pricedCalls, last.calls);
+        return usd(byPeriod[period], cfg, true) + (partial ? ' (partial)' : '');
+      };
       const second = cfg.statusBarSecondPeriod !== 'none' && cfg.statusBarSecondPeriod !== cfg.statusBarPeriod
-        ? `${usd(byPeriod[cfg.statusBarSecondPeriod], cfg, true)} · `
+        ? `${cost(cfg.statusBarSecondPeriod)} · `
         : '';
-      item.text = `${live && cfg.showLiveIndicator && !cfg.statusBarLamps ? '$(pulse) ' : ''}${second}${usd(byPeriod[cfg.statusBarPeriod], cfg, true)}`;
+      item.text = `${live && cfg.showLiveIndicator && !cfg.statusBarLamps ? '$(pulse) ' : ''}${second}${cost(cfg.statusBarPeriod)}`;
       item.backgroundColor =
         status.level === 'error'
           ? new vscode.ThemeColor('statusBarItem.errorBackground')
@@ -382,7 +387,7 @@ function activate(context) {
     }
     md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
     if (last) {
-      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatSpentCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
+      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatSpentCredits(last.credits)} | ${int.format(last.calls)} calls${sessionPricingNote(last.pricedCalls, last.calls)} |\n`);
       md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
       if (warnContext(last.contextTokens)) md.appendMarkdown(`\n\n$(warning) Context reached the configured threshold of ${int.format(cfg.warnContextTokens)} tokens.`);
@@ -717,7 +722,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
     ['Repositories', table(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share', ''],
       d.byRepo.map((r) => `<tr><td>${escapeHtml(r.repo)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byRepo), usd(r.credits, cfg))}</tr>`))],
     ['Most expensive sessions', table(['Session', 'Folder', '#Prompts', '#Calls', '#Files', '#Max context', 'Effort', '#Cost', 'Last call'],
-      d.topSessions.map((r) => `<tr><td class="wrap" title="${escapeHtml(r.id)}">${cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : escapeHtml((r.summary || r.id).slice(0, 110))}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.prompts)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${int.format(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${escapeHtml(r.effort || '—')}</td><td class="n">${$(r.credits)}</td><td>${escapeHtml(localTime(r.lastAt))}</td></tr>`))],
+      d.topSessions.map((r) => `<tr><td class="wrap" title="${escapeHtml(r.id)}">${cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : escapeHtml((r.summary || r.id).slice(0, 110))}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.prompts)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${int.format(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${escapeHtml(r.effort || '—')}</td><td class="n">${$(r.credits)}${sessionPricingNote(r.pricedCalls, r.calls)}</td><td>${escapeHtml(localTime(r.lastAt))}</td></tr>`))],
     ['Most expensive prompts', table(['Prompt', 'Folder', '#Calls', 'Ran for', '#Cost'],
       d.topPrompts.map((r) => `<tr><td class="wrap" title="${escapeHtml(`${r.sid} · turn ${r.turn}`)}">${cfg.hidePrompts ? `<span class="muted">(hidden · turn ${r.turn})</span>` : escapeHtml(r.prompt || `(turn ${r.turn})`)}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.calls)}</td><td>${duration(Date.parse(r.lastAt) - Date.parse(r.firstAt))}</td><td class="n">${$(r.credits)}</td></tr>`))],
     ['Hour of day', table(['Hour', '#Calls', '#Cost', ''],

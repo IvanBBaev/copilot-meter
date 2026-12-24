@@ -146,6 +146,7 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {string|null} cwd
  * @property {number|null} credits Null when no call has a recorded price.
  * @property {number} calls
+ * @property {number} pricedCalls Calls with a recorded price, including zero.
  * @property {string|null} effort Reasoning effort of the latest call.
  * @property {string|null} model Model of the latest call.
  * @property {number|null} contextTokens Input tokens of the latest call (current context size).
@@ -192,12 +193,14 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
       dbPath,
       `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
                   FROM assistant_usage_events WHERE trim(session_id, ${SQL_WHITESPACE}) <> '' AND julianday(created_at) <= julianday('now')
-                  ORDER BY julianday(created_at) DESC, id DESC LIMIT 1)
+                  ORDER BY julianday(created_at) DESC, id DESC LIMIT 1),
+           costs AS (
+             SELECT SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls
+             FROM ev e JOIN l ON e.session_id = l.session_id WHERE julianday(e.created_at) <= julianday('now'))
       SELECT l.session_id AS id, strftime(${UTC_FORMAT}, l.created_at) AS lastAt, s.summary AS summary, s.cwd AS cwd,
-        (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) ${CR} AS credits,
-        (SELECT COUNT(*) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) AS calls,
+        costs.credits, costs.calls, costs.pricedCalls,
         l.reasoning_effort AS effort, l.model AS model, l.input_tokens AS contextTokens
-      FROM l LEFT JOIN ses s ON s.id = l.session_id`,
+      FROM l CROSS JOIN costs LEFT JOIN ses s ON s.id = l.session_id`,
       historyPath
     ),
   ]);
@@ -382,7 +385,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       FROM ev e JOIN p LEFT JOIN ses s ON s.id = e.session_id
       WHERE ${callFilter} GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
     q(`WITH ${P}, top AS (
-        SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        SELECT e.session_id AS id, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
                ${timeRange('e.created_at')}, MAX(e.input_tokens) AS maxContext
         FROM ${E} AND ${identified} GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, s.summary AS summary, s.cwd AS cwd, s.branch AS branch,
@@ -607,10 +610,10 @@ function formatCredits(amount) {
 
 // The hook reports completed whole percentages. Rounding up can imply a
 // budget warning or stop before the corresponding threshold has been met.
-const wholePercent = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const wholeNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 /** @param {number} percent */
 function formatBudgetPercent(percent) {
-  return wholePercent.format(Math.floor(percent));
+  return wholeNumber.format(Math.floor(percent));
 }
 
 /** @param {number} amount Actual spend, measured in nano-credits. */
@@ -618,4 +621,11 @@ function formatSpentCredits(amount) {
   return smallCredits.format(amount);
 }
 
-module.exports = { budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+/** @param {number} priced @param {number} calls */
+function sessionPricingNote(priced, calls) {
+  return priced > 0 && priced < calls
+    ? ` · partial cost (${wholeNumber.format(priced)} of ${wholeNumber.format(calls)} calls priced)`
+    : '';
+}
+
+module.exports = { sessionPricingNote, budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
