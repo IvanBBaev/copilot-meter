@@ -1643,7 +1643,8 @@ test('session-end notices: sessions that end together share one notice, each wit
   // At the same time, as when a window with several sessions is closed.
   await Promise.all(['two', 'three'].map((sessionId) => h.start('sessionEnd', { sessionId }).done));
   const all = readNotice(h, 'session-end');
-  assert.match(all.text, /^Copilot session costs: 100 credits \(\$1\.00\); (200 credits \(\$2\.00\); 300 credits \(\$3\.00\)|300 credits \(\$3\.00\); 200 credits \(\$2\.00\))\. Today 600 cr/);
+  // Seen once on Linux in CI (Node.js 22): one cost missing, cause unknown. The log would tell of a failed query.
+  assert.ok(/^Copilot session costs: 100 credits \(\$1\.00\); (200 credits \(\$2\.00\); 300 credits \(\$3\.00\)|300 credits \(\$3\.00\); 200 credits \(\$2\.00\))\. Today 600 cr/.test(all.text), [all.text, fs.readdirSync(h.state).join(' '), h.log().slice(-300)].join('\n'));
   assert.ok(all.at >= first.at + 2, 'VS Code shows each "at" once, so it grows with every write');
   assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.endsWith('.lock')), []);
   // Too long: the oldest costs go, never the newest or the totals.
