@@ -109,9 +109,9 @@ async function report(asJson) {
     console.log(JSON.stringify({ budget, summary, status }, null, 2));
     return;
   }
-  console.log(`Last hour   ${usd(summary.hourCredits).padStart(12)}  ${formatCredits(summary.hourCredits)} credits`);
+  console.log(`Last hour   ${usd(summary.hourCredits).padStart(12)}  ${formatSpentCredits(summary.hourCredits)} credits`);
   console.log(`Today       ${usd(summary.dayCredits).padStart(12)}  ${formatSpentCredits(summary.dayCredits)} credits · ${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`);
-  console.log(`Last 7 days ${usd(summary.weekCredits).padStart(12)}  ${formatCredits(summary.weekCredits)} credits`);
+  console.log(`Last 7 days ${usd(summary.weekCredits).padStart(12)}  ${formatSpentCredits(summary.weekCredits)} credits`);
   console.log(`This month  ${usd(summary.monthCredits).padStart(12)}  ${formatSpentCredits(summary.monthCredits)} / ${formatCredits(budget.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`);
   console.log(`Forecast    ${usd(status.forecastCredits).padStart(12)}  at the current pace`);
   const last = summary.lastSession;

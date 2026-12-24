@@ -371,9 +371,9 @@ function activate(context) {
     const md = new vscode.MarkdownString(undefined, true);
     md.appendMarkdown(`**Copilot Spend Guard** · ${escapeMd(usd(1, cfg))}/credit · ${formatCredits(cfg.monthlyBudget)} credits/month\n\n`);
     md.appendMarkdown('| | Cost | Credits | |\n|---|---:|---:|---|\n');
-    md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${formatCredits(summary.hourCredits)} | burn rate per hour |\n`);
+    md.appendMarkdown(`| Last hour | ${usd(summary.hourCredits, cfg)} | ${formatSpentCredits(summary.hourCredits)} | burn rate per hour |\n`);
     md.appendMarkdown(`| Today | ${usd(summary.dayCredits, cfg)} | ${formatSpentCredits(summary.dayCredits)} | ${formatBudgetPercent(status.dayPct)}% of ${formatCredits(status.dayBudget)}/day |\n`);
-    md.appendMarkdown(`| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${formatCredits(summary.weekCredits)} | |\n`);
+    md.appendMarkdown(`| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${formatSpentCredits(summary.weekCredits)} | |\n`);
     md.appendMarkdown(`| This month | ${usd(summary.monthCredits, cfg)} | ${formatSpentCredits(summary.monthCredits)} | ${formatBudgetPercent(status.monthPct)}% of ${formatCredits(cfg.monthlyBudget)} |\n`);
     if (status.overBudgetCredits > 0) {
       md.appendMarkdown(`| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${formatCredits(status.overBudgetCredits)} | above your included share |\n`);
@@ -382,7 +382,7 @@ function activate(context) {
     }
     md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
     if (last) {
-      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
+      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatSpentCredits(last.credits)} | ${int.format(last.calls)} calls |\n`);
       md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
       if (warnContext(last.contextTokens)) md.appendMarkdown(`\n\n$(warning) Context reached the configured threshold of ${int.format(cfg.warnContextTokens)} tokens.`);
@@ -675,7 +675,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   ].join('');
 
   const priced = Number(t.pricedCalls ?? calls);
-  const costNote = priced === calls ? `${formatCredits(total)} credits`
+  const costNote = priced === calls ? `${formatSpentCredits(total)} credits`
     : priced ? `Partial total · ${int.format(priced)} of ${int.format(calls)} calls priced` : 'No costs recorded';
   const perCall = priced ? `${$(total / priced)} per ${priced < calls ? 'priced ' : ''}call` : '';
   const periodTiles = [

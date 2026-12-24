@@ -668,6 +668,22 @@ test('CLI reports use hook budget precedence and reject malformed amounts', asyn
   assert.deepEqual(report(), { monthlyBudget: 1000, usdPerCredit: 0, workdays: 20, cycleStartDay: 12 });
 });
 
+test('CLI reports retain identical spend across all four time windows', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const root = path.dirname(f.dbPath);
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
+    VALUES (1, 'sample', datetime('now'), 1999999999);
+  `]);
+  fs.renameSync(f.dbPath, path.join(root, 'session-store.db'));
+  const result = execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report'], {
+    env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
+  });
+  assert.equal(result.split('1.999999999').length - 1, 4);
+});
+
 test('CLI reports retain fractional daily budgets and spend', async (t) => {
   const f = fixture(t);
   await f.rebuild();

@@ -432,6 +432,21 @@ test('each chart scale is computed once per table even for long histories', asyn
   assert.ok(tokenReads < chatDays.length * 10, String(tokenReads));
 });
 
+test('the same spend keeps nano-credit precision in every period and session', async () => {
+  const credits = 1.999999999;
+  const { items, commands } = fixture({ monthlyBudget: 2, workdays: 1 }, {
+    hourCredits: credits, dayCredits: credits, weekCredits: credits, monthCredits: credits,
+    lastSession: { id: 'one', lastAt: new Date().toISOString(), credits, calls: 1, contextTokens: 10 },
+  });
+  await commands.get('copilotMeter.refresh')();
+  const tip = items.get('copilotMeter.cost').tooltip.value;
+  for (const period of ['Last hour', 'Today', 'Last 7 days', 'This month', 'Live session']) {
+    assert.ok(tip.includes(period + ' | $0.02 | 1.999999999 |'), period);
+  }
+  const html = await renderDetails({ totals: { credits } });
+  assert.ok(html.includes('>1.999999999 credits</div>'));
+});
+
 test('budget labels never announce the next whole percentage before it is reached', async () => {
   const { items, commands, pending, webview } = fixture({ monthlyBudget: 100, workdays: 20 },
     { monthCredits: 74.99, dayCredits: 4.999 });
