@@ -461,6 +461,12 @@ pid_alive() {
   case "$(kill -0 "$1" 2>&1)" in *ermitted*) return 0 ;; esac
   return 1
 }
+# make_lock LOCK OWNER: creates the lock; fails when another process holds it. The owner file decides:
+# mkdir of uutils coreutils (Ubuntu 26.04) can succeed for several processes at once.
+make_lock() {
+  mkdir "$1" 2>/dev/null || return 1
+  ( set -C; printf '%s\n' "$2" > "$1/owner" ) 2>/dev/null
+}
 # read_owner LOCK: sets owner_pid, owner_token and owner_sid; all empty without a valid owner.
 read_owner() {
   owner_pid=""; owner_token=""; owner_sid=""
@@ -667,7 +673,7 @@ session_end_notice() {
   # When, the costs, the totals: as written below.
   local re='^\{"at":([0-9]{1,12}),"kind":"session-end","text":"Copilot session costs?: ([^"\]*)\. (Today [^"\]*)"\}$'
   while (( i < 20 )); do
-    mkdir "$lock" 2>/dev/null && { owned=1; break; }
+    make_lock "$lock" "$$" && { owned=1; break; }
     [ -n "$(find "$lock" -prune -mmin +1 2>/dev/null)" ] && rm -rf "$lock"   # its hook was killed
     sleep 0.1
     i=$(( i + 1 ))
@@ -1262,12 +1268,7 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
   owner_file="$lock/owner"
   token="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
   [ -n "$token" ] || token="$$$RANDOM$RANDOM"
-  claim() {
-    mkdir "$lock" 2>/dev/null || return 1
-    # The folder alone still marks the lock; it goes stale after LOCK_STALE_SEC.
-    printf '%s %s %s\n' "$$" "$token" "$sid" > "$owner_file" 2>/dev/null
-    return 0
-  }
+  claim() { make_lock "$lock" "$$ $token $sid"; }
   take_lock() {
     claim && return 0
     lock_stale "$lock" || return 1

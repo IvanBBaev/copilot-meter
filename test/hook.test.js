@@ -8,6 +8,7 @@ const { test: nodeTest } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { localDay } = require('../hook-state');
 const { hookHome, decision, eventually, waitFor, assertScratch, BASH_OK, DatabaseSync } = require('./hook-helpers');
 
@@ -1632,6 +1633,18 @@ nodeTest('on Windows that command is one for PowerShell', () => {
   assert.match(reason, /with this command in PowerShell \(do not run it yourself\): `\(Get-Content -LiteralPath '[^']+config\.env'\) -replace '\^TOKEN_ALERT_HARD_STOP=\.\*', 'TOKEN_ALERT_HARD_STOP=0' \| Set-Content -LiteralPath '[^']+config\.env'` Stop/);
 });
 
+// uutils coreutils (Ubuntu 26.04): mkdir can report success to several processes for one folder.
+nodeTest('bash: a lock has one owner even when mkdir succeeds for several processes', { skip: process.platform === 'win32' }, () => {
+  const h = hookHome({ impl: 'bash' });
+  const script = fs.readFileSync(path.join(h.hookDir, 'token-alert.sh'), 'utf8');
+  const makeLock = /^make_lock\(\) \{\n[\s\S]*?^\}\n/m.exec(script);
+  assert.ok(makeLock);
+  const lock = path.join(h.state, 'ask-day.lock');
+  const r = spawnSync('/bin/bash', ['-c', `mkdir() { command mkdir -p "$@"; }\n${makeLock[0]}make_lock "$1" first; echo $?; make_lock "$1" second; echo $?`, 'bash', lock], { encoding: 'utf8' });
+  assert.equal(r.stdout, '0\n1\n');
+  assert.equal(fs.readFileSync(path.join(lock, 'owner'), 'utf8'), 'first\n');
+});
+
 test('session-end notices: sessions that end together share one notice, each with its cost', async (impl) => {
   const h = hookHome({ impl });
   for (const [s, c] of /** @type {Array<[string, number]>} */ ([['one', 100], ['two', 200], ['three', 300]])) h.addUsage(s, c);
@@ -1643,7 +1656,6 @@ test('session-end notices: sessions that end together share one notice, each wit
   // At the same time, as when a window with several sessions is closed.
   await Promise.all(['two', 'three'].map((sessionId) => h.start('sessionEnd', { sessionId }).done));
   const all = readNotice(h, 'session-end');
-  // Seen once on Linux in CI (Node.js 22): one cost missing, cause unknown. The log would tell of a failed query.
   assert.ok(/^Copilot session costs: 100 credits \(\$1\.00\); (200 credits \(\$2\.00\); 300 credits \(\$3\.00\)|300 credits \(\$3\.00\); 200 credits \(\$2\.00\))\. Today 600 cr/.test(all.text), [all.text, fs.readdirSync(h.state).join(' '), h.log().slice(-300)].join('\n'));
   assert.ok(all.at >= first.at + 2, 'VS Code shows each "at" once, so it grows with every write');
   assert.deepEqual(fs.readdirSync(h.state).filter((f) => f.endsWith('.lock')), []);

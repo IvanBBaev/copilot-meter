@@ -632,6 +632,16 @@ function readLevel(file, budget) {
 const writeLevel = (file, level, budget) => writeAtomic(file, `${level}\nbudget ${plain(budget)}\n`);
 
 /**
+ * Creates a lock; throws when another process holds it. The owner file decides: mkdir of uutils
+ * coreutils (Ubuntu 26.04), which the bash hook uses, can succeed for several processes at once.
+ * @param {string} lock @param {string} owner
+ */
+function makeLock(lock, owner) {
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner'), `${owner}\n`, { flag: 'wx' });
+}
+
+/**
  * Who holds a dialog lock: "<pid> <token> <session>" in its owner file. The session is '' in locks
  * of earlier versions.
  * @param {string} lock
@@ -1033,7 +1043,7 @@ class Hook {
     let owned = false;
     for (let i = 0; i < 20 && !owned; i++) {
       try {
-        fs.mkdirSync(lock);
+        makeLock(lock, String(process.pid));
         owned = true;
       } catch {
         try {
@@ -1762,16 +1772,11 @@ class Hook {
     const token = crypto.randomBytes(8).toString('hex');
     const claim = () => {
       try {
-        fs.mkdirSync(lock);
+        makeLock(lock, `${process.pid} ${token} ${sid}`);
+        return true;
       } catch {
         return false;
       }
-      try {
-        fs.writeFileSync(ownerFile, `${process.pid} ${token} ${sid}\n`);
-      } catch {
-        // The folder alone still marks the lock; it goes stale after LOCK_STALE_MS.
-      }
-      return true;
     };
     const takeLock = () => {
       if (claim()) return true;
