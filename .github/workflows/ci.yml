@@ -50,6 +50,7 @@ jobs:
       - name: Package the extension without publishing
         run: |
           npm install -g @vscode/vsce@4.1.1
+          mkdir -p dist
           vsce package --out dist/
           vsce ls
 
@@ -84,9 +85,9 @@ jobs:
       - name: Tests in UTC
         env:
           TZ: UTC
-        run: npm test
+        run: npm run test:ci
 
       - name: Tests in a time zone with daylight saving
         env:
           TZ: Europe/Sofia
-        run: npm test
+        run: npm run test:ci

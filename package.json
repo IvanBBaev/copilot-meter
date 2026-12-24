@@ -550,6 +550,7 @@
     "install-hook": "node bin/cli.js install-hook",
     "vsce:package": "vsce package --out dist/",
     "test": "node --test test/*.test.js",
+    "test:ci": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/ci-reporter.js --test-reporter-destination=stdout test/*.test.js",
     "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {
