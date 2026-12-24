@@ -1131,3 +1131,23 @@ test('a chat retry cannot inherit token counts measured on another model', async
     { model: 'known', prompt_tokens: 100, output_tokens: 4 },
   ]);
 });
+
+test('journal array edits preserve measured requests and allow ordinary object fields', async (t) => {
+  const f = fixture(t);
+  const file = path.join(f.chats, 'one.jsonl');
+  const ops = [
+    { kind: 0, v: { sessionId: 'one', requests: [
+      { requestId: 'first', result: { metadata: { promptTokens: 10 } } },
+    ] } },
+    { kind: 1, k: ['requests', 'length'], v: 0 },
+    { kind: 1, k: ['requests', '0', 'result', 'metadata', 'length'], v: 7 },
+    { kind: 1, k: ['requests', 1], v: { requestId: 'second', result: { metadata: { outputTokens: 4 } } } },
+    { kind: 2, k: ['requests', 'length'], v: [] },
+    { kind: 2, k: ['requests'], v: [{ requestId: 'third', result: { metadata: { outputTokens: 0 } } }] },
+  ];
+  fs.writeFileSync(file, ops.map(op => JSON.stringify(op)).join('\n'));
+  const state = await require('../history').loadChatSession(file);
+  assert.equal(state.requests.length, 3);
+  assert.equal(state.requests[0].result.metadata.length, 7);
+  assert.equal((await f.rebuild()).vscodeRequests, 3);
+});

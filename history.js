@@ -186,16 +186,19 @@ async function loadChatSession(file) {
       if (op.i !== undefined && (!Number.isSafeInteger(op.i) || op.i < 0)) return;
     }
     let target = state;
-    for (let i = 0; i < op.k.length - 1; i++) {
+    for (let i = 0; i < op.k.length; i++) {
       if (!target || typeof target !== 'object') return;
       const key = op.k[i];
+      // JSON arrays have indexed entries only. In particular, assigning to
+      // "length" would silently truncate requests outside a splice operation.
+      if (Array.isArray(target) && (!/^(0|[1-9][0-9]*)$/.test(String(key)) || Number(key) >= 0xffffffff)) return;
+      if (i === op.k.length - 1) break;
       if (!Object.hasOwn(target, key)) {
         if (op.kind === 3) return;
         target[key] = typeof op.k[i + 1] === 'number' ? [] : {};
       }
       target = target[key];
     }
-    if (!target || typeof target !== 'object') return;
     const last = op.k[op.k.length - 1];
     if (op.kind === 1) {
       target[last] = op.v;
