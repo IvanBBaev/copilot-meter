@@ -291,10 +291,25 @@ test('Monday-based weeks stay together across both ISO year boundaries', async (
   ` });
   const { weekly } = await getDetails(f.dbPath, 'all', f.outPath);
   assert.deepEqual(weekly, [
-    { week: '2021-W01', fromDay: '2021-01-04', calls: 1, credits: 0.5 },
-    { week: '2020-W53', fromDay: '2020-12-31', calls: 2, credits: 1 },
-    { week: '2019-W01', fromDay: '2018-12-31', calls: 2, credits: 1 },
+    { week: '2021-W01', fromDay: '2021-01-04', calls: 1, pricedCalls: 1, credits: 0.5 },
+    { week: '2020-W53', fromDay: '2020-12-31', calls: 2, pricedCalls: 2, credits: 1 },
+    { week: '2019-W01', fromDay: '2018-12-31', calls: 2, pricedCalls: 2, credits: 1 },
   ]);
+});
+
+test('calendar breakdowns count measured zero separately from missing prices', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, `
+    WITH prices(cost) AS (VALUES (1000000000), (0), (NULL))
+    INSERT INTO assistant_usage_events (session_id, created_at, total_nano_aiu)
+    SELECT 'sample', datetime('2026-01-05 12:00:00', 'utc'), cost FROM prices;
+  `]);
+  const d = await getDetails(f.dbPath, 'all', f.outPath);
+  for (const rows of [d.hourly, d.weekday, d.daily, d.weekly, d.monthly]) {
+    assert.deepEqual(rows.map(r => [r.calls, r.pricedCalls, r.credits]), [[3, 2, 1]]);
+  }
 });
 
 test('undated CLI usage contributes to lifetime spending without inflating the current budget', async (t) => {

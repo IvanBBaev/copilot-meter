@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { createHash } = require('node:crypto');
-const { budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, sessionPricingNote, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
+const { budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, pricingNote, getSummary, getDetails, computeStatus, billingCycle, insights, isLiveCall, PERIOD_LABELS } = require('./usage');
 const { buildHistory } = require('./history');
 const { SETTINGS, validateSetting, hookConfigText } = require('./settings');
 
@@ -310,7 +310,7 @@ function activate(context) {
     else stopLamp(undefined, 'Hard stops are armed');
 
     setLamp(lamps.live, 'spend-guard-clock', last ? LAMP_COLORS.live : LAMP_COLORS.off,
-      last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls${sessionPricingNote(last.pricedCalls, last.calls)}` : 'No Copilot CLI session running');
+      last ? `Live session: ${usd(last.credits, cfg)} · ${int.format(last.calls)} calls${pricingNote(last.pricedCalls, last.calls)}` : 'No Copilot CLI session running');
   }
 
   // A manual refresh or completed import can invalidate an in-flight read.
@@ -357,7 +357,7 @@ function activate(context) {
       };
       /** @param {string} period */
       const cost = (period) => {
-        const partial = period === 'session' && live && last && sessionPricingNote(last.pricedCalls, last.calls);
+        const partial = period === 'session' && live && last && pricingNote(last.pricedCalls, last.calls);
         return coveredCost(summary, period, usd(byPeriod[period], cfg, true)) + (partial ? ' (partial)' : '');
       };
       const second = cfg.statusBarSecondPeriod !== 'none' && cfg.statusBarSecondPeriod !== cfg.statusBarPeriod
@@ -415,7 +415,7 @@ function activate(context) {
       md.appendMarkdown(`| Forecast | ${usd(status.forecastCredits, cfg)} | ${formatCredits(status.forecastCredits)} | at month end |\n`);
     }
     if (last) {
-      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatSpentCredits(last.credits)} | ${int.format(last.calls)} calls${sessionPricingNote(last.pricedCalls, last.calls)} |\n`);
+      md.appendMarkdown(`| ${live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${last.credits == null ? '—' : formatSpentCredits(last.credits)} | ${int.format(last.calls)} calls${pricingNote(last.pricedCalls, last.calls)} |\n`);
       md.appendMarkdown(`\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`);
       if (last.effort === 'max') md.appendMarkdown('\n\n$(warning) Max reasoning effort is the most expensive setting.');
       if (warnContext(last.contextTokens)) md.appendMarkdown(`\n\n$(warning) Context reached the configured threshold of ${int.format(cfg.warnContextTokens)} tokens.`);
@@ -660,9 +660,13 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
       ? `<table><tr>${head.map((h) => (h.startsWith('#') ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`)).join('')}</tr>${rows.join('')}</table>`
       : '<p class="muted">No data for this period.</p>';
 
-  /** @param {number|null} credits */
-  const budgetLabel = (credits, periods = 1) => credits == null ? '—'
-    : formatBudgetPercent(budgetPercent(credits, cfg.monthlyBudget, periods)) + '%';
+  /** @param {Record<string, any>} row */
+  const groupCost = (row) => $(row.credits) + pricingNote(row.pricedCalls, row.calls);
+  /** @param {Record<string, any>} row */
+  const completeCost = (row) => row.credits != null && (row.pricedCalls == null || row.pricedCalls === row.calls);
+  /** @param {Record<string, any>} row */
+  const budgetLabel = (row, periods = 1) => !completeCost(row) ? '—'
+    : formatBudgetPercent(budgetPercent(row.credits, cfg.monthlyBudget, periods)) + '%';
 
   // Share each table's scale across its rows for this render only.
   /** @param {'credits'|'promptTokens'} field */
@@ -760,19 +764,19 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
     ['Repositories', table(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share', ''],
       d.byRepo.map((r) => `<tr><td>${escapeHtml(r.repo)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byRepo), usd(r.credits, cfg))}</tr>`))],
     ['Most expensive sessions', table(['Session', 'Folder', '#Prompts', '#Calls', '#Files', '#Max context', 'Effort', '#Cost', 'Last call'],
-      d.topSessions.map((r) => `<tr><td class="wrap" title="${escapeHtml(r.id)}">${cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : escapeHtml((r.summary || r.id).slice(0, 110))}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.prompts)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${int.format(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${escapeHtml(r.effort || '—')}</td><td class="n">${$(r.credits)}${sessionPricingNote(r.pricedCalls, r.calls)}</td><td>${escapeHtml(localTime(r.lastAt))}</td></tr>`))],
+      d.topSessions.map((r) => `<tr><td class="wrap" title="${escapeHtml(r.id)}">${cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : escapeHtml((r.summary || r.id).slice(0, 110))}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.prompts)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${int.format(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${escapeHtml(r.effort || '—')}</td><td class="n">${groupCost(r)}</td><td>${escapeHtml(localTime(r.lastAt))}</td></tr>`))],
     ['Most expensive prompts', table(['Prompt', 'Folder', '#Calls', 'Ran for', '#Cost'],
       d.topPrompts.map((r) => `<tr><td class="wrap" title="${escapeHtml(`${r.sid} · turn ${r.turn}`)}">${cfg.hidePrompts ? `<span class="muted">(hidden · turn ${r.turn})</span>` : escapeHtml(r.prompt || `(turn ${r.turn})`)}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.calls)}</td><td>${duration(Date.parse(r.lastAt) - Date.parse(r.firstAt))}</td><td class="n">${$(r.credits)}</td></tr>`))],
     ['Hour of day', table(['Hour', '#Calls', '#Cost', ''],
-      d.hourly.map((r) => `<tr><td>${String(r.hour).padStart(2, '0')}:00</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.hourly), `${String(r.hour).padStart(2, '0')}:00 · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.hourly.map((r) => `<tr><td>${String(r.hour).padStart(2, '0')}:00</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td>${bar(r.credits, maxOf(d.hourly), `${String(r.hour).padStart(2, '0')}:00 · ${usd(r.credits, cfg)}`)}</tr>`))],
     ['Day of week', table(['Day', '#Days', '#Calls', '#Cost', '#Avg per day', ''],
-      d.weekday.map((r) => `<tr><td>${WEEKDAYS[r.weekday]}</td><td class="n">${int.format(r.days)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td><td class="n">${r.credits == null ? '—' : $(Number(r.credits) / Math.max(1, Number(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
+      d.weekday.map((r) => `<tr><td>${WEEKDAYS[r.weekday]}</td><td class="n">${int.format(r.days)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td><td class="n">${!completeCost(r) ? '—' : $(Number(r.credits) / Math.max(1, Number(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
     ['Daily', table(['Day', '#Sessions', '#Calls', '#Input', '#Output', '#Cost', '#vs daily budget', ''],
-      d.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${budgetLabel(r.credits, cfg.workdays)}</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${budgetLabel(r, cfg.workdays)}</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`))],
     ['Weekly', table(['Week', 'From', '#Calls', '#Cost', ''],
-      d.weekly.map((r) => `<tr><td>${escapeHtml(r.week)}</td><td>${escapeHtml(r.fromDay)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${$(r.credits)}</td>${bar(r.credits, maxOf(d.weekly), usd(r.credits, cfg))}</tr>`))],
+      d.weekly.map((r) => `<tr><td>${escapeHtml(r.week)}</td><td>${escapeHtml(r.fromDay)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td>${bar(r.credits, maxOf(d.weekly), usd(r.credits, cfg))}</tr>`))],
     ['Monthly', table(['Month', '#Active days', '#Sessions', '#Calls', '#Input', '#Cost', '#vs budget', ''],
-      d.monthly.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td class="n">${int.format(r.activeDays)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${budgetLabel(r.credits)}</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.monthly.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td class="n">${int.format(r.activeDays)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${budgetLabel(r)}</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
   ];
 
   // VS Code Chat records tokens per request but no cost, so it gets its own section without dollars.

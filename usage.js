@@ -419,13 +419,13 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       SELECT top.*, substr(${promptText}, 1, 160) AS prompt, s.cwd AS cwd
       FROM top LEFT JOIN trn t ON t.session_id = top.sid AND t.turn_index = top.turn
       LEFT JOIN ses s ON s.id = top.sid ORDER BY top.credits DESC`),
-    q(`WITH ${P} SELECT CAST(strftime('%H', e.created_at, 'localtime') AS INT) AS hour, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT CAST(strftime('%H', e.created_at, 'localtime') AS INT) AS hour, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ${datedCalls} GROUP BY hour ORDER BY hour`),
-    q(`WITH ${P} SELECT CAST(strftime('%w', e.created_at, 'localtime') AS INT) AS weekday, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT CAST(strftime('%w', e.created_at, 'localtime') AS INT) AS weekday, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT date(e.created_at, 'localtime')) AS days
       FROM ${datedCalls} GROUP BY weekday ORDER BY weekday`),
-    q(`WITH ${P} SELECT date(e.created_at, 'localtime') AS day, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT date(e.created_at, 'localtime') AS day, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
         SUM(e.output_tokens) AS outputTokens, ${sessionCount} AS sessions
       FROM ${datedCalls} GROUP BY day ORDER BY day DESC LIMIT 3700`),
@@ -436,7 +436,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SELECT day, cost, date(day, '-3 days', 'weekday 4') AS thursday FROM dated
       )
       SELECT strftime('%Y-W', thursday) || printf('%02d', 1 + (strftime('%j', thursday) - 1) / 7) AS week,
-        MIN(day) AS fromDay, COUNT(*) AS calls, SUM(cost) ${CR} AS credits
+        MIN(day) AS fromDay, COUNT(*) AS calls, COUNT(cost) AS pricedCalls, SUM(cost) ${CR} AS credits
       FROM weeks GROUP BY week ORDER BY week DESC LIMIT 520`),
     q(`WITH ${P} SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
       FROM session_files f, p WHERE ${fileFilter} GROUP BY tool ORDER BY files DESC`),
@@ -456,7 +456,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       SELECT (SELECT COUNT(*) FROM submitted) AS prompts, COUNT(*) AS matchedPrompts,
         COALESCE(SUM(calls), 0) AS promptCalls,
         CASE WHEN SUM(priced) = SUM(calls) THEN SUM(cost) ${CR} END AS promptCredits FROM matched`),
-    q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, ${sessionCount} AS sessions,
         COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
       FROM ${datedCalls} GROUP BY month ORDER BY month DESC`),
@@ -640,10 +640,10 @@ function formatSpentCredits(amount) {
 }
 
 /** @param {number} priced @param {number} calls */
-function sessionPricingNote(priced, calls) {
+function pricingNote(priced, calls) {
   return priced > 0 && priced < calls
     ? ` · partial cost (${wholeNumber.format(priced)} of ${wholeNumber.format(calls)} calls priced)`
     : '';
 }
 
-module.exports = { sessionPricingNote, budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };
+module.exports = { pricingNote, budgetPercent, formatBudgetPercent, formatSpentCredits, formatCredits, isLiveCall, runQuery, getSummary, getDetails, computeStatus, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT };

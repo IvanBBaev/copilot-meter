@@ -13,7 +13,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { formatBudgetPercent, formatSpentCredits, formatCredits, sessionPricingNote, getSummary, computeStatus } = require('../usage');
+const { formatBudgetPercent, formatSpentCredits, formatCredits, pricingNote, getSummary, computeStatus } = require('../usage');
 
 const { validateSetting } = require('../settings');
 
@@ -126,7 +126,7 @@ async function report(asJson) {
   const last = summary.lastSession;
   if (last) {
     const cost = last.credits == null ? '—' : usd(last.credits);
-    console.log(`Last session ${cost.padStart(11)}  ${n(last.calls)} ${last.calls === 1 ? 'call' : 'calls'}${sessionPricingNote(last.pricedCalls, last.calls)} · ${last.model || '?'} · effort ${last.effort || '-'} · ${new Date(last.lastAt).toLocaleString()}`);
+    console.log(`Last session ${cost.padStart(11)}  ${n(last.calls)} ${last.calls === 1 ? 'call' : 'calls'}${pricingNote(last.pricedCalls, last.calls)} · ${last.model || '?'} · effort ${last.effort || '-'} · ${new Date(last.lastAt).toLocaleString()}`);
   }
 }
 

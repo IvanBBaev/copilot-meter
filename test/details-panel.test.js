@@ -683,6 +683,23 @@ test('detail rows keep missing prices distinct from zero and floor historical bu
   }
 });
 
+test('incomplete calendar costs cannot imply full daily averages or budget percentages', async () => {
+  const sample = { calls: 3, pricedCalls: 2, credits: 200 };
+  const html = await renderDetails({
+    hourly: [{ ...sample, hour: 12 }],
+    weekday: [{ ...sample, weekday: 1, days: 2 }],
+    daily: [{ ...sample, day: 'partial-day' }],
+    weekly: [{ ...sample, week: 'partial-week', fromDay: 'start' }],
+    monthly: [{ ...sample, month: 'partial-month' }],
+  });
+  const partial = html.split('<tr>').map(r => r.split('</tr>')[0]).filter(r => r.includes('2 of 3 calls priced'));
+  assert.equal(partial.length, 5);
+  for (const row of partial) {
+    assert.ok(row.includes('$2.00'));
+    assert.doesNotMatch(row, /\$1\.00|>\d+%<\/td>/);
+  }
+});
+
 test('period pricing coverage follows each window and hides unsupported forecasts', async () => {
   const { items, commands, pending, webview } = fixture({ statusBarPeriod: 'month', statusBarSecondPeriod: 'hour' }, {
     hourCredits: 0, dayCredits: 0, monthCredits: 1, weekCredits: 1,
