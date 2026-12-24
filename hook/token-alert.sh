@@ -21,7 +21,7 @@
 #   token-alert.sh popup     (show the cost summary as a popup now; printed instead when
 #                            TOKEN_ALERT_SYSTEM_ALERTS=0)
 #
-# Settings come from config.env next to this script (written by the Copilot Spend Guard extension),
+# Settings come from config.env next to this script (written by the Copilot Meter extension),
 # then from TOKEN_ALERT_* environment variables, then from the defaults below. Every value is
 # validated before use; an invalid one falls back to its default.
 #
@@ -50,7 +50,7 @@
 
 set -u
 
-HOOK_VERSION=10
+HOOK_VERSION=11
 
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
@@ -131,7 +131,7 @@ fi
 DB="${SELF_DIR%/*/*}/session-store.db"
 STATE_DIR="$SELF_DIR/state"
 LOG="$STATE_DIR/alerts.log"
-TITLE="Copilot Spend Guard"
+TITLE="Copilot Meter"
 
 # config.env holds only TOKEN_ALERT_<NAME>=<number> lines; anything else is ignored. The first line
 # for a name wins, so a line appended later cannot override what the extension wrote. It takes
@@ -717,7 +717,7 @@ usage_failed() {
       else notice not-enforced "$TITLE cannot read usage" "$text"; fi
     fi
     if [ "$HARD_FAIL_CLOSED" = 1 ]; then
-      emit_deny "$TITLE cannot read Copilot usage, and hard stops block in that case. Stop working and tell the user: they can pause hard stops from the Copilot Spend Guard item in the VS Code status bar."
+      emit_deny "$TITLE cannot read Copilot usage, and hard stops block in that case. Stop working and tell the user: they can pause hard stops from the Copilot Meter item in the VS Code status bar."
     fi
     exit 0
   fi

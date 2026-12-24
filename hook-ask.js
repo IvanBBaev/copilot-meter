@@ -160,7 +160,7 @@ function dialogOf(a) {
       : [{ title: a.allow, answer: 'allow' }];
   const where = a.folder ? `\nFolder: ${a.folder}` : '';
   return {
-    title: 'Copilot Spend Guard: hard stop',
+    title: 'Copilot Meter: hard stop',
     detail: [...(parts ? [parts[1], parts[2] + where] : [a.text + where]), `${then} ${until}`.trim()].join('\n\n'),
     buttons: [{ title: STOP, answer: 'stop' }, ...go],
   };

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Copilot Spend Guard: see what GitHub Copilot CLI costs, in dollars</title>
+<title>Copilot Meter: see what GitHub Copilot CLI costs, in dollars</title>
 <meta name="description" content="A VS Code extension and Copilot CLI hook that shows the dollar cost of GitHub Copilot CLI usage next to the Copilot icon, with budget alerts, opt-in hard stops and a full usage breakdown. Everything stays on your machine.">
 <link rel="icon" type="image/png" href="icon.png">
 <style>
@@ -234,7 +234,7 @@
 
 <nav>
   <div class="wrap">
-    <a class="brand" href="#"><img src="icon.png" alt="">Copilot Spend Guard</a>
+    <a class="brand" href="#"><img src="icon.png" alt="">Copilot Meter</a>
     <div class="links">
       <a href="#features">Features</a>
       <a href="#hard-stops">Hard stops</a>
@@ -263,7 +263,7 @@
           <dt>Forecast</dt><dd>$610.00</dd>
           <dt>Live session</dt><dd>$11.30 · 214 calls</dd>
         </dl>
-        <div class="rate">Copilot Spend Guard · $0.01/credit</div>
+        <div class="rate">Copilot Meter · $0.01/credit</div>
       </div>
 
       <div class="gwrap">
@@ -371,7 +371,7 @@
             <rect x="166" y="0" width="30" height="44" rx="3" fill="url(#cellw)"/><text x="181" y="33" class="odo dec">0</text>
           </g>
           <text x="260" y="408" class="unit" style="fill:#c8cbd0">TODAY  $42.75</text>
-          <text x="260" y="470" class="unit" style="font-size:11px;fill:#5f636a">COPILOT SPEND GUARD</text>
+          <text x="260" y="470" class="unit" style="font-size:11px;fill:#5f636a">COPILOT METER</text>
         </svg>
       </div>
 
@@ -403,7 +403,7 @@
   <div class="wrap">
     <div class="label cap">Features</div>
     <h2>Everything Copilot records, turned into money you can see</h2>
-    <p class="sub">Copilot CLI logs the tokens and AI-credit price of every model call on your machine. Copilot Spend Guard reads that log and keeps the number in front of you.</p>
+    <p class="sub">Copilot CLI logs the tokens and AI-credit price of every model call on your machine. Copilot Meter reads that log and keeps the number in front of you.</p>
     <div class="grid3">
       <div class="feat"><div class="tell t-g"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M15 8.6c-.6-.9-1.7-1.4-3-1.4-1.7 0-3 .9-3 2.3 0 3.2 6.2 1.7 6.2 4.9 0 1.4-1.4 2.4-3.2 2.4-1.4 0-2.6-.6-3.2-1.6M12 5.5v1.7M12 16.8v1.7"/></svg></div><h3>Dollars next to the Copilot icon</h3><p>This month, today, the last hour or the live session: pick one or two amounts. Turns yellow and red as you approach your budget.</p></div>
       <div class="feat"><div class="tell t-a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 22 20H2Z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.3" r=".6" fill="currentColor"/></svg></div><h3>Alerts while you work</h3><p>Alerts in VS Code at 75 and 100% of your monthly budget. Turn on more if you want them: the daily budget, max reasoning effort, a very large context, and, with the hook, the cost of every Copilot CLI session when it ends.</p></div>
@@ -434,7 +434,7 @@
         <div class="head">
           <div class="warnico">!</div>
           <div>
-            <h4>Copilot Spend Guard: hard stop</h4>
+            <h4>Copilot Meter: hard stop</h4>
             <p>This session has used 2,013 AI credits ($20.13). Limit: 2,000 ($20.00).</p>
             <p>Session $20.13 · today $31.40 · month $142.80.</p>
             <p>If you continue, this dialog comes back after another $20.00 of usage. No answer by 14:32:10 stops Copilot.</p>
@@ -469,7 +469,7 @@
   <div class="wrap">
     <div class="label cap">Get started</div>
     <h2>Install</h2>
-    <p class="sub">Use the extension, the hook, or both. They work on their own and share settings when used together. Requires VS Code 1.101 or later and GitHub Copilot CLI or Copilot Chat in VS Code; the command line needs Node.js 22.13 or later (on the 23 line, 23.4 or later). Windows and Linux are supported by the code, but so far only macOS has been run.</p>
+    <p class="sub">Use the extension, the hook, or both. They work on their own and share settings when used together. Requires VS Code 1.101 or later and GitHub Copilot CLI or Copilot Chat in VS Code; the command line needs Node.js 22.13 or later (on the 23 line, 23.4 or later). The automated tests run on macOS, Windows and Linux; by hand it has been used only on macOS.</p>
     <div class="install">
       <div class="plate">
         <span class="tag">status bar · details · settings</span>
@@ -498,7 +498,7 @@
       <details><summary>How accurate are the dollar amounts?</summary><p>Copilot CLI records the AI-credit cost of every call. The extension converts credits at $0.01 each by default; the rate is a setting. Always compare with your GitHub billing page, which is the source of truth.</p></details>
       <details><summary>Does it cover Copilot Chat in VS Code, cloud agents and code review?</summary><p>VS Code has two kinds of agent chat. "Copilot" sessions use the same local store as Copilot CLI: both are counted in full and at once, and the hook runs in both. "Local" agent sessions count toward your budget and the daily and monthly limits only where VS Code recorded a cost, and only after a request has finished, so one long request can pass a limit. The status bar and alerts work with Local sessions alone, too. Stopping Local sessions is experimental: it needs a preview feature of VS Code, has not been confirmed in a running session, and stops tool calls, not plain text answers. Cloud agents, code review and other clients are not recorded locally and are not included.</p></details>
       <details><summary>Will a hard stop break my session?</summary><p>It pauses Copilot CLI before the next tool call and VS Code asks you. While VS Code is closed, the call is refused at once. If you choose Stop, or do not answer within 60 seconds, the agent ends its current run; your session stays open and you continue by sending a new prompt. You can also raise the limit or pause hard stops for 1, 4 or 24 hours. Hard stops guard against runaway cost; they are not a security control against an agent that runs as your user.</p></details>
-      <details><summary>Windows or Linux?</summary><p>The code supports both, and one VSIX covers every platform, but so far it has been run only on macOS. Treat Windows and Linux as untested and please report what you find. WSL homes are not supported from Windows.</p></details>
+      <details><summary>Windows or Linux?</summary><p>Both are supported, and one VSIX covers every platform. The automated tests run on both, but by hand it has been used only on macOS, so please report what you find. WSL homes are not supported from Windows.</p></details>
     </div>
   </div>
 </section>
@@ -507,7 +507,7 @@
   <div class="wrap">
     <div class="label cap">Fuel</div>
     <h2>Support the project</h2>
-    <p class="sub">Copilot Spend Guard is free and open source, built and maintained in my own time. If it saves you money, a tip keeps it going: new features, fixes, and testing on Windows and Linux.</p>
+    <p class="sub">Copilot Meter is free and open source, built and maintained in my own time. If it saves you money, a tip keeps it going: new features, fixes, and testing on Windows and Linux.</p>
     <div class="support">
       <div class="plate">
         <span class="tag">preferred · one-off or monthly</span>
@@ -533,7 +533,7 @@
 
 <footer>
   <div class="wrap">
-    <div>Copilot Spend Guard · <a href="https://github.com/IvanBBaev/copilot-meter/blob/main/LICENSE">GPL-3.0-only</a> · <a href="https://github.com/IvanBBaev/copilot-meter">Source</a> · <a href="https://github.com/IvanBBaev/copilot-meter/issues">Issues</a> · <a href="https://github.com/sponsors/IvanBBaev">Sponsor</a> · <a href="https://ko-fi.com/ivanbbaev">Ko-fi</a> · <a href="https://donatr.ee/ivanbbaev/">Donate</a></div>
+    <div>Copilot Meter · <a href="https://github.com/IvanBBaev/copilot-meter/blob/main/LICENSE">GPL-3.0-only</a> · <a href="https://github.com/IvanBBaev/copilot-meter">Source</a> · <a href="https://github.com/IvanBBaev/copilot-meter/issues">Issues</a> · <a href="https://github.com/sponsors/IvanBBaev">Sponsor</a> · <a href="https://ko-fi.com/ivanbbaev">Ko-fi</a> · <a href="https://donatr.ee/ivanbbaev/">Donate</a></div>
     <div>Not affiliated with GitHub or Microsoft. GitHub Copilot is a trademark of GitHub, Inc.</div>
   </div>
 </footer>

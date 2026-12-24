@@ -26,7 +26,7 @@
  *   <runtime> token-alert.js __ui      internal, Windows: shows one notification for a hook that has
  *                                      already returned (see detach)
  *
- * Settings come from config.env next to this script (written by the Copilot Spend Guard extension),
+ * Settings come from config.env next to this script (written by the Copilot Meter extension),
  * then from TOKEN_ALERT_* environment variables, then from the defaults below. Every value is
  * validated before use; an invalid one falls back to its default.
  *
@@ -57,7 +57,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = 10;
+const HOOK_VERSION = 11;
 
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
@@ -88,7 +88,7 @@ const LOCK_HEARTBEAT_MS = 2000; // the owner of a dialog lock renews it this oft
 const LOCK_STALE_MS = 15000; // a dialog lock not renewed for this long is abandoned, whatever its pid
 // Written only by the test harness into its scratch hook folder; the installer removes it.
 const TEST_OVERRIDES = 'test-overrides.json';
-const TITLE = 'Copilot Spend Guard';
+const TITLE = 'Copilot Meter';
 const NOTICE_MAX_CHARS = 300; // VS Code ignores a longer notice text
 const NOTICE_MERGE_SEC = 60; // sessions that end this close together share one notice
 /** A session-end notice as sessionEndNotice writes it: when, the costs, the totals. */
@@ -1286,7 +1286,7 @@ class Hook {
         else this.notice('not-enforced', title, text);
       }
       if (this.cfg.failClosed) {
-        this.deny(`${TITLE} cannot read Copilot usage, and hard stops block in that case. Stop working and tell the user: they can pause hard stops from the Copilot Spend Guard item in the VS Code status bar.`);
+        this.deny(`${TITLE} cannot read Copilot usage, and hard stops block in that case. Stop working and tell the user: they can pause hard stops from the Copilot Meter item in the VS Code status bar.`);
       }
       return;
     }

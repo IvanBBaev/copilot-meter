@@ -157,7 +157,7 @@ function statusLabel(summary, status, cfg, live) {
   const amounts = [`${usd(by[main], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (main)]}`];
   if (second) amounts.unshift(`${usd(by[second], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (second)]}`);
   const level = status.level === 'error' ? ', over the red limit' : status.level === 'warning' ? ', above the yellow limit' : '';
-  return `Copilot Spend Guard: ${amounts.join(', ')}. ${percent(status.monthPct)} percent of the monthly budget used${level}.${live ? ' A Copilot CLI session is running.' : ''}`;
+  return `Copilot Meter: ${amounts.join(', ')}. ${percent(status.monthPct)} percent of the monthly budget used${level}.${live ? ' A Copilot CLI session is running.' : ''}`;
 }
 
 /**
@@ -171,7 +171,7 @@ function tooltipMarkdown(summary, status, cfg, live) {
   const last = summary.lastSession;
   const budget = num(cfg.monthlyBudget);
   const month = num(summary.monthCredits);
-  let md = `**Copilot Spend Guard** · budget ${escapeMd(usd(budget, cfg))}/month (${credits(budget)} credits) · ${escapeMd(usd(1, cfg))}/credit\n\n`;
+  let md = `**Copilot Meter** · budget ${escapeMd(usd(budget, cfg))}/month (${credits(budget)} credits) · ${escapeMd(usd(1, cfg))}/credit\n\n`;
   md += '| | Cost | Credits | |\n|---|---:|---:|---|\n';
   md += `| Last hour | ${usd(summary.hourCredits, cfg)} | ${credits(summary.hourCredits)} | burn rate per hour |\n`;
   md += `| Today | ${usd(summary.dayCredits, cfg)} | ${credits(summary.dayCredits)} | ${percent(status.dayPct)}% of ${credits(status.dayBudget)}/day |\n`;
@@ -390,16 +390,16 @@ function lampStates(o) {
   const liveTip = running.length ? `${running.length > 1 ? `${running.length} live sessions` : 'Live session'}: ${usd(all.credits, cfg)} · ${int(all.calls)} calls` : 'No Copilot CLI session running';
 
   return {
-    budget: { icon: 'spend-guard-dollar', color: budgetColor, tooltip: budgetTip, label: `Spend Guard budget lamp, ${budgetWord}. ${budgetTip}`, command: details },
-    effort: { icon: 'spend-guard-warning', color: costly.length ? 'warning' : 'off', tooltip: effortTip, label: `Spend Guard expensive settings lamp, ${costly.length ? 'on' : 'off'}. ${effortTip}`, command: details },
+    budget: { icon: 'spend-guard-dollar', color: budgetColor, tooltip: budgetTip, label: `Copilot Meter budget lamp, ${budgetWord}. ${budgetTip}`, command: details },
+    effort: { icon: 'spend-guard-warning', color: costly.length ? 'warning' : 'off', tooltip: effortTip, label: `Copilot Meter expensive settings lamp, ${costly.length ? 'on' : 'off'}. ${effortTip}`, command: details },
     stop: {
       icon: hs.state === 'paused' ? 'debug-pause' : 'spend-guard-stop',
       color: stopColor,
       tooltip: stopTip,
-      label: `Spend Guard hard stop lamp, ${stopWord}. ${stopTip}`,
+      label: `Copilot Meter hard stop lamp, ${stopWord}. ${stopTip}`,
       command: stopProblem && stopProblem.fix ? 'copilotMeter.installHook' : details,
     },
-    live: { icon: 'spend-guard-clock', color: running.length ? 'live' : 'off', tooltip: liveTip, label: `Spend Guard live session lamp, ${running.length ? 'on' : 'off'}. ${liveTip}`, command: details },
+    live: { icon: 'spend-guard-clock', color: running.length ? 'live' : 'off', tooltip: liveTip, label: `Copilot Meter live session lamp, ${running.length ? 'on' : 'off'}. ${liveTip}`, command: details },
   };
 }
 
@@ -417,8 +417,8 @@ function lampStates(o) {
  * @returns {ItemModel}
  */
 function noStoreItem(dbPath) {
-  const tip = `Spend Guard has no Copilot CLI data yet. It reads ${dbPath}, which appears after your first Copilot CLI session. If your Copilot CLI home is elsewhere, set copilotMeter.dbPath.`;
-  return { text: '$(spend-guard-dollar) Set up', tooltip: escapeMd(tip), label: `Copilot Spend Guard: ${tip}`, background: undefined };
+  const tip = `Copilot Meter has no Copilot CLI data yet. It reads ${dbPath}, which appears after your first Copilot CLI session. If your Copilot CLI home is elsewhere, set copilotMeter.dbPath.`;
+  return { text: '$(spend-guard-dollar) Set up', tooltip: escapeMd(tip), label: `Copilot Meter: ${tip}`, background: undefined };
 }
 
 /**
@@ -446,7 +446,7 @@ function failedItem(lastGood, message, now = Date.now()) {
   const head = `$(warning) **Could not read the usage data** at ${escapeMd(when)}: ${escapeMd(message)}`;
   const log = '[Show log](command:copilotMeter.showLog)';
   if (!lastGood) {
-    return { text: '$(warning) Spend Guard', tooltip: `${head}\n\n${log}`, label: `Copilot Spend Guard could not read the usage data: ${message}`, background: undefined };
+    return { text: '$(warning) Copilot Meter', tooltip: `${head}\n\n${log}`, label: `Copilot Meter could not read the usage data: ${message}`, background: undefined };
   }
   const since = new Date(lastGood.at).toLocaleTimeString();
   return {

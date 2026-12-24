@@ -53,11 +53,11 @@ test('4.6: messages are signed with the product name and give amounts in dollars
   const summary = { monthCredits: 1425, dayCredits: 120 };
   const st = { dayBudget: 1900 / 21, forecastCredits: 3100 };
   const m = alerts.budgetMessage({ kind: 'month', level: 75, dayLevel: 0 }, summary, st, cfg, NOW);
-  assert.equal(m, 'Copilot Spend Guard: 75% of your monthly budget. $14.25 of $19.00 used, 10 days left. Forecast: $31.00. Today: $1.20.');
+  assert.equal(m, 'Copilot Meter: 75% of your monthly budget. $14.25 of $19.00 used, 10 days left. Forecast: $31.00. Today: $1.20.');
   const early = alerts.budgetMessage({ kind: 'month', level: 75, dayLevel: 0 }, summary, { ...st, forecastInsufficientData: true }, cfg, NOW);
   assert.match(early, /10 days left\. Today: \$1\.20\.$/, 'no forecast from too few days');
   const d = alerts.budgetMessage({ kind: 'day', level: 100, dayLevel: 100 }, summary, st, cfg, NOW);
-  assert.match(d, /^Copilot Spend Guard: 100% of today's budget\. \$1\.20 of \$0\.90 today; this month \$14\.25 of \$19\.00\.$/);
+  assert.match(d, /^Copilot Meter: 100% of today's budget\. \$1\.20 of \$0\.90 today; this month \$14\.25 of \$19\.00\.$/);
 });
 
 test('4.6: budget alerts offer Details, pausing hard stops only when relevant, and Snooze today', () => {
@@ -124,7 +124,7 @@ test('4.6/EXT-6: collect shows each alert once across windows and reloads', () =
   const a = /** @type {any} */ (input({}));
   const first = alerts.collect(a);
   assert.deepEqual(first.map((n) => n.kind), ['month', 'effort', 'context']);
-  assert.ok(first.every((n) => n.text.startsWith('Copilot Spend Guard: ')));
+  assert.ok(first.every((n) => n.text.startsWith('Copilot Meter: ')));
   // Another window (fresh memory, same folder) and a second tick: nothing again.
   assert.deepEqual(alerts.collect({ ...a, grace: new alerts.Grace() }), []);
   assert.deepEqual(alerts.collect(a), []);
@@ -147,7 +147,7 @@ test('4.6: with the hook popping up, VS Code waits and then stays silent for wha
   const b = { ...a, status: { ...a.status, monthPct: 101 } };
   assert.deepEqual(alerts.collect({ ...b, now: later }), []);
   const out = alerts.collect({ ...b, now: new Date(later.getTime() + 91000) });
-  assert.deepEqual(out.map((n) => [n.kind, n.text.slice(0, 34)]), [['month', 'Copilot Spend Guard: 100% of your ']]);
+  assert.deepEqual(out.map((n) => [n.kind, n.text.slice(0, 28)]), [['month', 'Copilot Meter: 100% of your ']]);
 });
 
 test('4.6: hookPopups off makes VS Code the only channel for budget alerts', () => {
@@ -261,12 +261,12 @@ test('messages of the hook show once across windows, only with system alerts off
   const at = Math.floor(NOW.getTime() / 1000);
   const put = (/** @type {string} */ kind, over = {}) => fs.writeFileSync(path.join(state, `vscode-notice-${kind}.json`), JSON.stringify({ at, kind, text: `text of ${kind}`, ...over }));
   put('not-enforced');
-  put('hard-stop', { text: 'Copilot Spend Guard: stopped' });
+  put('hard-stop', { text: 'Copilot Meter: stopped' });
   put('session-end');
   const quiet = { ...cfg, notifyThresholds: false, warnOnMaxEffort: false, warnContextTokens: 0, hookSystemAlerts: false };
   const a = /** @type {any} */ (input({ noticeDir: state, live: false, cfg: quiet }));
   assert.deepEqual(alerts.collect({ ...a, cfg: { ...quiet, hookSystemAlerts: true } }), [], 'the hook shows them itself');
-  assert.deepEqual(alerts.collect({ ...a, cfg: { ...quiet, hookSessionSummary: false } }).map((n) => n.text), ['Copilot Spend Guard: text of not-enforced', 'Copilot Spend Guard: stopped']);
+  assert.deepEqual(alerts.collect({ ...a, cfg: { ...quiet, hookSessionSummary: false } }).map((n) => n.text), ['Copilot Meter: text of not-enforced', 'Copilot Meter: stopped']);
   assert.deepEqual(alerts.collect({ ...a, grace: new alerts.Grace() }).map((n) => n.kind), ['session-end']);
   assert.deepEqual(alerts.collect(a), []);
   put('hard-stop', { at: at + 30 });

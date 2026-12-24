@@ -8,8 +8,8 @@ Security problems: please do not open a public issue; see [SECURITY.md](SECURITY
 ## Setup
 
 You need macOS, Windows or Linux and Node.js 22.13 or later (on the 23 line, 23.4 or later), for
-`node:sqlite`. So far the project has been run only on macOS, so results from Windows and Linux are
-especially welcome.
+`node:sqlite`. The automated tests run on all three systems, but by hand the project has been used only on
+macOS, so results from Windows and Linux are especially welcome.
 
 There is nothing to install for the tests: the project has no runtime dependencies and no build
 step. `npm ci` installs the type-check tooling. Every npm script works without bash; `npm run check`
@@ -67,7 +67,7 @@ npm run install-hook               # install the Copilot CLI hook from this chec
 
 ## Licence of contributions
 
-Copilot Spend Guard is licensed under **GPL-3.0-only**. By submitting a contribution you agree that it
+Copilot Meter is licensed under **GPL-3.0-only**. By submitting a contribution you agree that it
 is licensed under GPL-3.0-only as well, and that you have the right to submit it.
 
 A [Developer Certificate of Origin](https://developercertificate.org/) sign-off is recommended:

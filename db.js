@@ -38,7 +38,7 @@ function sqlite() {
     const name = 'node:sqlite';
     sqliteModule = require(name);
   } catch {
-    throw new Error(`Copilot Spend Guard needs the built-in SQLite module (node:sqlite), which this runtime (Node.js ${process.versions.node}) does not provide. It needs ${MIN_VERSION_TEXT}.`);
+    throw new Error(`Copilot Meter needs the built-in SQLite module (node:sqlite), which this runtime (Node.js ${process.versions.node}) does not provide. It needs ${MIN_VERSION_TEXT}.`);
   } finally {
     process.emitWarning = emit;
   }
@@ -199,7 +199,7 @@ function runTask(task, args) {
     const id = nextId++;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`Copilot Spend Guard: the ${task} task timed out after ${TASK_TIMEOUT_MS / 1000} s`));
+      reject(new Error(`Copilot Meter: the ${task} task timed out after ${TASK_TIMEOUT_MS / 1000} s`));
       // A synchronous query cannot be interrupted; replace the worker so later tasks are not stuck behind it.
       if (worker === w) worker = null;
       w.terminate();

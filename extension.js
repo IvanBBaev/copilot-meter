@@ -148,7 +148,7 @@ function activate(context) {
     explain();
     return;
   }
-  const log = vscode.window.createOutputChannel('Copilot Spend Guard', { log: true });
+  const log = vscode.window.createOutputChannel('Copilot Meter', { log: true });
   const COPIED_KEY = 'copiedSettings';
   /** @returns {string[]} */
   const copied = () => {
@@ -442,7 +442,7 @@ function activate(context) {
       : cfg.hardStopEnabled ? 'Hard stops are on, but the Copilot CLI hook is outdated. Until you update it, Local agent sessions may not be stopped or counted, and alerts may still appear as system notifications.'
         : 'The Copilot CLI hook is outdated. Until you update it, its alerts may still appear as system notifications.';
     const choices = hook.blocking ? [action, 'Remove hook', 'Later'] : [action, 'Later'];
-    vscode.window.showWarningMessage(`Copilot Spend Guard: ${lead} ${problem.text}`, ...choices).then(async (/** @type {string|undefined} */ a) => {
+    vscode.window.showWarningMessage(`Copilot Meter: ${lead} ${problem.text}`, ...choices).then(async (/** @type {string|undefined} */ a) => {
       if (a === action) await installHookCommand();
       else if (a === 'Remove hook') await removeHookCommand();
       else if (a === 'Later') await context.globalState.update(HOOK_OFFER_SNOOZE_KEY, Date.now() + 24 * 3600 * 1000);
@@ -457,7 +457,7 @@ function activate(context) {
     const r = lifecycle.installHook({ root: __dirname, copilotHome: home, impl: 'keep', runtime: lifecycle.ownRuntime() });
     if (!r.ok) {
       logError(`Hook install failed: ${r.message}`);
-      vscode.window.showErrorMessage(`Copilot Spend Guard: ${r.message}`);
+      vscode.window.showErrorMessage(`Copilot Meter: ${r.message}`);
       return;
     }
     syncHookConfig();
@@ -468,14 +468,14 @@ function activate(context) {
     const elsewhere = !paths.samePath(home, lifecycle.defaultCopilotHome())
       ? ` Copilot CLI uses it only in sessions started with COPILOT_HOME=${home}, and the Local agent in VS Code reads only ~/.copilot/hooks.`
       : '';
-    vscode.window.showInformationMessage(`Copilot Spend Guard: hook installed in ${r.hooksDir}. It takes effect in the next Copilot CLI session; run /env there to confirm.${elsewhere}`);
+    vscode.window.showInformationMessage(`Copilot Meter: hook installed in ${r.hooksDir}. It takes effect in the next Copilot CLI session; run /env there to confirm.${elsewhere}`);
   }
 
   async function removeHookCommand() {
     const home = copilotHome();
     const paths = lifecycle.hookPaths(home);
     if (lifecycle.hookRemoved(home) || (!fs.existsSync(paths.json) && !fs.existsSync(paths.dir))) {
-      vscode.window.showInformationMessage(`Copilot Spend Guard: the Copilot CLI hook is not installed in ${paths.hooksDir}.`);
+      vscode.window.showInformationMessage(`Copilot Meter: the Copilot CLI hook is not installed in ${paths.hooksDir}.`);
       return;
     }
     const consequence = cfg.hardStopEnabled ? ' Hard stops and the cost at the end of a session stop working.' : ' The cost at the end of a session is no longer shown.';
@@ -488,13 +488,13 @@ function activate(context) {
       leftover = lifecycle.uninstallHook({ copilotHome: home }).leftover;
     } catch (err) {
       logError('Could not remove the hook', err);
-      vscode.window.showErrorMessage(`Copilot Spend Guard: could not remove the hook: ${errText(err)}`);
+      vscode.window.showErrorMessage(`Copilot Meter: could not remove the hook: ${errText(err)}`);
       return;
     }
     checkHook();
     await refresh();
     await renderSafe();
-    vscode.window.showInformationMessage(`Copilot Spend Guard: removed the hook from ${paths.hooksDir}.${leftover ? ` ${leftover}` : ''}`);
+    vscode.window.showInformationMessage(`Copilot Meter: removed the hook from ${paths.hooksDir}.${leftover ? ` ${leftover}` : ''}`);
   }
 
   // Setup, budget, pause and the status bar menu (roadmap 4.1, 4.5). The flows live in
@@ -533,7 +533,7 @@ function activate(context) {
 
   /** @param {string[]} failed @param {string} what */
   function reportUnwritten(failed, what) {
-    if (failed.length) vscode.window.showErrorMessage(`Copilot Spend Guard: some settings could not be ${what}: ${failed.join(', ')}. See the log for details.`);
+    if (failed.length) vscode.window.showErrorMessage(`Copilot Meter: some settings could not be ${what}: ${failed.join(', ')}. See the log for details.`);
   }
 
   async function setupCommand() {
@@ -545,15 +545,15 @@ function activate(context) {
     const failed = await writeSettings(result.updates);
     if (failed.length) return reportUnwritten(failed, 'saved');
     if (result.installHook) await installHookCommand();
-    vscode.window.showInformationMessage(`Copilot Spend Guard: ${result.summary}`);
+    vscode.window.showInformationMessage(`Copilot Meter: ${result.summary}`);
   }
 
   async function setBudgetCommand() {
     if (!(cfg.usdPerCredit > 0)) {
-      vscode.window.showWarningMessage('Copilot Spend Guard: set a price per AI credit (copilotMeter.usdPerCredit) above 0 before a budget in dollars.');
+      vscode.window.showWarningMessage('Copilot Meter: set a price per AI credit (copilotMeter.usdPerCredit) above 0 before a budget in dollars.');
       return;
     }
-    const text = await vscode.window.showInputBox({ ...onboarding.budgetInput(cfg, 'Copilot Spend Guard: monthly budget'), ignoreFocusOut: true });
+    const text = await vscode.window.showInputBox({ ...onboarding.budgetInput(cfg, 'Copilot Meter: monthly budget'), ignoreFocusOut: true });
     if (text === undefined) return;
     reportUnwritten(await writeSettings({ monthlyBudgetUsd: onboarding.parseAmount(text) }), 'saved');
   }
@@ -569,10 +569,10 @@ function activate(context) {
 
   async function pauseCommand() {
     if (!cfg.hardStopEnabled) {
-      vscode.window.showInformationMessage('Copilot Spend Guard: hard stops are off, so there is nothing to pause.');
+      vscode.window.showInformationMessage('Copilot Meter: hard stops are off, so there is nothing to pause.');
       return;
     }
-    const choice = await vscode.window.showQuickPick(quickpick.PAUSE_CHOICES.map((p) => ({ label: p.label, minutes: p.minutes })), { title: 'Copilot Spend Guard: pause hard stops', placeHolder: 'Copilot CLI is not stopped at any limit for' });
+    const choice = await vscode.window.showQuickPick(quickpick.PAUSE_CHOICES.map((p) => ({ label: p.label, minutes: p.minutes })), { title: 'Copilot Meter: pause hard stops', placeHolder: 'Copilot CLI is not stopped at any limit for' });
     if (choice) await pauseHardStops(choice.minutes);
   }
 
@@ -594,7 +594,7 @@ function activate(context) {
       hookInstalled: !!hook && hook.state !== 'missing',
       hasExport: await hasCommand(quickpick.EXPORT_COMMAND),
     });
-    const choice = await vscode.window.showQuickPick(items, { title: 'Copilot Spend Guard', placeHolder: 'Choose an action' });
+    const choice = await vscode.window.showQuickPick(items, { title: 'Copilot Meter', placeHolder: 'Choose an action' });
     if (!choice) return;
     switch (choice.action) {
       case 'details': return showDetails();
@@ -620,7 +620,7 @@ function activate(context) {
     context.globalState.update(onboarding.SETUP_OFFERED_KEY, true);
     if (!offer) return;
     const keep = `Use plan default: ${usd(cfg.includedCredits, cfg)}`;
-    vscode.window.showInformationMessage('Copilot Spend Guard needs one number to be useful: how much Copilot CLI usage per month is OK for you?', 'Set up', keep)
+    vscode.window.showInformationMessage('Copilot Meter needs one number to be useful: how much Copilot CLI usage per month is OK for you?', 'Set up', keep)
       .then((/** @type {string|undefined} */ a) => (a === 'Set up' ? setupCommand() : undefined))
       .then(undefined, (/** @type {unknown} */ err) => logError('Setup failed', err));
   }
@@ -754,10 +754,10 @@ function activate(context) {
 
   function createItem() {
     const it = vscode.window.createStatusBarItem('copilotMeter.cost', vscode.StatusBarAlignment.Right, STATUS_BAR_PRIORITY);
-    it.name = 'Copilot Spend Guard';
+    it.name = 'Copilot Meter';
     it.command = 'copilotMeter.quickActions';
     it.text = '$(sync~spin)';
-    it.accessibilityInformation = { label: 'Copilot Spend Guard: loading usage' };
+    it.accessibilityInformation = { label: 'Copilot Meter: loading usage' };
     it.show();
     return it;
   }
@@ -770,7 +770,7 @@ function activate(context) {
     /** @param {string} id @param {number} offset @param {string} name */
     const lamp = (id, offset, name) => {
       const it = vscode.window.createStatusBarItem(`copilotMeter.lamp.${id}`, vscode.StatusBarAlignment.Right, STATUS_BAR_PRIORITY + offset);
-      it.name = `Copilot Spend Guard: ${name}`;
+      it.name = `Copilot Meter: ${name}`;
       it.command = 'copilotMeter.showDetails';
       return it;
     };
@@ -1087,7 +1087,7 @@ function activate(context) {
       }
       case 'resetSettings': {
         const ok = await vscode.window.showWarningMessage(
-          'Reset every Copilot Spend Guard setting to its default? This includes budgets, hard-stop limits and the session store path, and turns hard stops off.',
+          'Reset every Copilot Meter setting to its default? This includes budgets, hard-stop limits and the session store path, and turns hard stops off.',
           { modal: true }, 'Reset all');
         if (ok !== 'Reset all') return;
         reportUnwritten(await writeSettings(Object.fromEntries([...ALL_SETTINGS, ...LEGACY_SETTINGS].map((def) => [def.key, undefined]))), 'reset');
@@ -1114,7 +1114,7 @@ function activate(context) {
     }
     // Every opening starts on the configured period.
     panelPeriod = cfg.defaultDetailsPeriod;
-    const p = vscode.window.createWebviewPanel('copilotMeter.details', 'Copilot Spend Guard', vscode.ViewColumn.Active, {
+    const p = vscode.window.createWebviewPanel('copilotMeter.details', 'Copilot Meter', vscode.ViewColumn.Active, {
       enableScripts: true,
       retainContextWhenHidden: false,
       localResourceRoots: [],

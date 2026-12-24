@@ -259,7 +259,7 @@ test('6.7: the comparison line and tile deltas say the change in words', () => {
   assert.doesNotMatch(view.detailsHtml(/** @type {any} */ (model({ details: plainDetails('week'), comparison })), 'n'), /Compared with/);
   assert.match(view.deltaHtml(50, 100, 'x'), /class="delta down">▼ 50% less than x/);
   assert.match(view.deltaHtml(100, 100.4, 'x'), /about the same as x/);
-  assert.match(view.deltaHtml(5, 0, 'x'), /new: nothing in x/);
+  assert.match(view.deltaHtml(5, 0, 'before'), /new: nothing before</);
   assert.equal(view.deltaHtml(0, 0, 'x'), '');
 });
 

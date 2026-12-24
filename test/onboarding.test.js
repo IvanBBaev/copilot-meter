@@ -69,7 +69,7 @@ test('4.1: plan preset, own budget, hard stops in dollars and the hook', async (
   assert.deepEqual(r.updates, { monthlyBudgetUsd: 60, hardStopEnabled: true, hardStopSessionUsd: 5, hardStopDailyUsd: 20, hardStopMonthlyUsd: 60 }, 'only values that change; the preset equals the default');
   assert.equal(r.installHook, true);
   assert.match(r.summary, /Budget \$60\.00 per month \(6,000 AI credits\)\. Hard stops on \(session \$5\.00, day \$20\.00, month \$60\.00\)\./);
-  assert.equal(seen[0].title, 'Copilot Spend Guard setup (1/4): your plan');
+  assert.equal(seen[0].title, 'Copilot Meter setup (1/4): your plan');
   assert.match(seen[0].items?.[0].description, /1,900 AI credits per month \(\$19\.00\)/);
   assert.equal(seen[2].value, '19', 'the budget box starts at what the plan includes');
   assert.equal(seen[6].value, '60', 'the monthly limit starts at the budget');

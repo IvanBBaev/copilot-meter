@@ -1,6 +1,6 @@
 # Releasing
 
-How a version of Copilot Spend Guard gets to the VS Code Marketplace, Open VSX, npm and GitHub Releases.
+How a version of Copilot Meter gets to the VS Code Marketplace, Open VSX, npm and GitHub Releases.
 Everything runs in [`.github/workflows/release.yml`](.github/workflows/release.yml); this file covers the
 one-time setup, the release procedure, re-runs and dry runs.
 
@@ -146,8 +146,8 @@ not re-run them. The first registry release is a new version.
    the new version with its date, update the compare links at the end of that file, open a pull request
    and merge it into `main`.
 2. Run a dry run on `main` (below) and look at the VSIX file. This is optional later, but do it before the
-   first release for Windows and Linux: `test` must pass on all three platforms. The texts say that only
-   macOS has been run so far (README, CHANGELOG, CONTRIBUTING, `docs/index.html`); update them only for
+   first release for Windows and Linux: `test` must pass on all three platforms. The texts say that by
+   hand only macOS has been used so far (README, CHANGELOG, CONTRIBUTING, `docs/index.html`); update them only for
    what you have run.
 3. Tag the merge commit on `main` and push the tag:
 

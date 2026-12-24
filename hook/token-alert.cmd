@@ -67,5 +67,5 @@ if errorlevel 10 if not errorlevel 11 exit /b 0
 
 :deny
 rem Copilot CLI reads the outer fields, VS Code Chat only hookSpecificOutput.
-echo {"permissionDecision":"deny","permissionDecisionReason":"Copilot Spend Guard cannot run its hook, and hard stops are set to block in that case. Stop working and tell the user to install the hook again.","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Copilot Spend Guard cannot run its hook, and hard stops are set to block in that case. Stop working and tell the user to install the hook again."}}
+echo {"permissionDecision":"deny","permissionDecisionReason":"Copilot Meter cannot run its hook, and hard stops are set to block in that case. Stop working and tell the user to install the hook again.","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Copilot Meter cannot run its hook, and hard stops are set to block in that case. Stop working and tell the user to install the hook again."}}
 exit /b 0

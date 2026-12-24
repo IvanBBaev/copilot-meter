@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Copilot Spend Guard is in 0.x. Only the latest released version receives fixes; please update
+Copilot Meter is in 0.x. Only the latest released version receives fixes; please update
 before reporting.
 
 | Version | Supported |
@@ -18,7 +18,7 @@ Report it privately through GitHub Security Advisories:
 [Report a vulnerability](https://github.com/IvanBBaev/copilot-meter/security/advisories/new)
 (the **Security** tab of the repository, then **Report a vulnerability**).
 
-Include the versions of Copilot Spend Guard, your operating system and Copilot CLI, what you did,
+Include the versions of Copilot Meter, your operating system and Copilot CLI, what you did,
 what happened, and the smallest reproduction you can share. Strip prompt text, paths and session ids
 that you do not want to disclose.
 

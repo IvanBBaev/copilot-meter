@@ -219,7 +219,7 @@ function settingsHtml(m) {
 function noStoreHtml(cfg) {
   return `<section class="empty" role="status">
     <h2>No Copilot CLI data yet</h2>
-    <p>Copilot Spend Guard shows what GitHub Copilot CLI costs you, from the session store Copilot CLI keeps on this computer.
+    <p>Copilot Meter shows what GitHub Copilot CLI costs you, from the session store Copilot CLI keeps on this computer.
       That store does not exist yet: <code>${escapeHtml(cfg.dbPath)}</code>.</p>
     <p>It appears after your first Copilot CLI session. If Copilot CLI uses another folder (COPILOT_HOME), set
       <em>Data › Path to session-store.db</em> under Settings below.</p>
@@ -234,7 +234,7 @@ function noStoreHtml(cfg) {
  */
 function errorData(message) {
   return `<section class="empty error" role="alert">
-    <h2>Spend Guard could not read the usage data</h2>
+    <h2>Copilot Meter could not read the usage data</h2>
     <p>${escapeHtml(message)}</p>
     <p><button data-action="refresh">Retry</button> <button data-action="showLog">Show log</button></p>
   </section>`;
@@ -605,7 +605,7 @@ function budgetHtml(m) {
  */
 function deltaHtml(cur, prev, what) {
   if (prev <= 0 && cur <= 0) return '';
-  if (prev <= 0) return `<span class="delta up">▲ new: nothing in ${escapeHtml(what)}</span>`;
+  if (prev <= 0) return `<span class="delta up">▲ new: nothing ${escapeHtml(what)}</span>`;
   const pct = ((cur - prev) / prev) * 100;
   if (Math.abs(pct) < 1) return `<span class="delta">about the same as ${escapeHtml(what)}</span>`;
   return pct > 0
@@ -1103,7 +1103,7 @@ function detailsHtml(m, nonce = newNonce()) {
 <html lang="en"><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${n}'; script-src 'nonce-${n}';">
 <style nonce="${n}">${STYLE}</style></head><body aria-busy="false">
-  <h1>Copilot Spend Guard</h1>
+  <h1>Copilot Meter</h1>
   <div id="header">${p.header}</div>
   <main id="data">${p.data}</main>
   ${settingsHtml(m)}

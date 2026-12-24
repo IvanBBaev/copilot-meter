@@ -115,7 +115,7 @@ async function runSetup(ui, ctx) {
   const { cfg } = ctx;
   const price = Number(cfg.usdPerCredit) || 0;
   const steps = ctx.hookFix ? 4 : 3;
-  const title = (/** @type {number} */ n, /** @type {string} */ what) => `Copilot Spend Guard setup (${n}/${steps}): ${what}`;
+  const title = (/** @type {number} */ n, /** @type {string} */ what) => `Copilot Meter setup (${n}/${steps}): ${what}`;
   /** @type {Record<string, any>} */
   const chosen = {};
 
@@ -168,7 +168,7 @@ async function runSetup(ui, ctx) {
   ];
   if (price > 0) stopItems.push({ id: 'on', label: 'Stop Copilot CLI at limits I set…', description: 'Session, daily and monthly limits in dollars', detail: 'The Copilot CLI hook blocks tool calls at a limit and asks whether to continue. A guard against runaway cost, not a security control.' });
   if (cfg.hardStopEnabled) stopItems.unshift({ id: 'keep', label: 'Keep my hard stops', description: limitsText(cfg.hardStopSessionUsd, cfg.hardStopDailyUsd, cfg.hardStopMonthlyUsd, cfg.hardStopPromptUsd) });
-  const stops = await ui.pick(stopItems, { title: title(3, 'hard stops'), placeHolder: 'Should Spend Guard stop Copilot CLI when a limit is reached?' });
+  const stops = await ui.pick(stopItems, { title: title(3, 'hard stops'), placeHolder: 'Should Copilot Meter stop Copilot CLI when a limit is reached?' });
   if (!stops) return null;
   if (stops.id === 'off') chosen.hardStopEnabled = false;
   if (stops.id === 'on') {

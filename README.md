@@ -1,4 +1,4 @@
-# Copilot Spend Guard
+# Copilot Meter
 
 ![icon](images/icon.png)
 
@@ -11,10 +11,13 @@ sessions and prompts.
 > Everything is read from files on your machine; nothing is sent anywhere (see [Privacy](#privacy)).
 > The amounts are an estimate from local records: your GitHub billing page is the source of truth.
 
-<!-- TODO screenshots (real captures only, PNG under images/):
-     1. status bar with the four lamps and the hover table
-     2. details view: budget row and insights
-     3. the hard-stop dialog in VS Code -->
+![The details view: budget, forecast and daily spend](https://raw.githubusercontent.com/IvanBBaev/copilot-meter/main/images/screenshots/details.png)
+
+![The hard-stop dialog in VS Code: Continue all sessions, Continue this session, Cancel, Stop](https://raw.githubusercontent.com/IvanBBaev/copilot-meter/main/images/screenshots/hard-stop.png)
+
+![The status bar: four lamps and the amount of this month](https://raw.githubusercontent.com/IvanBBaev/copilot-meter/main/images/screenshots/status-bar.png)
+
+*Screenshots with demo data.*
 
 ## What it does
 
@@ -59,8 +62,8 @@ extension, for the daily and monthly limits, after each history import.
 
 ## Requirements
 
-- **macOS, Windows or Linux.** The code supports all three, but so far it has been run only on
-  macOS: treat Windows and Linux as untested, and please
+- **macOS, Windows or Linux.** The automated tests run on all three, but by hand it has been used
+  only on macOS: on Windows and Linux please
   [report](https://github.com/IvanBBaev/copilot-meter/issues) what you find.
 - **GitHub Copilot CLI** or Copilot Chat in VS Code. Copilot CLI and "Copilot" sessions write their usage to
   `~/.copilot` (on Windows `%USERPROFILE%\.copilot`), or to `$COPILOT_HOME`.
@@ -88,7 +91,7 @@ for every platform), then run **Extensions: Install from VSIX...** in VS Code, o
 code --install-extension copilot-meter-<version>.vsix
 ```
 
-Once the extension is listed on the Marketplace you can also search for **Copilot Spend Guard**
+Once the extension is listed on the Marketplace you can also search for **Copilot Meter**
 (`ivanbbaev.copilot-meter`).
 
 On first start the extension offers a short setup: what your plan includes, your monthly budget,
@@ -139,7 +142,7 @@ ends after 5 minutes instead. To get the rest, install PowerShell 7 and then the
 
 1. Reload or close every VS Code window. A window still on 0.5.0 keeps writing its old limits.
 2. **Update the hook** with **Copilot Meter: Install / update Copilot CLI hook**. The current hook is
-   version 10. Until you update it, the old hook keeps its old behaviour and may still show system
+   version 11. Until you update it, the old hook keeps its old behaviour and may still show system
    notifications. The extension offers the update when hard stops are on, and also with hard stops off
    while `hookSystemAlerts` is off. Your settings are kept.
 3. Check your limits. The budget and the hard stops are now set in dollars; the old credit values are
@@ -241,6 +244,8 @@ messages Copilot sends itself do not. Continuing lifts it for the current prompt
 apply to Local agent sessions in VS Code, whose cost per call is not known. For a prompt sent before the hook was
 installed or updated, the hook takes the start from the usage data; when that does not have it, the limit
 applies from your next prompt.
+
+Tried with Copilot CLI 1.0.125 on macOS: a held prompt never reached the model, and a refused tool call did not run.
 
 Some prompts are not held; their tool calls are still checked:
 
@@ -416,6 +421,9 @@ only what is in the Copilot CLI store.
 Nothing leaves your machine: there is no network code, no telemetry and no account. Copilot's
 session data and VS Code's chat data are only read, never changed.
 
+If you have Copilot through your employer, ask your administrator before you install the hook: your organisation
+may have its own rules, and it can block hooks that it does not manage.
+
 **Read**
 
 | What | By | Contains |
@@ -451,6 +459,15 @@ and so on for other builds).
 3. Delete `<VS Code user folder>/globalStorage/ivanbbaev.copilot-meter/` if it is still there (see
    [Privacy](#privacy)).
 
+## Compatibility
+
+- **Copilot CLI.** Its session store has no published format. This version was tested with schema version 11.
+  Copilot Meter looks at the tables and columns, not at the number: a newer store is read as long as they are
+  there, a missing optional column only empties the breakdowns that use it, and when the cost itself cannot be read you
+  are told (see `hardStopFailClosed` for the hard stops). `copilot-meter doctor` shows the version of your store.
+- **Settings.** A setting that is renamed takes over your value. A setting that is going to be removed is marked as
+  deprecated, in the settings editor and in the [changelog](CHANGELOG.md), at least one minor version before.
+
 ## Contributing and security
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source, tests and releases, and
@@ -459,7 +476,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source, tests and relea
 
 ## Support
 
-Copilot Spend Guard is free and built in my own time. If it saves you money, a tip keeps it going:
+Copilot Meter is free and built in my own time. If it saves you money, a tip keeps it going:
 
 - **[GitHub Sponsors](https://github.com/sponsors/IvanBBaev)**: one-off or recurring, no platform fee (preferred).
 - **[Ko-fi](https://ko-fi.com/ivanbbaev)**: quick one-off support, also accepts PayPal.
@@ -469,7 +486,7 @@ Copilot Spend Guard is free and built in my own time. If it saves you money, a t
 
 Copyright (C) 2026 Ivan Baev.
 
-Copilot Spend Guard is free software: you can redistribute it and/or modify it under the terms of
+Copilot Meter is free software: you can redistribute it and/or modify it under the terms of
 the GNU General Public License, version 3 only (GPL-3.0-only), as published by the Free Software
 Foundation. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
 even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See

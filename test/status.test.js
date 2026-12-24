@@ -238,11 +238,11 @@ test('noStoreItem and failedItem: empty and error states of the item (UX-12, EXT
   assert.match(empty.label, /no Copilot CLI data yet/);
 
   const first = s.failedItem(null, 'Busy.', NOW);
-  assert.equal(first.text, '$(warning) Spend Guard');
+  assert.equal(first.text, '$(warning) Copilot Meter');
   assert.match(first.tooltip, /Could not read the usage data.*Busy\\\./);
   assert.match(first.tooltip, /command:copilotMeter\.showLog/);
 
-  const good = { text: '$9.50', tooltip: 'TABLE', label: 'Copilot Spend Guard: $9.50 this month.', background: 'statusBarItem.warningBackground', at: NOW - 60000 };
+  const good = { text: '$9.50', tooltip: 'TABLE', label: 'Copilot Meter: $9.50 this month.', background: 'statusBarItem.warningBackground', at: NOW - 60000 };
   const kept = s.failedItem(good, 'Busy.', NOW);
   assert.equal(kept.text, '$9.50 $(warning)', 'the last good amount stays');
   assert.equal(kept.background, good.background);

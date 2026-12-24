@@ -65,8 +65,8 @@ test('SEC-10: no prompt text or session summary unless asked for', () => {
 });
 
 test('6.5: the Markdown report has a summary, budget and breakdown tables', () => {
-  const md = ex.markdownReport(details, { title: 'Copilot Spend Guard: monthly report', label: 'This billing month', range, cfg, includePrompts: false, now: NOW, budget: { budgetCredits: 1900, usedPct: 26.3, forecastCredits: 700, overCredits: 0 } });
-  assert.match(md, /^# Copilot Spend Guard: monthly report\n/);
+  const md = ex.markdownReport(details, { title: 'Copilot Meter: monthly report', label: 'This billing month', range, cfg, includePrompts: false, now: NOW, budget: { budgetCredits: 1900, usedPct: 26.3, forecastCredits: 700, overCredits: 0 } });
+  assert.match(md, /^# Copilot Meter: monthly report\n/);
   assert.match(md, /This billing month: 2026\\-12\\-01 to 2026\\-12\\-22/);
   assert.match(md, /\| Cost \| \$5\.00 \|/);
   assert.match(md, /\| Budget used \| 26% \|/);

@@ -419,7 +419,7 @@ test('extension wiring', async (t) => {
     for (const kind of ['session-end', 'hard-stop']) fs.writeFileSync(path.join(paths.state, `vscode-notice-${kind}.json`), JSON.stringify({ at, kind, text: `T ${kind}` }));
     await commands['copilotMeter.refresh']();
     await commands['copilotMeter.refresh']();
-    assert.deepEqual(shown.filter((s) => / T /.test(s)).sort(), ['info Copilot Spend Guard: T session-end', 'warn Copilot Spend Guard: T hard-stop']);
+    assert.deepEqual(shown.filter((s) => / T /.test(s)).sort(), ['info Copilot Meter: T session-end', 'warn Copilot Meter: T hard-stop']);
     Object.assign(vscode.window, { showInformationMessage, showWarningMessage });
     await setSettings({ hookSystemAlerts: true });
     assert.match(fs.readFileSync(paths.config, 'utf8'), /^TOKEN_ALERT_SYSTEM_ALERTS=1$/m);
@@ -647,7 +647,7 @@ test('extension wiring', async (t) => {
     assert.deepEqual(await answered(id), { id, answer: 'allow' });
     assert.equal(asked.length, 1);
     const [title, options, ...buttons] = asked[0];
-    assert.deepEqual([title, options.modal], ['Copilot Spend Guard: hard stop', true]);
+    assert.deepEqual([title, options.modal], ['Copilot Meter: hard stop', true]);
     assert.match(options.detail, /^Daily limit reached\n\nNo answer by .+ stops Copilot\.$/);
     assert.deepEqual(buttons, [{ title: 'Stop' }, { title: 'Allow $20 more' }], 'Stop is the default button, so Enter does not continue');
     assert.ok(Date.now() / 1000 - Number(fs.readFileSync(path.join(paths.state, 'vscode-alive'), 'utf8')) < 30);

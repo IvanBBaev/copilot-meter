@@ -26,7 +26,7 @@ const { cycleKey, localDay, stateId, ID_RE } = require('./hook-state');
 const { billingCycle } = require('./usage');
 
 /** The name every message is signed with. */
-const PRODUCT = 'Copilot Spend Guard';
+const PRODUCT = 'Copilot Meter';
 
 /** Percent of the monthly budget. Few on purpose: an alert that comes often is not read. */
 const MONTH_STEPS = [75, 100];

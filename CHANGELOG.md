@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Copilot Spend Guard are listed here. The format follows
+All notable changes to Copilot Meter are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/). Versions 0.1.0 to 0.3.0 were never tagged; their
 dates are those of the first commit.
@@ -8,12 +8,14 @@ dates are those of the first commit.
 ## [Unreleased]
 
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
-Copilot CLI hook**. The hook is now version 10, and most changes to alerts and hard stops need it.
+Copilot CLI hook**. The hook is now version 11, and most changes to alerts and hard stops need it.
+
+The extension is now called **Copilot Meter** everywhere; until 0.5.0 its display name was Copilot Spend Guard. Your settings stay.
 
 ### Platforms and requirements
 
-- The extension, the hook and the command line now support Windows and Linux as well as macOS. So far
-  they have been run only on macOS. One `.vsix` covers every platform.
+- The extension, the hook and the command line now support Windows and Linux as well as macOS. The
+  automated tests run on all three; by hand they have been used only on macOS. One `.vsix` covers every platform.
 - Requires VS Code 1.101 or later. The command line needs Node.js 22.13 or later (on the 23 line, 23.4
   or later).
 - `sqlite3` and `jq` are no longer needed. Only the bash version of the hook uses `/usr/bin/sqlite3`.

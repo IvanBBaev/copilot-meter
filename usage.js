@@ -181,7 +181,7 @@ function schemaVersion(conn) {
 function checkSchema(conn, dbPath = '') {
   const missing = missingSchema(conn, STORE_SCHEMA);
   if (missing.length) {
-    throw new Error(`The Copilot CLI session store${dbPath ? ` (${dbPath})` : ''} has schema version ${schemaVersion(conn)}, which this version of Copilot Spend Guard cannot read: missing ${missing.join(', ')}.`);
+    throw new Error(`The Copilot CLI session store${dbPath ? ` (${dbPath})` : ''} has schema version ${schemaVersion(conn)}, which this version of Copilot Meter cannot read: missing ${missing.join(', ')}.`);
   }
 }
 

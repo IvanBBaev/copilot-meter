@@ -35,7 +35,7 @@ jobs:
   test:
     # The extension, the CLI and the hook support macOS, Windows and Linux: test on all three.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -55,7 +55,7 @@ jobs:
         run: npm run check
 
       - name: Test
-        run: npm test
+        run: npm run test:ci
 
   build:
     # One universal VSIX, built on Linux. This job holds no secret and no

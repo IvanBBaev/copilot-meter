@@ -302,12 +302,12 @@ function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = ()
       list = await analytics.listSessions(cfg.dbPath, { historyPath: getHistoryPath(), limit: 20 });
     } catch (err) {
       logError('Could not list sessions', err);
-      vscode.window.showErrorMessage(`Copilot Spend Guard: could not list sessions: ${message(err)}`);
+      vscode.window.showErrorMessage(`Copilot Meter: could not list sessions: ${message(err)}`);
       return '';
     }
     const items = sessionPickItems(list, cfg, vscode.QuickPickItemKind ? vscode.QuickPickItemKind.Separator : -1);
     if (!items.some((i) => i.sessionId)) {
-      vscode.window.showInformationMessage('Copilot Spend Guard: no Copilot CLI session with usage yet.');
+      vscode.window.showInformationMessage('Copilot Meter: no Copilot CLI session with usage yet.');
       return '';
     }
     const choice = await vscode.window.showQuickPick(/** @type {any[]} */ (items), { placeHolder: 'Copilot CLI session to analyse', matchOnDescription: true, matchOnDetail: true });
@@ -349,7 +349,7 @@ function createSessionCommand({ vscode, getConfig, getHistoryPath, logError = ()
   async function showSession(arg) {
     const cfg = getConfig();
     if (!fs.existsSync(cfg.dbPath)) {
-      vscode.window.showInformationMessage('Copilot Spend Guard: there is no Copilot CLI session store yet.');
+      vscode.window.showInformationMessage('Copilot Meter: there is no Copilot CLI session store yet.');
       return;
     }
     const raw = typeof arg === 'string' ? arg

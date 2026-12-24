@@ -1,6 +1,6 @@
 {
   "name": "copilot-meter",
-  "displayName": "Copilot Spend Guard",
+  "displayName": "Copilot Meter",
   "description": "See what GitHub Copilot CLI costs you in dollars, next to the Copilot icon, with budget alerts, opt-in hard stops and a full usage breakdown. Not affiliated with GitHub or Microsoft.",
   "version": "0.5.1",
   "publisher": "ivanbbaev",
@@ -155,7 +155,7 @@
       }
     ],
     "configuration": {
-      "title": "Copilot Spend Guard",
+      "title": "Copilot Meter",
       "properties": {
         "copilotMeter.includedCredits": {
           "type": "number",
@@ -514,28 +514,28 @@
     },
     "icons": {
       "spend-guard-dollar": {
-        "description": "Copilot Spend Guard: budget lamp",
+        "description": "Copilot Meter: budget lamp",
         "default": {
           "fontPath": "./images/icons.woff",
           "fontCharacter": "\\E001"
         }
       },
       "spend-guard-warning": {
-        "description": "Copilot Spend Guard: expensive settings lamp",
+        "description": "Copilot Meter: expensive settings lamp",
         "default": {
           "fontPath": "./images/icons.woff",
           "fontCharacter": "\\E002"
         }
       },
       "spend-guard-stop": {
-        "description": "Copilot Spend Guard: hard stop lamp",
+        "description": "Copilot Meter: hard stop lamp",
         "default": {
           "fontPath": "./images/icons.woff",
           "fontCharacter": "\\E003"
         }
       },
       "spend-guard-clock": {
-        "description": "Copilot Spend Guard: live session lamp",
+        "description": "Copilot Meter: live session lamp",
         "default": {
           "fontPath": "./images/icons.woff",
           "fontCharacter": "\\E004"

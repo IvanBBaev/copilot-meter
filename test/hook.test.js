@@ -833,7 +833,7 @@ test('system alerts off: an "ask off" hard stop still denies and leaves one noti
   const payload = { sessionId: SESSION, toolName: 'bash', toolArgs: { command: 'SECRET-PROMPT' }, prompt: 'SECRET-PROMPT' };
   assert.equal(decision(h.run('preToolUse', payload).stdout)?.permissionDecision, 'deny');
   const n = readNotice(h, 'hard-stop');
-  assert.equal(n.text, 'Copilot Spend Guard: hard stop. This session has used 500 AI credits ($5.00). Limit: 100 ($1.00). Session $5.00 · today $5.00 · month $5.00.');
+  assert.equal(n.text, 'Copilot Meter: hard stop. This session has used 500 AI credits ($5.00). Limit: 100 ($1.00). Session $5.00 · today $5.00 · month $5.00.');
   fs.rmSync(path.join(h.state, 'vscode-notice-hard-stop.json'));
   h.expireCache();
   assert.equal(decision(h.run('preToolUse', payload).stdout)?.permissionDecision, 'deny');
@@ -850,7 +850,7 @@ test('system alerts off: unreadable usage leaves a notice at most once an hour, 
     const r = h.run('preToolUse', { sessionId: SESSION });
     assert.equal(r.status, 0);
     assert.equal(decision(r.stdout)?.permissionDecision, failClosed ? 'deny' : undefined);
-    assert.match(readNotice(h, 'not-enforced').text, failClosed ? /^Copilot Spend Guard cannot read usage\. Hard stops block every tool call/ : /^Copilot Spend Guard cannot read usage\. Hard stops are not enforced\. usage query failed/);
+    assert.match(readNotice(h, 'not-enforced').text, failClosed ? /^Copilot Meter cannot read usage\. Hard stops block every tool call/ : /^Copilot Meter cannot read usage\. Hard stops are not enforced\. usage query failed/);
     fs.rmSync(path.join(h.state, 'vscode-notice-not-enforced.json'));
     h.run('preToolUse', { sessionId: SESSION });
     assert.equal(readNotice(h, 'not-enforced'), null);
@@ -879,7 +879,7 @@ test('system alerts off: quotes, backslashes, control and non-ASCII characters i
     const r = require('child_process').spawnSync(file, args, { input: JSON.stringify({ sessionId: SESSION }), env, encoding: 'utf8' });
     assert.deepEqual([r.status, r.stdout], [0, '']);
     const n = readNotice({ ...h, stateFile: (f) => (fs.existsSync(path.join(dir, 'state', f)) ? fs.readFileSync(path.join(dir, 'state', f), 'utf8') : null) }, 'not-enforced');
-    assert.match(n.text, /^Copilot Spend Guard cannot read usage\. Hard stops are not enforced\. session store not readable: /);
+    assert.match(n.text, /^Copilot Meter cannot read usage\. Hard stops are not enforced\. session store not readable: /);
     if (name === names[0]) assert.ok(n.text.includes(name.replace('\t', ' ')) || n.text.endsWith('...'), n.text);
   }
 });
@@ -1260,7 +1260,7 @@ test('chat: the day and month limits deny in the form each host reads', (impl) =
     h.addUsage(SESSION, 80);
     h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, [`HARD_STOP_${scope}`]: 100, CHAT_DAY: 30, CHAT_MONTH: 30, CHAT_DATE: ymd(dayAt(0)) });
     const r = h.run('preToolUse', chatTool());
-    assert.match(chatReads(r), /^deny: Copilot Spend Guard hard stop: .* usage is 110 AI credits \(\$1\.10\)\. Limit: 100/);
+    assert.match(chatReads(r), /^deny: Copilot Meter hard stop: .* usage is 110 AI credits \(\$1\.10\)\. Limit: 100/);
     const o = JSON.parse(r.stdout);
     assert.deepEqual(o.hookSpecificOutput, { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: o.permissionDecisionReason });
     assert.equal(o.permissionDecision, 'deny');
@@ -1954,7 +1954,7 @@ const blocked = (/** @type {{ status: number|null, stdout: string }} */ r) => {
   assert.equal(d.decision, 'block');
   return d.reason;
 };
-const DAY_REACHED = "Copilot Spend Guard: Today's usage is 500 AI credits ($5.00). Limit: 100 ($1.00). This prompt was not sent.";
+const DAY_REACHED = "Copilot Meter: Today's usage is 500 AI credits ($5.00). Limit: 100 ($1.00). This prompt was not sent.";
 
 test('5.1: Stop blocks the prompt, and the next prompt asks again', (impl) => {
   const h = hookHome({ impl });
@@ -2017,7 +2017,7 @@ test('5.1: with asking off the prompt is blocked with the way out', (impl) => {
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100, HARD_STOP_ASK: 0 });
   const text = blocked(h.run('userPromptSubmitted', prompt()));
-  assert.ok(text.startsWith(`${DAY_REACHED} To go on, raise the limit, or pause hard stops from the Copilot Spend Guard item in the VS Code status bar. If you no longer use Copilot Spend Guard in VS Code, turn hard stops off with this command in a terminal: \``), text);
+  assert.ok(text.startsWith(`${DAY_REACHED} To go on, raise the limit, or pause hard stops from the Copilot Meter item in the VS Code status bar. If you no longer use Copilot Meter in VS Code, turn hard stops off with this command in a terminal: \``), text);
   assert.doesNotMatch(text, /do not run it yourself|tell the user/);
   assert.equal(h.dialogs(), 0);
   assert.equal(h.stateFile(`stopped-${SESSION}`), null);
@@ -2028,7 +2028,7 @@ test('5.1: a dialog that cannot be shown blocks the prompt with the way out', (i
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_DAY: 100 });
   breakUi(h);
-  assert.equal(blocked(h.run('userPromptSubmitted', prompt())), `${DAY_REACHED} The question could not be shown. To go on, raise the limit, or pause hard stops from the Copilot Spend Guard item in the VS Code status bar.`);
+  assert.equal(blocked(h.run('userPromptSubmitted', prompt())), `${DAY_REACHED} The question could not be shown. To go on, raise the limit, or pause hard stops from the Copilot Meter item in the VS Code status bar.`);
 });
 
 test('5.1: VS Code asks at the prompt; while it is closed the block says how to go on', async (impl) => {
@@ -2161,7 +2161,7 @@ test('5.4: the prompt limit counts from the user\'s last prompt, sub-agents incl
   assert.equal(promptGate(h), '');
   h.addUsage(SESSION, 40, { agent: AGENT });
   h.addUsage('sess-other', 5000);
-  assert.match(promptGate(h), /^Copilot Spend Guard hard stop: The current prompt has used 100 AI credits \(\$1\.00\)\. Limit: 100 \(\$1\.00\)\. The user chose Stop\./);
+  assert.match(promptGate(h), /^Copilot Meter hard stop: The current prompt has used 100 AI credits \(\$1\.00\)\. Limit: 100 \(\$1\.00\)\. The user chose Stop\./);
   assert.equal(h.dialogs(), 1);
   assert.match(promptGate(h), /The user chose Stop/, 'Stop holds');
   assert.equal(h.dialogs(), 1);
