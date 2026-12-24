@@ -8,7 +8,7 @@ dates are those of the first commit.
 ## [Unreleased]
 
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
-Copilot CLI hook**. The hook is now version 9, and most changes to alerts and hard stops need it.
+Copilot CLI hook**. The hook is now version 10, and most changes to alerts and hard stops need it.
 
 ### Platforms and requirements
 
@@ -58,6 +58,9 @@ Copilot CLI hook**. The hook is now version 9, and most changes to alerts and ha
 - A new `billingCycleStartDay` starts a new cycle for warnings and lifts. After the update a budget level that
   was already announced can be announced once more, and a lifted monthly limit is asked about again.
 - Tool calls of sub-agents, nested ones included, count toward the session that started them.
+- A usage database without the columns for the reasoning effort or the sub-agent no longer stops every call: only
+  the max-effort limit is off, and the log says so once per session.
+- A usage database that was replaced by a new one is counted from the start.
 - The daily and monthly limits also count Copilot CLI sessions that exist only as logs.
 - With several VS Code windows, the dialog moves to another window when the one showing it is closed. It can
   stay visible in a second window after it was answered; the first answer counts.

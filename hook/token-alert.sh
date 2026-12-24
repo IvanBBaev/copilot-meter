@@ -50,7 +50,7 @@
 
 set -u
 
-HOOK_VERSION=9
+HOOK_VERSION=10
 
 SELF_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SELF_DIR" = "${BASH_SOURCE[0]}" ] && SELF_DIR=.
@@ -758,6 +758,11 @@ no_store=0
 # Ids only ever hold [A-Za-z0-9-] (validated above); every other value is a number built here.
 shift_days=$(( CYCLE_DAY - 1 ))
 errf="$STATE_DIR/.sqlite-err.$$"
+# The limits in credits do without these two columns; read_usage replaces one the store lacks. The effort
+# is that of one agent's calls, so it needs both. As '' an agent id is neither a sub-agent's nor, like
+# NULL, the main agent's.
+agent_col=agent_id
+effort_col=reasoning_effort
 run_usage_query() {
   local lookup=0 sql
   if [ -n "$raw_id" ] && [ -z "$agent_id" ]; then lookup=1; fi
@@ -774,12 +779,12 @@ run_usage_query() {
         WHEN '$agent_id' <> '' THEN '$session_id'
         WHEN EXISTS (SELECT 1 FROM assistant_usage_events WHERE session_id = '$raw_id') THEN '$raw_id'
         WHEN $lookup = 1 THEN COALESCE((SELECT session_id FROM assistant_usage_events
-                                        WHERE id > (SELECT id FROM mx) - $AGENT_LOOKUP_ROWS AND agent_id = '$raw_id'
+                                        WHERE id > (SELECT id FROM mx) - $AGENT_LOOKUP_ROWS AND $agent_col = '$raw_id'
                                         ORDER BY id DESC LIMIT 1), '$raw_id')
         ELSE '$raw_id' END AS id
     ),
     a AS (SELECT CASE WHEN '$agent_id' <> '' THEN '$agent_id' WHEN s.id <> '$raw_id' THEN '$raw_id' ELSE '' END AS id FROM s),
-    own AS (SELECT id, agent_id, total_nano_aiu, reasoning_effort, COALESCE(julianday(created_at), 0) AS t
+    own AS (SELECT id, $agent_col AS agent_id, total_nano_aiu, $effort_col AS reasoning_effort, COALESCE(julianday(created_at), 0) AS t
             FROM assistant_usage_events WHERE session_id = (SELECT id FROM s))
     SELECT
       printf('%.9f', COALESCE(SUM(e.nano), 0) / 1e9),
@@ -810,9 +815,17 @@ run_usage_query() {
 }
 read_usage() {
   local out err=""
-  out="$(run_usage_query)"
-  [ -s "$errf" ] && err="$(head -c 300 "$errf" | tr '\n' ' ')"
-  rm -f "$errf"
+  while :; do
+    out="$(run_usage_query)"
+    err=""
+    [ -s "$errf" ] && err="$(head -c 300 "$errf" | tr '\n' ' ')"
+    rm -f "$errf"
+    case "$err" in
+      *"no such column: agent_id"*) [ "$agent_col" = agent_id ] || break; agent_col="''"; effort_col=NULL ;;
+      *"no such column: reasoning_effort"*) [ "$effort_col" = reasoning_effort ] || break; effort_col=NULL ;;
+      *) break ;;
+    esac
+  done
   month_cr="" day_cr="" sess_cr="" sess_calls="" day_calls="" effort="" resolved="" cycle_key="" today="" dom="" dim="" paused_at="" max_id="" chat_real=""
   read -r month_cr day_cr sess_cr sess_calls day_calls effort resolved cycle_key today dom dim paused_at max_id chat_real <<< "$out"
   num_re='^[0-9]+(\.[0-9]+)?$'
@@ -849,13 +862,15 @@ if [ -n "$agent_id" ]; then
     fi
     rows=""; n=0
     for a in $agents; do n=$(( n + 1 )); rows="$rows${rows:+, }($n, '$a')"; done
-    found="$("$SQLITE" -safe -readonly -batch -noheader -cmd '.timeout 2000' "$DB" "
+    # Again without the sessions table, for a store that has none.
+    for in_sessions in "OR EXISTS (SELECT 1 FROM sessions WHERE id = c.id)" ""; do
+      found="$("$SQLITE" -safe -readonly -batch -noheader -cmd '.timeout 2000' "$DB" "
       WITH c(n, id) AS (VALUES $sessions), g(n, id) AS (VALUES $rows)
       SELECT COALESCE(
-        (SELECT id FROM c WHERE EXISTS (SELECT 1 FROM assistant_usage_events WHERE session_id = c.id)
-                             OR EXISTS (SELECT 1 FROM sessions WHERE id = c.id) ORDER BY n LIMIT 1),
-        (SELECT e.session_id FROM assistant_usage_events e JOIN g ON g.id = e.agent_id
-         WHERE e.id > $max_id - $AGENT_LOOKUP_ROWS AND e.session_id <> '$raw_id' ORDER BY g.n, e.id DESC LIMIT 1), '');" 2>/dev/null)"
+        (SELECT id FROM c WHERE EXISTS (SELECT 1 FROM assistant_usage_events WHERE session_id = c.id) $in_sessions ORDER BY n LIMIT 1),
+        (SELECT e.session_id FROM assistant_usage_events e JOIN g ON g.id = $agent_col
+         WHERE e.id > $max_id - $AGENT_LOOKUP_ROWS AND e.session_id <> '$raw_id' ORDER BY g.n, e.id DESC LIMIT 1), '');" 2>/dev/null)" && break
+    done
     [[ "$found" =~ $ID_RE ]] || found=""
     if [ -n "$found" ] && [ "$found" != "$session_id" ]; then
       session_id="$found"
@@ -916,6 +931,23 @@ case "$EVENT" in
   *) write_state "$STATE_DIR/last-ok" "$now" ;;
 esac
 
+# Once per session: what is off because the store has no such columns.
+if [ "$effort_col" = NULL ] && [ "$chat" = 0 ]; then
+  session_file_key
+  marker="$STATE_DIR/unknown-columns-$state_key"
+  case "$EVENT" in report|popup) ;; *)
+    if [ ! -e "$marker" ]; then
+      : > "$marker"
+      missing="$("$SQLITE" -safe -readonly -batch -noheader -cmd '.timeout 2000' "$DB" "
+        SELECT group_concat(c, ' and ') FROM (SELECT 'agent_id' AS c UNION ALL SELECT 'reasoning_effort')
+        WHERE c NOT IN (SELECT lower(name) FROM pragma_table_info('assistant_usage_events'));" 2>/dev/null)"
+      more=""
+      [ "$agent_col" = agent_id ] || more=", and the calls of a sub-agent do not tell its session"
+      log "session ${session_id:-(no id)}: the store lacks $missing: the max-effort limit is off$more"
+    fi ;;
+  esac
+fi
+
 # So is a prompt of an id the store knows as a sub-agent's.
 [ "$EVENT" = userPromptSubmitted ] && [ -n "$agent_id" ] && exit 0
 
@@ -959,7 +991,7 @@ if [ "$EVENT" = preToolUse ] || [ "$EVENT" = userPromptSubmitted ]; then
       # In a store without the column, initiator is that of the outer query: no row matches.
       prompt_start="$(prompt_query "
         SELECT COALESCE((SELECT strftime('%Y-%m-%dT%H:%M:%fZ', created_at) FROM assistant_usage_events
-          WHERE session_id = '$session_id' AND id <= $max_id AND agent_id IS NULL AND initiator = 'user' AND julianday(created_at) <= julianday('now')
+          WHERE session_id = '$session_id' AND id <= $max_id AND $agent_col IS NULL AND initiator = 'user' AND julianday(created_at) <= julianday('now')
           ORDER BY julianday(created_at) DESC LIMIT 1), '-') FROM (SELECT '' AS initiator);")" || usage_failed "usage query failed: $prompt_start"
       if [[ "$prompt_start" =~ $prompt_time_re ]]; then write_state "$STATE_DIR/prompt-$key" "$prompt_start"
       else

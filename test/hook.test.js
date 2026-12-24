@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { localDay } = require('../hook-state');
-const { hookHome, decision, eventually, waitFor, assertScratch, BASH_OK } = require('./hook-helpers');
+const { hookHome, decision, eventually, waitFor, assertScratch, BASH_OK, DatabaseSync } = require('./hook-helpers');
 
 /** The bash hook runs on macOS and Linux with /usr/bin/sqlite3. */
 const IMPLS = /** @type {const} */ (['bash', 'node']);
@@ -2256,4 +2256,93 @@ test('5.4: a chat is not measured against the prompt limit, and sessionEnd drops
   promptGate(h, { STUB_ANSWER: ALLOW });
   h.run('sessionEnd', { sessionId: SESSION });
   for (const f of ['prompt', 'over-prompt', 'allow-prompt']) assert.equal(h.stateFile(`${f}-${SESSION}`), null, f);
+});
+
+const sql = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string} */ text) => {
+  const c = new DatabaseSync(h.db);
+  c.exec(text);
+  c.close();
+};
+const dropColumns = (/** @type {ReturnType<typeof hookHome>} */ h, /** @type {string[]} */ ...names) => names.forEach((n) => sql(h, `ALTER TABLE assistant_usage_events DROP COLUMN ${n}`));
+const LACKS = /the store lacks/g;
+
+test('a store without reasoning_effort: only the max-effort limit is off, and that is logged once per session', (impl) => {
+  const h = hookHome({ impl });
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_MAX_EFFORT: 1 });
+  h.addUsage(SESSION, 60, { effort: 'max' });
+  assert.match(promptGate(h), /reasoning effort max/);
+  h.run('userPromptSubmitted', prompt('/model'));
+  dropColumns(h, 'reasoning_effort');
+  assert.equal(promptGate(h), '', 'also when the effort was read before');
+  sql(h, `INSERT INTO assistant_usage_events (session_id, agent_id, total_nano_aiu) VALUES ('${SESSION}', '${AGENT}', 50000000000)`);
+  assert.match(promptGate(h), /This session has used 110 AI credits/);
+  // The sub-agent is still found by its calls.
+  assert.match(promptGate(h, { STUB_ANSWER: STOP }, AGENT), /This session has used 110 AI credits/);
+  assert.match(h.log(), new RegExp(`session ${SESSION}: the store lacks reasoning_effort: the max-effort limit is off$`, 'm'));
+  assert.equal((h.log().match(LACKS) || []).length, 1);
+  assert.equal(h.stateFile('last-error'), null);
+  assert.match(h.run('report').stdout, /^Today: +110 credits/m);
+});
+
+test('a store without agent_id: the spending limits hold, for mapped sub-agents too', (impl) => {
+  const h = promptHome(impl, { HARD_STOP_SESSION: 1000, HARD_STOP_MAX_EFFORT: 1 });
+  h.addUsage(SESSION, 150, { effort: 'max', initiator: 'user' });
+  dropColumns(h, 'agent_id');
+  assert.equal(promptGate(h), '', 'whose call was on max effort, and which one the user started, is not known');
+  h.run('subagentStart', { sessionId: SESSION, agentId: AGENT });
+  assert.equal(promptGate(h, { STUB_ANSWER: STOP }, AGENT), '');
+  h.run('userPromptSubmitted', prompt());
+  sql(h, `INSERT INTO assistant_usage_events (session_id, total_nano_aiu, created_at) VALUES ('${SESSION}', 101000000000, '${new Date().toISOString()}')`);
+  assert.match(promptGate(h), /The current prompt has used 101 AI credits/);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 200 });
+  assert.match(promptGate(h, { STUB_ANSWER: STOP }, AGENT), /This session has used 251 AI credits/);
+  assert.match(h.log(), new RegExp(`session ${SESSION}: the store lacks agent_id: the max-effort limit is off, and the calls of a sub-agent do not tell its session$`, 'm'));
+  assert.equal((h.log().match(LACKS) || []).length, 1);
+  assert.equal(h.stateFile('last-error'), null);
+
+  // An unknown id cannot be looked up by its calls, and that is no failure either.
+  assert.equal(promptGate(h, { STUB_ANSWER: STOP }, 'agent-unmapped-9'), '');
+  assert.equal(h.stateFile('last-error'), null);
+});
+
+test('a store without its sessions table: a sub-agent is still measured against its parent', (impl) => {
+  const h = hookHome({ impl });
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100 });
+  h.addUsage(SESSION, 150);
+  sql(h, 'DROP TABLE sessions');
+  dropColumns(h, 'agent_id', 'reasoning_effort');
+  fs.mkdirSync(h.state, { recursive: true });
+  fs.writeFileSync(path.join(h.state, `agent-${AGENT}`), 'sess-wrong\n'); // of an earlier version
+  h.expireCache();
+  assert.match(reasonOf(h.run('preToolUse', { sessionId: AGENT, agentId: AGENT, parentAgentId: SESSION }, { STUB_ANSWER: STOP })), /This session has used 150 AI credits/);
+  assert.match(h.log(), /the store lacks agent_id and reasoning_effort: /);
+});
+
+test('a store without the cost, the time, the session or the id of a call cannot be read', (impl) => {
+  for (const name of ['total_nano_aiu', 'created_at', 'session_id', 'id']) {
+    const h = hookHome({ impl });
+    h.config({ HARD_STOP: 1, HARD_STOP_DAY: 1000 });
+    h.addUsage(SESSION, 5);
+    sql(h, `DROP INDEX idx_assistant_usage_events_session; ALTER TABLE assistant_usage_events RENAME COLUMN ${name} TO other`);
+    assert.match(reasonOf(h.run('preToolUse', { sessionId: SESSION })), /cannot read Copilot usage/, name);
+    assert.match(h.log(), /usage query failed: /, name);
+  }
+});
+
+test('a store replaced by a longer one is counted from the start', (impl) => {
+  const h = hookHome({ impl });
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 150 });
+  for (let i = 0; i < 3; i++) h.addUsage(SESSION, 10, { effort: 'max' });
+  assert.equal(promptGate(h), '');
+  // The new store has passed the last id the hook remembers.
+  sql(h, "DELETE FROM assistant_usage_events; DELETE FROM sqlite_sequence WHERE name = 'assistant_usage_events'");
+  for (let i = 0; i < 4; i++) h.addUsage(SESSION, 40, { at: new Date(Date.now() - 5000 + i).toISOString() });
+  const report = () => h.run('report').stdout;
+  assert.match(report(), /^Today: +160 credits .* 4 calls$/m);
+  assert.match(report(), /^Session|^Month: +160 /m);
+  assert.match(promptGate(h), /This session has used 160 AI credits/);
+  // And one that has exactly as many calls.
+  sql(h, "DELETE FROM assistant_usage_events; DELETE FROM sqlite_sequence WHERE name = 'assistant_usage_events'");
+  for (let i = 0; i < 4; i++) h.addUsage(SESSION, 50, { at: new Date(Date.now() - 3000 + i).toISOString() });
+  assert.match(report(), /^Today: +200 credits/m);
 });

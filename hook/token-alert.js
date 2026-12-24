@@ -57,7 +57,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = 9;
+const HOOK_VERSION = 10;
 
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const NUM_RE = /^[0-9]{1,15}(\.[0-9]{1,9})?$/;
@@ -734,6 +734,20 @@ class Store {
     this.db.exec('PRAGMA busy_timeout = 2000; PRAGMA trusted_schema = OFF');
     /** @type {Map<string, any>} */
     this.stmts = new Map();
+    /** @type {string[]} */
+    this.missing = [];
+    this.agentCol = 'agent_id';
+    this.effortCol = 'reasoning_effort';
+  }
+  /**
+   * The limits in credits do without these two columns. The effort is that of one agent's calls, so it
+   * needs both. As '' an agent id is neither a sub-agent's nor, like NULL, the main agent's.
+   */
+  findColumns() {
+    const columns = this.q("SELECT name FROM pragma_table_info('assistant_usage_events')").all().map((/** @type {any} */ r) => String(r.name).toLowerCase());
+    this.missing = ['agent_id', 'reasoning_effort'].filter((c) => !columns.includes(c));
+    if (this.missing.includes('agent_id')) this.agentCol = "''";
+    if (this.missing.length) this.effortCol = 'NULL';
   }
   /** @param {string} sql */
   q(sql) {
@@ -759,9 +773,14 @@ class Store {
   julianNow() {
     return (Date.now() + 210866760000000) / 86400000;
   }
-  /** Whether a cache still counts every call up to `now` and none after it. @param {any} c @param {number} now @param {number} maxId */
+  /** What tells a call from the one with the same id in a store that replaced this one. @param {number} id */
+  mark(id) {
+    const r = this.q('SELECT session_id AS s, created_at AS t FROM assistant_usage_events WHERE id = ?').get(id);
+    return r ? `${r.s} ${r.t}` : '';
+  }
+  /** Whether a cache still counts every call of this store up to `now` and none after it. @param {any} c @param {number} now @param {number} maxId */
   current(c, now, maxId) {
-    return !!c && c.v === 2 && Number.isSafeInteger(c.lastId) && c.lastId <= maxId && c.at <= now && (c.next === null || c.next > now);
+    return !!c && c.v === 2 && Number.isSafeInteger(c.lastId) && c.lastId <= maxId && c.at <= now && (c.next === null || c.next > now) && c.last === this.mark(c.lastId);
   }
 
   /**
@@ -786,7 +805,7 @@ class Store {
     ).get({ m: p.monthStart, d: p.dayStart, now, last: valid ? c.lastId : -1, max: maxId });
     const old = valid ? c : { month: 0, day: 0, dayCalls: 0, next: null };
     const t = {
-      v: 2, monthStart: p.monthStart, dayStart: p.dayStart, lastId: maxId, at: now, next: earliest(old.next, r.next),
+      v: 2, monthStart: p.monthStart, dayStart: p.dayStart, lastId: maxId, last: this.mark(maxId), at: now, next: earliest(old.next, r.next),
       month: old.month + r.month, day: old.day + r.day, dayCalls: old.dayCalls + Number(r.dayCalls),
     };
     writeAtomic(file, JSON.stringify(t));
@@ -823,7 +842,7 @@ class Store {
   }
   /** Session of a sub-agent id, from its own recent calls. @param {string} id @param {number} maxId */
   sessionOfAgent(id, maxId) {
-    const r = this.q('SELECT session_id AS s FROM assistant_usage_events WHERE id > ? AND agent_id = ? ORDER BY id DESC LIMIT 1').get(maxId - AGENT_LOOKUP_ROWS, id);
+    const r = this.q(`SELECT session_id AS s FROM assistant_usage_events WHERE id > ? AND ${this.agentCol} = ? ORDER BY id DESC LIMIT 1`).get(maxId - AGENT_LOOKUP_ROWS, id);
     return r && typeof r.s === 'string' ? r.s : '';
   }
 
@@ -844,10 +863,10 @@ class Store {
         `SELECT TOTAL(CASE WHEN t <= :now THEN n END) AS n, COUNT(CASE WHEN t <= :now THEN 1 END) AS k, MIN(CASE WHEN t > :now THEN t END) AS next
          FROM (SELECT total_nano_aiu AS n, ${T} AS t FROM assistant_usage_events WHERE session_id = :sid AND id <= :max)`,
       ).get({ now, sid, max: maxId });
-      c = { v: 2, lastId: maxId, at: now, next: r.next, credits: r.n, calls: Number(r.k), efforts: {} };
+      c = { v: 2, lastId: maxId, last: this.mark(maxId), at: now, next: r.next, credits: r.n, calls: Number(r.k), efforts: {} };
       dirty = true;
     } else if (c.lastId < maxId) {
-      const rows = this.q(`SELECT agent_id AS a, total_nano_aiu AS n, reasoning_effort AS e, ${T} AS t FROM assistant_usage_events WHERE session_id = ? AND id > ? AND id <= ? ORDER BY id`).all(sid, c.lastId, maxId);
+      const rows = this.q(`SELECT ${this.agentCol} AS a, total_nano_aiu AS n, ${this.effortCol} AS e, ${T} AS t FROM assistant_usage_events WHERE session_id = ? AND id > ? AND id <= ? ORDER BY id`).all(sid, c.lastId, maxId);
       for (const row of rows) {
         if (row.t > now) {
           c.next = earliest(c.next, row.t);
@@ -862,12 +881,13 @@ class Store {
         c.efforts[key] = [row.t, typeof row.e === 'string' && row.e ? row.e : '-'];
       }
       c.lastId = maxId;
+      c.last = this.mark(maxId);
       c.at = now;
       dirty = true;
     }
     if (!Object.prototype.hasOwnProperty.call(c.efforts, agent)) {
       const r = this.q(
-        `SELECT reasoning_effort AS e, ${T} AS t FROM assistant_usage_events WHERE session_id = ? AND agent_id IS ? AND id <= ? AND ${T} <= ? ORDER BY t DESC, id DESC LIMIT 1`,
+        `SELECT ${this.effortCol} AS e, ${T} AS t FROM assistant_usage_events WHERE session_id = ? AND ${this.agentCol} IS ? AND id <= ? AND ${T} <= ? ORDER BY t DESC, id DESC LIMIT 1`,
       ).get(sid, agent === '' ? null : agent, c.lastId, now);
       c.efforts[agent] = r ? [r.t, typeof r.e === 'string' && r.e ? r.e : '-'] : [0, '-'];
       dirty = true;
@@ -875,7 +895,7 @@ class Store {
     const keys = Object.keys(c.efforts);
     for (let i = 0; i < keys.length - 200; i++) delete c.efforts[keys[i]];
     if (dirty) writeAtomic(file, JSON.stringify(c));
-    const effort = c.efforts[agent][1];
+    const effort = this.missing.length ? '-' : c.efforts[agent][1];
     return { credits: c.credits, calls: c.calls, effort: /^[a-z-]{1,16}$/.test(effort) ? effort : '-' };
   }
 
@@ -893,7 +913,7 @@ class Store {
       // In a store without the column, `initiator` is that of the outer query: no row matches.
       const r = this.q(
         `SELECT (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', created_at) FROM assistant_usage_events
-                 WHERE session_id = ? AND id <= ? AND agent_id IS NULL AND initiator = 'user' AND julianday(created_at) <= ?
+                 WHERE session_id = ? AND id <= ? AND ${this.agentCol} IS NULL AND initiator = 'user' AND julianday(created_at) <= ?
                  ORDER BY julianday(created_at) DESC LIMIT 1) AS s FROM (SELECT '' AS initiator)`,
       ).get(sid, maxId, now);
       start = String(r.s);
@@ -1309,6 +1329,7 @@ class Hook {
         this.usageFailed(`session store cannot be opened: ${err instanceof Error ? err.message : err}`);
         return null;
       }
+      store.findColumns();
       const maxId = store.maxId();
       const t = store.totals(maxId, p);
       if (this.agentId) this.confirmSession(store, maxId);
@@ -1327,6 +1348,7 @@ class Hook {
       if (this.sessionId && !unknown) sess = store.session(this.sessionId, this.agentId, maxId);
       // A session with stored calls is Copilot CLI's, whatever the payload looks like.
       if (sess.calls > 0) this.chat = false;
+      if (store.missing.length && !this.chat && this.event !== 'report' && this.event !== 'popup') this.logMissing(store.missing);
       const spent = round9(sess.credits / 1e9);
       // A prompt costs no more than its session: below the limit there is nothing to look up.
       let prompt = null;
@@ -1909,6 +1931,15 @@ class Hook {
       process.removeListener('exit', release);
       release();
     }
+  }
+
+  /** Says once per session what is off because the store has no such columns. @param {string[]} missing */
+  logMissing(missing) {
+    const marker = path.join(this.state, `unknown-columns-${this.sessionKey()}`);
+    if (exists(marker)) return;
+    touch(marker);
+    const more = missing.includes('agent_id') ? ', and the calls of a sub-agent do not tell its session' : '';
+    this.log(`session ${this.sessionId || '(no id)'}: the store lacks ${missing.join(' and ')}: the max-effort limit is off${more}`);
   }
 
   /** Says once per VS Code Chat session which of the limits that are on cannot be checked for it. */
