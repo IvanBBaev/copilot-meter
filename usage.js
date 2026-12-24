@@ -201,7 +201,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
              FROM ev e JOIN l ON e.session_id = l.session_id WHERE julianday(e.created_at) <= julianday('now'))
       SELECT l.session_id AS id, strftime(${UTC_FORMAT}, l.created_at) AS lastAt, s.summary AS summary, s.cwd AS cwd,
         costs.credits, costs.calls, costs.pricedCalls,
-        l.reasoning_effort AS effort, l.model AS model, l.input_tokens AS contextTokens
+        l.reasoning_effort AS effort, NULLIF(trim(l.model, ${SQL_WHITESPACE}), '') AS model, l.input_tokens AS contextTokens
       FROM l CROSS JOIN costs LEFT JOIN ses s ON s.id = l.session_id`,
       historyPath
     ),
@@ -375,11 +375,12 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext,
         SUM(e.reasoning_tokens) AS reasoningTokens
       FROM ${E} GROUP BY effort ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT e.model AS model, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+    q(`WITH ${P} SELECT COALESCE(NULLIF(trim(e.model, ${SQL_WHITESPACE}), ''), '(unknown)') AS model,
+        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
         SUM(e.input_tokens) AS inputTokens, SUM(e.cache_read_tokens) AS cacheReadTokens,
         SUM(e.output_tokens) AS outputTokens, SUM(e.reasoning_tokens) AS reasoningTokens,
         AVG(e.request_multiplier) AS multiplier, AVG(e.duration_ms) AS avgDurationMs
-      FROM ${E} GROUP BY e.model ORDER BY credits DESC`),
+      FROM ${E} GROUP BY 1 ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(e.finish_reason, ''), '(none)') AS finishReason, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ${E} GROUP BY finishReason ORDER BY calls DESC`),
@@ -457,7 +458,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(v.multiplier) AS premiumRequests, COUNT(*) - COUNT(v.multiplier) AS missingMultipliers,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, ${timeRange('v.created_at')}
       FROM ${chats}`),
-    q(`WITH ${P} SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
+    q(`WITH ${P} SELECT COALESCE(NULLIF(trim(v.model, ${SQL_WHITESPACE}), ''), '(unknown)') AS model,
+        COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC`),
     q(`WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,

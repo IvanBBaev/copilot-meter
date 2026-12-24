@@ -1254,6 +1254,36 @@ test('a source error after streaming CLI usage preserves the previous history', 
   assert.deepEqual(fs.readdirSync(root), before);
 });
 
+test('model labels are trimmed before matching chat measurements and grouping CLI spend', async (t) => {
+  const f = fixture(t);
+  const snapshot = { sessionId: 'one', requests: ['a', 'b'].map(requestId => ({
+    requestId, result: { details: '2x', metadata: { promptTokens: 10, resolvedModel: 'sample' } },
+  })) };
+  const journal = { sessionId: 'one', requests: [
+    { requestId: 'a', result: { metadata: { resolvedModel: '\tsample\u00a0', outputTokens: 1 } } },
+    { requestId: 'b', modelId: ' sample ', result: { metadata: { resolvedModel: '  ', outputTokens: 2 } } },
+    { requestId: 'c', result: { metadata: { resolvedModel: '\u2003', outputTokens: 3 } } },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events (id, session_id, created_at, model, total_nano_aiu) VALUES
+      (1, 'sample', datetime('now'), 'sample', 1000000000),
+      (2, 'sample', datetime('now'), NULL, 0),
+      (3, 'sample', datetime('now'), char(9), 0),
+      (4, 'sample', datetime('now'), ' sample' || char(160), 1000000000);
+  `]);
+  const { byModel, vscode } = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(vscode.totals.promptTokens, 20);
+  assert.equal(vscode.totals.premiumRequests, 4);
+  assert.deepEqual(vscode.byModel.map(r => [r.model, r.requests]), [['sample', 2], ['(unknown)', 1]]);
+  assert.deepEqual(byModel.map(r => [r.model, r.calls, r.credits]), [['sample', 2, 2], ['(unknown)', 2, 0]]);
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  assert.equal(summary.lastSession?.model, 'sample');
+});
+
 test('a chat retry cannot inherit token counts measured on another model', async (t) => {
   const f = fixture(t);
   const snapshot = { sessionId: 'one', requests: ['a', 'b', 'c', 'd'].map(requestId => ({

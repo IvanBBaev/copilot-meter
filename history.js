@@ -148,7 +148,7 @@ async function* importCliSessions(copilotDir, knownSessions, stats) {
           yield insert('extra_usage', {
             session_id: id,
             turn_index: turn < 0 ? null : turn,
-            model: u.model,
+            model: modelLabel(u.model),
             input_tokens: wholeMeasurement(u.inputTokens),
             output_tokens: wholeMeasurement(u.outputTokens),
             cache_read_tokens: wholeMeasurement(u.cacheReadTokens),
@@ -291,6 +291,11 @@ function chatId(value) {
   return typeof value === 'string' && value.trim() && !value.includes('\0') ? value : null;
 }
 
+/** @param {unknown} value */
+function modelLabel(value) {
+  return typeof value === 'string' ? value.trim() || null : null;
+}
+
 /** @typedef {{ prompt_tokens: number|null, output_tokens: number|null } & Record<string, unknown>} ChatRow */
 
 /**
@@ -376,7 +381,7 @@ async function importVscodeChat(vscodeUserDir) {
         created_at: id && times.has(id) && (!journal || r.timestamp == null)
           ? times.get(id)
           : r.timestamp == null ? undefined : eventTimestamp(r.timestamp),
-        model: m.resolvedModel || r.modelId || null,
+        model: modelLabel(m.resolvedModel) ?? modelLabel(r.modelId),
         details,
         multiplier: mult ? measurement(Number(mult[1])) : null,
         prompt_tokens: promptTokens,
