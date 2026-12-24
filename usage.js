@@ -69,11 +69,19 @@ function sinceExpr(period, cycleStartDay = 1) {
   return mods === null || mods === undefined ? `''` : `strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime', ${mods}, 'utc')`;
 }
 
+/** Normalize labels before grouping and filtering, never opaque identifiers.
+ * @param {string} column A fixed SQL column reference.
+ */
+function usageLabel(column) {
+  return `NULLIF(trim(${column}, ${SQL_WHITESPACE}), '')`;
+}
+
 const USAGE_COLUMNS = [
   'session_id', 'turn_index', 'model', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
   'reasoning_tokens', 'total_nano_aiu', 'request_multiplier', 'duration_ms', 'time_to_first_token_ms', 'initiator',
   'api_endpoint', 'reasoning_effort', 'finish_reason', 'content_filter_triggered', 'token_details_json', 'agent_id', 'created_at',
-].join(', ');
+].map(column => ['model', 'initiator', 'reasoning_effort', 'finish_reason'].includes(column)
+  ? `${usageLabel(column)} AS ${column}` : column).join(', ');
 
 /**
  * sqlite3 -cmd arguments that define the unified temp views the queries use:
@@ -201,7 +209,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
              FROM ev e JOIN l ON e.session_id = l.session_id WHERE julianday(e.created_at) <= julianday('now'))
       SELECT l.session_id AS id, strftime(${UTC_FORMAT}, l.created_at) AS lastAt, s.summary AS summary, s.cwd AS cwd,
         costs.credits, costs.calls, costs.pricedCalls,
-        l.reasoning_effort AS effort, NULLIF(trim(l.model, ${SQL_WHITESPACE}), '') AS model, l.input_tokens AS contextTokens
+        ${usageLabel('l.reasoning_effort')} AS effort, ${usageLabel('l.model')} AS model, l.input_tokens AS contextTokens
       FROM l CROSS JOIN costs LEFT JOIN ses s ON s.id = l.session_id`,
       historyPath
     ),
@@ -368,20 +376,20 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         AND batch BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER} AND batch = CAST(batch AS INTEGER)
         AND price >= 0 AND 1.0 * amount * price <= ${Number.MAX_VALUE}
       GROUP BY tokenType ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT COALESCE(e.initiator, '(unknown)') AS initiator, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
       FROM ${E} GROUP BY 1 ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(e.reasoning_effort, ''), '(none)') AS effort, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT COALESCE(e.reasoning_effort, '(none)') AS effort, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext,
         SUM(e.reasoning_tokens) AS reasoningTokens
       FROM ${E} GROUP BY effort ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(trim(e.model, ${SQL_WHITESPACE}), ''), '(unknown)') AS model,
+    q(`WITH ${P} SELECT COALESCE(e.model, '(unknown)') AS model,
         COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
         SUM(e.input_tokens) AS inputTokens, SUM(e.cache_read_tokens) AS cacheReadTokens,
         SUM(e.output_tokens) AS outputTokens, SUM(e.reasoning_tokens) AS reasoningTokens,
         AVG(e.request_multiplier) AS multiplier, AVG(e.duration_ms) AS avgDurationMs
       FROM ${E} GROUP BY 1 ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(e.finish_reason, ''), '(none)') AS finishReason, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT COALESCE(e.finish_reason, '(none)') AS finishReason, COUNT(*) AS calls,
         SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ${E} GROUP BY finishReason ORDER BY calls DESC`),
     q(`WITH ${P} SELECT
@@ -458,7 +466,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(v.multiplier) AS premiumRequests, COUNT(*) - COUNT(v.multiplier) AS missingMultipliers,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, ${timeRange('v.created_at')}
       FROM ${chats}`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(trim(v.model, ${SQL_WHITESPACE}), ''), '(unknown)') AS model,
+    q(`WITH ${P} SELECT COALESCE(${usageLabel('v.model')}, '(unknown)') AS model,
         COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC`),

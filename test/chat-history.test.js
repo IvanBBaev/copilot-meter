@@ -983,6 +983,35 @@ test('blank or malformed chat IDs cannot merge independent sessions or requests'
   assert.deepEqual(await runQuery(f.outPath, 'SELECT COUNT(request_id) AS identified FROM vscode_requests'), [{ identified: 5 }]);
 });
 
+test('padded call categories agree across live and archived totals, groups and latest effort', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'archived');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), JSON.stringify({
+    type: 'session.usage_record', timestamp: new Date().toISOString(),
+    data: { usage: { initiator: '\tuser\u00a0', cost: 0.5, finishReason: 'stop ', reasoningEffort: 'max' } },
+  }));
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events
+      (id, session_id, created_at, initiator, request_multiplier, reasoning_effort, finish_reason) VALUES
+      (1, 'live', datetime('now'), 'user', 1, 'max', 'stop'),
+      (2, 'live', datetime('now'), ' user ', NULL, 'max', 'stop'),
+      (3, 'live', datetime('now'), 'compaction' || char(9), 10, char(8195) || 'max ', ' stop');
+  `]);
+  const d = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.equal(d.totals.premiumRequests, 1.5);
+  assert.equal(d.totals.missingMultipliers, 1);
+  assert.equal(d.totals.compactions, 1);
+  assert.equal(d.byInitiator.find(r => r.initiator === 'user')?.calls, 3);
+  assert.deepEqual(d.byEffort.map(r => [r.effort, r.calls]), [['max', 4]]);
+  assert.deepEqual(d.byFinish.map(r => [r.finishReason, r.calls]), [['stop', 4]]);
+  assert.equal(d.topSessions.find(r => r.id === 'live')?.effort, 'max');
+  const summary = await require('../usage').getSummary(f.dbPath, f.outPath);
+  assert.equal(summary.lastSession?.effort, 'max');
+});
+
 test('missing premium multipliers remain unknown without counting non-user calls', async (t) => {
   const f = fixture(t);
   fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({
