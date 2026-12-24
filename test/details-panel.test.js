@@ -55,7 +55,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
     window: {
       async showWarningMessage(/** @type {string} */ text) { warnings.push(text); },
       createStatusBarItem(/** @type {string} */ id) {
-        const item = { show() {}, hide() {}, dispose() {} };
+        const item = { visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} };
         items.set(id, item);
         return item;
       },
@@ -236,6 +236,43 @@ for (const [key, value] of Object.entries({ hidePrompts: true, dbPath: '/fixture
     await previous;
     assert.doesNotMatch(webview.html, /Previous prompt/);
     pending[1].reject('Store unavailable');
+  });
+}
+
+for (const [key, value] of Object.entries({ dbPath: '/other/session-store.db', importHistory: false })) {
+  test(`changing ${key} clears old spend and lamps before a slow summary completes`, async () => {
+    const old = { monthCredits: 200, dayCredits: 200, lastSession: {
+      id: 'one', model: 'PreviousModel', lastAt: new Date().toISOString(), calls: 1, credits: 200,
+    } };
+    /** @type {Array<(value: Record<string, unknown>) => void>} */
+    const reads = [];
+    const { commands, config, items } = fixture({
+      monthlyBudget: 100, statusBarPeriod: 'month', statusBarLamps: true, importHistory: true,
+    }, {}, () => new Promise(resolve => reads.push(resolve)));
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    reads[0](old);
+    await settle();
+    const cost = items.get('copilotMeter.cost');
+    const live = items.get('copilotMeter.lamp.live');
+    assert.match(cost.tooltip.value, /PreviousModel/);
+    assert.ok(cost.backgroundColor);
+    assert.equal(live.visible, true);
+    const refresh = commands.get('copilotMeter.refresh')();
+    config.set(key, value);
+    commands.get('configuration')({ affectsConfiguration: () => true });
+    assert.equal(cost.text, '$(sync~spin)');
+    assert.equal(cost.tooltip, undefined);
+    assert.equal(cost.backgroundColor, undefined);
+    assert.equal(live.visible, false);
+    reads[1](old);
+    await settle();
+    assert.equal(cost.tooltip, undefined);
+    assert.equal(live.visible, false);
+    reads[2]({ monthCredits: 1, dayCredits: 1 });
+    await refresh;
+    assert.equal(cost.text, '$0.01');
+    assert.doesNotMatch(cost.tooltip.value, /PreviousModel/);
+    assert.equal(live.visible, true);
   });
 }
 

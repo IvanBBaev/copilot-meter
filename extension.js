@@ -569,6 +569,11 @@ function activate(context) {
       panel.webview.html = '<body><p role="status">Loading details…</p></body>';
     }
     if (changedStore || cfg.importHistory !== previous.importHistory) {
+      // A replacement read may wait behind an in-flight query from the old source.
+      item.text = '$(sync~spin)';
+      item.tooltip = undefined;
+      item.backgroundColor = undefined;
+      hideLamps();
       historyStats = null;
       historyFailed = false;
       if (cfg.importHistory) void rebuildHistory();
