@@ -317,7 +317,7 @@ test('extension wiring', async (t) => {
     await setSettings({ hardStopEnabled: false });
     assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: lifecycle.ownRuntime() }).ok, true);
     const installed = lifecycle.hookPaths(home);
-    fs.rmSync(process.platform === 'win32' ? installed.nodeScript : installed.script);
+    fs.rmSync(process.platform === 'win32' ? installed.launcher : installed.script);
     warnings.length = 0;
     await commands['copilotMeter.refresh']();
     const w = warnings.find((x) => /cannot start/.test(x.m));
@@ -666,7 +666,7 @@ test('extension wiring', async (t) => {
   });
 
   await t.test('the stop lamp says when chat.useHooks is off', async () => {
-    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, platform: 'darwin' }).ok, true);
+    assert.equal(lifecycle.installHook({ root: ROOT, copilotHome: home, ...(process.platform === 'win32' ? { runtime: lifecycle.ownRuntime() } : { platform: 'darwin' }) }).ok, true);
     await setSettings({ hardStopEnabled: true });
     settings.useHooks = false;
     await commands['copilotMeter.refresh']();

@@ -131,7 +131,7 @@ test('UI tools come from fixed system paths, never from PATH', () => {
   const mac = findTools('darwin', { PATH: '/tmp/evil' });
   assert.ok(!mac.osascript || mac.osascript === '/usr/bin/osascript');
   const win = findTools('win32', { SystemRoot: 'D:\\Win', PATH: 'C:\\evil' });
-  assert.equal(win.powershell, undefined, 'D:\\Win does not exist here');
+  assert.equal(win.powershell, process.platform === 'win32' ? 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' : undefined, 'D:\\Win does not exist here');
   assert.deepEqual(findTools('linux', { PATH: '/tmp/evil' }), {}, 'no desktop session');
 });
 

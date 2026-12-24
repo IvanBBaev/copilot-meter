@@ -862,7 +862,12 @@ test('system alerts off: quotes, backslashes, control and non-ASCII characters i
   for (const name of names) {
     const home = path.join(h.home, name);
     const dir = path.join(home, 'hooks', 'token-alert');
-    fs.cpSync(h.hookDir, dir, { recursive: true });
+    // Not cpSync: on Windows, Node.js 22 gets a folder name with non-ASCII characters wrong.
+    for (const f of fs.readdirSync(h.hookDir, { recursive: true, withFileTypes: true }).filter((x) => x.isFile())) {
+      const to = path.join(dir, path.relative(h.hookDir, path.join(f.parentPath, f.name)));
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(path.join(f.parentPath, f.name), to);
+    }
     const env = h.env({ COPILOT_HOME: home });
     assertScratch(home, dir, env);
     const [file, args] = unix ? ['/bin/bash', [path.join(dir, 'token-alert.sh'), 'preToolUse']] : [process.execPath, [path.join(dir, 'token-alert.js'), 'preToolUse']];
@@ -1767,7 +1772,7 @@ test('period bounds are compared as times: every timestamp format of SQLite coun
 });
 
 test('the store is read at its literal path, whatever characters the home has', (impl) => {
-  const h = hookHome({ impl, prefix: 'home #1?%20 -' });
+  const h = hookHome({ impl, prefix: unix ? 'home #1?%20 -' : 'home #1%20 -' });
   h.addUsage(SESSION, 500);
   h.config({ HARD_STOP: 1, HARD_STOP_ASK: 0, HARD_STOP_MONTH: 100 });
   assert.equal(gate(h), 'deny');

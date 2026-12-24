@@ -139,7 +139,7 @@ for (const kind of ['uncaughtException', 'unhandledRejection']) {
   });
 }
 
-nodeTest('preToolUse: SIGTERM outside the dialog exits 0 with no decision', async () => {
+nodeTest('preToolUse: SIGTERM outside the dialog exits 0 with no decision', { skip: process.platform === 'win32' && 'Windows ends a process without a signal it can handle' }, async () => {
   const h = hookHome({ impl: 'node' });
   h.addUsage(SESSION, 5);
   // Tells when the hook listens for the signal: how long Node.js takes to start varies.

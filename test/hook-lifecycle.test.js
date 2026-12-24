@@ -117,6 +117,7 @@ test('status: missing in its forms, and the bash hook of 0.5.x is outdated', () 
   assert.equal(status(home).state, 'missing');
   assert.match(status(home).reason, /registers it/);
 
+  if (!unix) return; // 0.5.x ran on macOS only
   const old = tempDir();
   const q = lifecycle.hookPaths(old);
   fs.mkdirSync(q.dir, { recursive: true });
@@ -573,9 +574,17 @@ function withWindowsInstall(fn, pwsh = false) {
     for (const e of Object.values(reg.hooks).flat()) if (!e.matcher) f(e);
     fs.writeFileSync(p.json, JSON.stringify(reg));
   };
+  const before = process.env.SystemRoot;
   const doInstall = () => {
+    // The real node.exe does not start without the real SystemRoot: install with it, then name dir.
+    process.env.SystemRoot = unix ? dir : before;
     const r = lifecycle.installHook({ root: ROOT, copilotHome: home, runtime: { path: exe, kind: 'node' }, platform: 'win32', pwsh, selfTest: false });
+    process.env.SystemRoot = dir;
     assert.equal(r.ok, true, r.message);
+    if (!unix) {
+      const inJson = (/** @type {string} */ s) => JSON.stringify(s).slice(1, -1);
+      fs.writeFileSync(p.json, fs.readFileSync(p.json, 'utf8').split(inJson(path.join(String(before), 'System32'))).join(inJson(path.join(dir, 'System32'))));
+    }
     // On a POSIX test machine the win32 paths have backslashes: name the real files instead.
     if (unix) {
       const reg = JSON.parse(fs.readFileSync(p.json, 'utf8'));
@@ -585,8 +594,6 @@ function withWindowsInstall(fn, pwsh = false) {
     if (unix && pwsh) edit((e) => { e.powershell = e.powershell.replace(/\\/g, '/'); });
     else if (unix) edit((e) => { e.exec = e.exec.replace(/\\/g, '/'); e.args = e.args.map((/** @type {string} */ a) => a.replace(/\\/g, '/')); });
   };
-  const before = process.env.SystemRoot;
-  process.env.SystemRoot = dir;
   try {
     doInstall();
     fn({ home, exe, cmd, p, install: doInstall, edit });
