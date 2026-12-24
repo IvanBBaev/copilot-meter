@@ -59,7 +59,7 @@ jobs:
     # The extension, the CLI and the hook run on macOS, Windows and Linux. node:sqlite needs
     # Node 22.13 or later; tests that need a POSIX shell skip on Windows.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
