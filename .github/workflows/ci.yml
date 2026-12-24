@@ -1,9 +1,9 @@
 name: CI
 
-# Pushes to main and every pull request. Nothing here publishes or needs a secret.
+# Pushes to main and to ci/ branches, and every pull request. Nothing here publishes or needs a secret.
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/**']
   pull_request:
   workflow_dispatch:
 
