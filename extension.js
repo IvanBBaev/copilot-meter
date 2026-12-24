@@ -583,7 +583,9 @@ function activate(context) {
 
 const CONTEXT_BUCKETS = { 0: 'Unknown', 1: '< 50K', 2: '50K – 100K', 3: '100K – 200K', 4: '200K – 400K', 5: '≥ 400K' };
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-const TOKEN_TYPES = { input: 'Input (uncached)', cache_read: 'Cache read', cache_write: 'Cache write', output: 'Output' };
+const TOKEN_TYPES = new Map([
+  ['input', 'Input (uncached)'], ['cache_read', 'Cache read'], ['cache_write', 'Cache write'], ['output', 'Output'],
+]);
 
 /**
  * @param {import('./usage').Summary} summary
@@ -701,7 +703,7 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
 
   const sections = [
     ['Where the cost goes: token type', table(['Token type', '#Tokens', '#Cost', '#Share', ''],
-      d.byTokenType.map((r) => `<tr><td>${escapeHtml(TOKEN_TYPES[/** @type {keyof typeof TOKEN_TYPES} */ (r.tokenType)] || r.tokenType)}</td><td class="n">${tokens(r.tokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byTokenType), usd(r.credits, cfg))}</tr>`))],
+      d.byTokenType.map((r) => `<tr><td>${escapeHtml(TOKEN_TYPES.get(r.tokenType) ?? r.tokenType)}</td><td class="n">${tokens(r.tokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byTokenType), usd(r.credits, cfg))}</tr>`))],
     ['Who made the calls', table(['Initiator', '#Calls', '#Avg context', '#Cost', '#Share', ''],
       d.byInitiator.map((r) => `<tr><td>${escapeHtml(r.initiator)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byInitiator), usd(r.credits, cfg))}</tr>`))],
     ['Reasoning effort', table(['Effort', '#Calls', '#Avg context', '#Reasoning tokens', '#Cost', '#Share', ''],

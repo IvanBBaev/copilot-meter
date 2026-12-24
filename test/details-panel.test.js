@@ -695,3 +695,13 @@ test('a failed settings reset applies completed writes and resumes configuration
   assert.equal(pending.length, 3);
   for (const read of pending) read.resolve(detailsData());
 });
+
+test('token breakdown displays unknown categories literally alongside friendly labels', async () => {
+  const byTokenType = ['constructor', 'toString', 'custom & new', 'input'].map(tokenType => ({
+    tokenType, tokens: 1, credits: 1,
+  }));
+  const html = await renderDetails({ byTokenType });
+  for (const label of ['constructor', 'toString', 'custom &amp; new', 'Input (uncached)']) {
+    assert.ok(html.includes('<td>' + label + '</td>'), label);
+  }
+});

@@ -18,7 +18,7 @@ const NANO_PER_CREDIT = 1e9;
 const CR = `/ ${NANO_PER_CREDIT}.0`;
 // SQLite trim() only removes spaces by default. Match JavaScript String.trim()
 // when deciding whether a call has a session, without changing valid IDs.
-const SESSION_WHITESPACE = 'char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)';
+const SQL_WHITESPACE = 'char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)';
 
 // SQLite treats zone-less timestamps as UTC. JavaScript needs an explicit zone.
 const UTC_FORMAT = "'%Y-%m-%dT%H:%M:%fZ'";
@@ -191,7 +191,7 @@ async function getSummary(dbPath, historyPath = '', opts = {}) {
     runQuery(
       dbPath,
       `WITH l AS (SELECT session_id, created_at, reasoning_effort, model, input_tokens
-                  FROM assistant_usage_events WHERE trim(session_id, ${SESSION_WHITESPACE}) <> '' AND julianday(created_at) <= julianday('now')
+                  FROM assistant_usage_events WHERE trim(session_id, ${SQL_WHITESPACE}) <> '' AND julianday(created_at) <= julianday('now')
                   ORDER BY julianday(created_at) DESC, id DESC LIMIT 1)
       SELECT l.session_id AS id, strftime(${UTC_FORMAT}, l.created_at) AS lastAt, s.summary AS summary, s.cwd AS cwd,
         (SELECT SUM(total_nano_aiu) FROM ev WHERE session_id = l.session_id AND julianday(created_at) <= julianday('now')) ${CR} AS credits,
@@ -266,7 +266,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const refFilter = period === 'all' ? 'r.created_at IS NOT NULL' : inPeriod('r.created_at');
   const E = `ev e, p WHERE ${callFilter}`;
   // Unattributed calls still count towards spend, but cannot identify a session or turn.
-  const identified = `trim(e.session_id, ${SESSION_WHITESPACE}) <> ''`;
+  const identified = `trim(e.session_id, ${SQL_WHITESPACE}) <> ''`;
   const sessionCount = `COUNT(DISTINCT e.session_id) FILTER (WHERE ${identified})`;
   const datedCalls = `ev e, p WHERE ${datedFilter}`;
   // Both sums must describe the same calls. Use full duration when first-token timing is absent.
@@ -340,7 +340,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
           LIMIT (SELECT 2 - COUNT(i) % 2 FROM f) OFFSET (SELECT (COUNT(i) - 1) / 2 FROM f))) AS contextP50,
         (SELECT i FROM f WHERE i IS NOT NULL ORDER BY i LIMIT 1 OFFSET (SELECT (95 * COUNT(i) - 1) / 100 FROM f)) AS contextP95`),
     q(`WITH ${P}, parts AS (
-        SELECT json_extract(j.value, '$.tokenType') AS tokenType,
+        SELECT trim(json_extract(j.value, '$.tokenType'), ${SQL_WHITESPACE}) AS tokenType,
           json_extract(j.value, '$.tokenCount') AS amount,
           json_extract(j.value, '$.costPerBatch') AS price,
           json_extract(j.value, '$.batchSize') AS batch
@@ -352,7 +352,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
           AND json_type(j.value, '$.costPerBatch') IN ('integer', 'real')
           AND json_type(j.value, '$.batchSize') IN ('integer', 'real'))
       SELECT tokenType, SUM(amount) AS tokens, SUM(1.0 * amount * price / batch) ${CR} AS credits
-      FROM parts WHERE trim(tokenType) <> '' AND amount BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} AND amount = CAST(amount AS INTEGER)
+      FROM parts WHERE tokenType <> '' AND amount BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} AND amount = CAST(amount AS INTEGER)
         AND batch BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER} AND batch = CAST(batch AS INTEGER)
         AND price >= 0 AND 1.0 * amount * price <= ${Number.MAX_VALUE}
       GROUP BY tokenType ORDER BY credits DESC`),

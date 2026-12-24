@@ -1151,3 +1151,19 @@ test('journal array edits preserve measured requests and allow ordinary object f
   assert.equal(state.requests[0].result.metadata.length, 7);
   assert.equal((await f.rebuild()).vscodeRequests, 3);
 });
+
+test('token breakdown groups padded categories and skips empty labels', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  const parts = ['cache_write', '\tcache_write\u00a0', '\n\t', '\u2003'].map(tokenType => ({
+    tokenType, tokenCount: 2, costPerBatch: 3, batchSize: 2,
+  }));
+  execFileSync('sqlite3', [f.dbPath], { input: `
+    INSERT INTO assistant_usage_events (id, session_id, total_nano_aiu, token_details_json)
+    VALUES (1, 'sample', 12, '${JSON.stringify(parts)}');
+  ` });
+  const details = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.deepEqual(details.byTokenType, [{ tokenType: 'cache_write', tokens: 4, credits: 6e-9 }]);
+  assert.equal(details.totals.credits, 12e-9);
+});
