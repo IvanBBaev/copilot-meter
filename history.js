@@ -42,7 +42,9 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 
 /** @param {unknown} v */
 function sql(v) {
-  if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) return 'NULL';
+  // Structured columns are serialized explicitly. Malformed objects in scalar
+  // fields must not abort a streamed import when they cannot convert to text.
+  if (typeof v === 'object' || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) return 'NULL';
   if (typeof v === 'number') return String(v);
   if (typeof v === 'boolean') return v ? '1' : '0';
   // The sqlite3 shell treats NUL as the end of the SQL input line.
@@ -60,17 +62,24 @@ function insert(table, row) {
 /**
  * Reads a JSONL file line by line, skipping lines that do not parse.
  * @param {string} file
- * @param {(obj: any) => void} onObject
  */
-async function readJsonl(file, onObject) {
-  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-  for await (const line of rl) {
-    if (!line) continue;
-    try {
-      onObject(JSON.parse(line));
-    } catch {
-      // A session being written can end in a partial line.
+async function* readJsonl(file) {
+  const input = fs.createReadStream(file, { encoding: 'utf8' });
+  try {
+    const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (!line) continue;
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        // A session being written can end in a partial line.
+        continue;
+      }
+      if (record && typeof record === 'object') yield record;
     }
+  } finally {
+    input.destroy();
   }
 }
 
@@ -88,17 +97,18 @@ function archivedEffort(value, fallback) {
  * Usage of Copilot CLI sessions that are not in session-store.db.
  * @param {string} copilotDir
  * @param {Set<string>} knownSessions
+ * @param {HistoryStats} stats
  */
-async function* importCliSessions(copilotDir, knownSessions) {
+async function* importCliSessions(copilotDir, knownSessions, stats) {
   const stateDir = path.join(copilotDir, 'session-state');
   if (!fs.existsSync(stateDir)) return;
   for (const id of fs.readdirSync(stateDir)) {
     const file = path.join(stateDir, id, 'events.jsonl');
     if (knownSessions.has(id) || !fs.existsSync(file)) continue;
 
-    // Buffer only this session until we know it has usage worth importing.
+    // Keep only turns before the first usage record. Sessions without calls stay out.
     /** @type {string[]} */
-    const out = [];
+    const pendingTurns = [];
     let turn = -1;
     /** @type {string|null} */
     let effort = null;
@@ -107,7 +117,7 @@ async function* importCliSessions(copilotDir, knownSessions) {
     /** @type {{cwd?: string, branch?: string, startTime?: string}} */
     let start = {};
     let sessionCalls = 0;
-    await readJsonl(file, (ev) => {
+    for await (const ev of readJsonl(file)) {
       const d = ev.data || {};
       switch (ev.type) {
         case 'session.start':
@@ -123,13 +133,19 @@ async function* importCliSessions(copilotDir, knownSessions) {
           // display text so indentation cannot hide the first real prompt.
           const text = typeof d.content === 'string' ? d.content.trim() : '';
           if (!firstPrompt && text) firstPrompt = text;
-          out.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: eventTimestamp(ev.timestamp) }));
+          const statement = insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: eventTimestamp(ev.timestamp) });
+          if (sessionCalls) yield statement;
+          else pendingTurns.push(statement);
           break;
         }
         case 'session.usage_record': {
           const u = d.usage || {};
           const cu = u.copilotUsage || {};
-          out.push(insert('extra_usage', {
+          if (!sessionCalls) {
+            yield* pendingTurns;
+            pendingTurns.length = 0;
+          }
+          yield insert('extra_usage', {
             session_id: id,
             turn_index: turn < 0 ? null : turn,
             model: u.model,
@@ -150,15 +166,15 @@ async function* importCliSessions(copilotDir, knownSessions) {
             token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
             agent_id: d.agentId || null,
             created_at: eventTimestamp(ev.timestamp),
-          }));
+          });
           sessionCalls += 1;
           break;
         }
         default:
       }
-    });
+    }
     if (sessionCalls === 0) continue;
-    out.push(insert('extra_sessions', {
+    yield insert('extra_sessions', {
       id,
       cwd: start.cwd || null,
       // session-store.db only fills repository for GitHub remotes and otherwise groups by cwd; match that.
@@ -166,8 +182,9 @@ async function* importCliSessions(copilotDir, knownSessions) {
       branch: start.branch || null,
       summary: firstPrompt ? String(firstPrompt).slice(0, 100) : null,
       created_at: eventTimestamp(start.startTime),
-    }));
-    yield { statements: out, calls: sessionCalls };
+    });
+    stats.cliSessions++;
+    stats.cliCalls += sessionCalls;
   }
 }
 
@@ -180,7 +197,8 @@ async function loadChatSession(file) {
   if (file.endsWith('.json')) return JSON.parse(fs.readFileSync(file, 'utf8'));
   /** @type {any} */
   let state = null;
-  await readJsonl(file, (op) => {
+  /** @param {any} op */
+  function apply(op) {
     if (op.kind === 0) {
       if (op.v && typeof op.v === 'object' && !Array.isArray(op.v)) state = op.v;
       return;
@@ -225,7 +243,14 @@ async function loadChatSession(file) {
     } else if (op.kind === 3) {
       delete target[last];
     }
-  });
+  }
+  for await (const op of readJsonl(file)) {
+    try {
+      apply(op);
+    } catch {
+      // Ignore a malformed edit without losing subsequent records.
+    }
+  }
   return state;
 }
 
@@ -409,11 +434,7 @@ async function* historySql(opts, known, stats) {
     const bytes = Buffer.from(statement + '\n');
     for (let i = 0; i < bytes.length; i += 65536) yield bytes.subarray(i, i + 65536);
   }
-  for await (const session of importCliSessions(opts.copilotDir, known)) {
-    for (const statement of session.statements) yield* line(statement);
-    stats.cliSessions++;
-    stats.cliCalls += session.calls;
-  }
+  for await (const statement of importCliSessions(opts.copilotDir, known, stats)) yield* line(statement);
   const vscodeUserDir = opts.vscodeUserDir || path.join(os.homedir(), 'Library', 'Application Support', 'Code', 'User');
   const vsc = await importVscodeChat(vscodeUserDir);
   for (const row of vsc.rows) yield* line(insert('vscode_requests', row));

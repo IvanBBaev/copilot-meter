@@ -1051,6 +1051,26 @@ test('session and prompt averages only include calls attributed to their denomin
   assert.equal(totals.promptCredits, 5);
 });
 
+test('streamed CLI sessions keep turns around usage and omit sessions without calls', async (t) => {
+  const f = fixture(t);
+  const root = path.dirname(f.dbPath);
+  const before = { type: 'user.message', data: { content: 'Before' } };
+  const after = { type: 'user.message', data: { content: 'After' } };
+  const call = { type: 'session.usage_record', data: { usage: { model: { toString: null }, inputTokens: 10 } } };
+  for (const [id, events] of Object.entries({ empty: [before], active: [before, call, after, call] })) {
+    const dir = path.join(root, 'session-state', id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n{');
+  }
+  const stats = await f.rebuild();
+  assert.equal(stats.cliSessions, 1);
+  assert.equal(stats.cliCalls, 2);
+  assert.deepEqual(await runQuery(f.outPath, 'SELECT user_message FROM extra_turns ORDER BY turn_index'),
+    [{ user_message: 'Before' }, { user_message: 'After' }]);
+  assert.deepEqual(await runQuery(f.outPath, 'SELECT turn_index, input_tokens, model FROM extra_usage ORDER BY turn_index'),
+    [0, 1].map(turn_index => ({ turn_index, input_tokens: 10, model: null })));
+});
+
 test('history writes a large import incrementally and preserves every Unicode title', async (t) => {
   const f = fixture(t);
   const title = "Diver's log 🌊".repeat(32);
@@ -1069,9 +1089,11 @@ test('history writes a large import incrementally and preserves every Unicode ti
     const dir = path.join(root, 'session-state', id);
     fs.mkdirSync(dir, { recursive: true });
     const usage = JSON.stringify({ type: 'session.usage_record', data: { usage: { model: longTitle } } });
-    fs.writeFileSync(path.join(dir, 'events.jsonl'), usage + '\n');
+    fs.writeFileSync(path.join(dir, 'events.jsonl'), (usage + '\n').repeat(6));
   }
   let opened = 0;
+  let ended = 0;
+  let endedAtFirstUsage = -1;
   let openedAtFirstUsage = 0;
   // Observe input chunks on their way to the real SQLite child process.
   let largest = 0;
@@ -1083,7 +1105,9 @@ test('history writes a large import incrementally and preserves every Unicode ti
         ...fs,
         createReadStream(/** @type {string} */ file, /** @type {object} */ options) {
           opened++;
-          return fs.createReadStream(file, options);
+          const stream = fs.createReadStream(file, options);
+          stream.once('end', () => { ended++; });
+          return stream;
         },
       };
       if (name !== 'child_process') return require(name);
@@ -1093,7 +1117,10 @@ test('history writes a large import incrementally and preserves every Unicode ti
           const input = new (require('node:stream').PassThrough)({ highWaterMark: 1024 });
           input.on('data', chunk => {
             largest = Math.max(largest, chunk.length);
-            if (chunk.includes('INSERT INTO extra_usage')) openedAtFirstUsage ||= opened;
+            if (!openedAtFirstUsage && chunk.includes('INSERT INTO extra_usage')) {
+              openedAtFirstUsage = opened;
+              endedAtFirstUsage = ended;
+            }
           });
           input.pipe(child.stdin);
           return { stdin: input, stderr: child.stderr, on: child.on.bind(child) };
@@ -1106,7 +1133,8 @@ test('history writes a large import incrementally and preserves every Unicode ti
   const result = await runQuery(f.outPath, 'SELECT title, COUNT(*) AS n FROM vscode_requests GROUP BY title ORDER BY n DESC');
   assert.deepEqual(result, [{ title, n: requests.length }, { title: longTitle, n: 1 }]);
   assert.equal(stats.cliSessions, 3);
-  assert.equal(stats.cliCalls, 3);
+  assert.equal(stats.cliCalls, 18);
+  assert.equal(endedAtFirstUsage, 0, 'write usage before reaching the end of the first session');
   assert.equal(openedAtFirstUsage, 1, 'write the first CLI session before reading the rest');
   assert.deepEqual(await runQuery(f.outPath, 'SELECT DISTINCT model FROM extra_usage'), [{ model: longTitle }]);
   assert.ok(largest <= 65536, 'largest write: ' + largest);
