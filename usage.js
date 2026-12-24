@@ -261,7 +261,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   const dated = (column) => period === 'all' ? `julianday(${column}) <= julianday('now')` : inPeriod(column);
   const datedFilter = dated('e.created_at');
   const callFilter = period === 'all' ? '1' : datedFilter;
-  const promptFilter = period === 'all' ? '1' : inPeriod('t.timestamp');
+  const promptText = `NULLIF(trim(t.user_message, ${SQL_WHITESPACE}), '')`;
+  const promptFilter = `${promptText} IS NOT NULL AND ${period === 'all' ? '1' : inPeriod('t.timestamp')}`;
   const fileFilter = period === 'all' ? 'f.first_seen_at IS NOT NULL' : inPeriod('f.first_seen_at');
   const refFilter = period === 'all' ? 'r.created_at IS NOT NULL' : inPeriod('r.created_at');
   const E = `ev e, p WHERE ${callFilter}`;
@@ -385,7 +386,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
                ${timeRange('e.created_at')}, MAX(e.input_tokens) AS maxContext
         FROM ${E} AND ${identified} GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, s.summary AS summary, s.cwd AS cwd, s.branch AS branch,
-        (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id AND t.user_message <> ''
+        (SELECT COUNT(*) FROM trn t WHERE t.session_id = top.id
           AND ${promptFilter}) AS prompts,
         (SELECT COUNT(*) FROM session_files f WHERE f.session_id = top.id
           AND ${fileFilter}) AS files,
@@ -395,7 +396,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
                ${timeRange('e.created_at')}
         FROM ${E} AND ${identified} AND e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
-      SELECT top.*, substr(t.user_message, 1, 160) AS prompt, s.cwd AS cwd
+      SELECT top.*, substr(${promptText}, 1, 160) AS prompt, s.cwd AS cwd
       FROM top LEFT JOIN trn t ON t.session_id = top.sid AND t.turn_index = top.turn
       LEFT JOIN ses s ON s.id = top.sid ORDER BY top.credits DESC`),
     q(`WITH ${P} SELECT CAST(strftime('%H', e.created_at, 'localtime') AS INT) AS hour, COUNT(*) AS calls,
@@ -424,7 +425,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     // Keep the prompt count independent of usage. For averages, match both
     // sides in the selected period and count each active turn only once.
     q(`WITH ${P}, submitted AS (
-        SELECT t.session_id, t.turn_index FROM trn t, p WHERE ${promptFilter} AND t.user_message <> ''
+        SELECT t.session_id, t.turn_index FROM trn t, p WHERE ${promptFilter}
       ), matched AS (
         SELECT COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS priced, SUM(e.total_nano_aiu) AS cost
         FROM ev e JOIN (SELECT DISTINCT session_id, turn_index FROM submitted) t

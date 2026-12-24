@@ -1167,3 +1167,31 @@ test('token breakdown groups padded categories and skips empty labels', async (t
   assert.deepEqual(details.byTokenType, [{ tokenType: 'cache_write', tokens: 4, credits: 6e-9 }]);
   assert.equal(details.totals.credits, 12e-9);
 });
+
+test('blank turns retain spend without skewing prompt averages or hiding the first prompt', async (t) => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.outPath), 'session-state', 'archive');
+  fs.mkdirSync(dir, { recursive: true });
+  const timestamp = new Date().toISOString();
+  const events = ['\t\n\u2003', ' '.repeat(410) + 'First request'].flatMap((content, i) => [
+    { type: 'user.message', timestamp, data: { content } },
+    { type: 'session.usage_record', timestamp, data: { usage: { copilotUsage: { totalNanoAiu: (i + 1) * 1e9 } } } },
+  ]);
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n'));
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO turns VALUES ('live', 0, char(9, 160, 10), datetime('now')), ('live', 1, 'Real', datetime('now'));
+    INSERT INTO assistant_usage_events (session_id, turn_index, created_at, total_nano_aiu)
+    VALUES ('live', 0, datetime('now'), 3000000000), ('live', 1, datetime('now'), 4000000000);
+  `]);
+  const { totals, topSessions, topPrompts } = await getDetails(f.dbPath, 'week', f.outPath);
+  assert.equal(totals.credits, 10);
+  assert.equal(totals.prompts, 2);
+  assert.equal(totals.matchedPrompts, 2);
+  assert.equal(totals.promptCalls, 2);
+  assert.equal(totals.promptCredits, 6);
+  assert.deepEqual(topSessions.map(row => row.prompts), [1, 1]);
+  assert.equal(topSessions.find(row => row.id === 'archive')?.summary, 'First request');
+  assert.deepEqual(topPrompts.map(row => row.prompt), ['Real', null, 'First request', null]);
+});

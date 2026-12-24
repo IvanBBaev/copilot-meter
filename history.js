@@ -109,7 +109,9 @@ async function* importCliSessions(copilotDir, knownSessions) {
           break;
         case 'user.message': {
           turn += 1;
-          const text = typeof d.content === 'string' ? d.content : '';
+          // Preserve the turn index for billing, but trim before shortening the
+          // display text so indentation cannot hide the first real prompt.
+          const text = typeof d.content === 'string' ? d.content.trim() : '';
           if (!firstPrompt && text) firstPrompt = text;
           out.push(insert('extra_turns', { session_id: id, turn_index: turn, user_message: text.slice(0, 400), timestamp: eventTimestamp(ev.timestamp) }));
           break;
