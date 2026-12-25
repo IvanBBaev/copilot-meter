@@ -530,6 +530,42 @@ test('budget labels never announce the next whole percentage before it is reache
   assert.ok(webview.html.includes('74.99 / 100 credits · 74%'));
 });
 
+test('partial day pricing marks only the daily budget percentages as lower bounds', async () => {
+  const { items, commands, pending, webview } = fixture({ monthlyBudget: 100, workdays: 20 }, {
+    monthCredits: 74.99, dayCredits: 4.999, pricing: { day: 'partial', month: 'complete' },
+  });
+  const opened = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await opened;
+  const tip = items.get('copilotMeter.cost').tooltip.value;
+  assert.match(tip, /\| Today \| [^|]+ \(partial\) \|/);
+  assert.match(tip, /\| at least 99% of 5\/day \|/);
+  assert.match(tip, /\| 74% of 100 \|/);
+  assert.ok(!tip.includes('at least 74%'));
+  assert.ok(webview.html.includes('at least 99% of the 5-credit daily budget'));
+  assert.ok(webview.html.includes('74.99 / 100 credits · 74%'));
+  assert.ok(!webview.html.includes('at least 74%'));
+  assert.doesNotMatch(items.get('copilotMeter.lamp.budget').tooltip, /at least/);
+});
+
+test('partial month pricing marks only the monthly budget percentages as lower bounds', async () => {
+  const { items, commands, pending, webview } = fixture({ monthlyBudget: 100, workdays: 20 }, {
+    monthCredits: 74.99, dayCredits: 4.999, pricing: { day: 'complete', month: 'partial' },
+  });
+  const opened = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await opened;
+  const tip = items.get('copilotMeter.cost').tooltip.value;
+  assert.match(tip, /\| This month \| [^|]+ \(partial\) \|/);
+  assert.match(tip, /\| at least 74% of 100 \|/);
+  assert.match(tip, /\| 99% of 5\/day \|/);
+  assert.ok(!tip.includes('at least 99%'));
+  assert.ok(webview.html.includes('74.99 / 100 credits · at least 74%'));
+  assert.ok(webview.html.includes('99% of the 5-credit daily budget'));
+  assert.ok(!webview.html.includes('at least 99%'));
+  assert.doesNotMatch(items.get('copilotMeter.lamp.budget').tooltip, /at least/);
+});
+
 test('premium requests distinguish unavailable pricing from a measured zero and flag partial totals', async () => {
   const html = await renderDetails({
     totals: { premiumRequests: null, missingMultipliers: 1 },

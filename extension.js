@@ -77,6 +77,18 @@ function coveredCost(summary, period, value) {
   return coverage === 'partial' ? value + ' (partial)' : value;
 }
 
+/**
+ * Prefix a formatted percentage with "at least " when the period's pricing is
+ * partial, because the underlying spend is only a lower bound.
+ * @param {import('./usage').Summary} summary
+ * @param {string} period
+ * @param {string} pct
+ * @returns {string}
+ */
+function coveredPercent(summary, period, pct) {
+  return summary.pricing?.[period] === 'partial' ? 'at least ' + pct : pct;
+}
+
 /** @param {import('./usage').Summary} summary */
 function incompleteMonth(summary) {
   return summary.pricing?.month === 'partial' || summary.pricing?.month === 'unknown';
@@ -401,9 +413,9 @@ function activate(context) {
       md.appendMarkdown(`| ${label} | ${cost} | ${missing ? '—' : formatSpentCredits(amount)} | ${missing ? 'No recorded prices' : note} |\n`);
     }
     row('Last hour', 'hour', summary.hourCredits, 'burn rate per hour');
-    row('Today', 'day', summary.dayCredits, `${formatBudgetPercent(status.dayPct)}% of ${formatCredits(status.dayBudget)}/day`);
+    row('Today', 'day', summary.dayCredits, `${coveredPercent(summary, 'day', formatBudgetPercent(status.dayPct) + '%')} of ${formatCredits(status.dayBudget)}/day`);
     row('Last 7 days', 'week', summary.weekCredits, '');
-    row('This month', 'month', summary.monthCredits, `${formatBudgetPercent(status.monthPct)}% of ${formatCredits(cfg.monthlyBudget)}`);
+    row('This month', 'month', summary.monthCredits, `${coveredPercent(summary, 'month', formatBudgetPercent(status.monthPct) + '%')} of ${formatCredits(cfg.monthlyBudget)}`);
     if (incompleteMonth(summary)) {
       md.appendMarkdown('| Remaining / forecast | — | — | Incomplete monthly pricing |\n');
     } else {
@@ -709,8 +721,8 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   // Always-on budget row, independent of the selected period.
   const budgetTiles = [
     tile('Last hour', coveredCost(summary, 'hour', $(summary.hourCredits)), summary.pricing?.hour === 'unknown' ? 'No recorded prices' : 'burn rate per hour'),
-    tile('Today', coveredCost(summary, 'day', $(summary.dayCredits)), summary.pricing?.day === 'unknown' ? 'No recorded prices' : `${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
-    tile('This month', coveredCost(summary, 'month', $(summary.monthCredits)), summary.pricing?.month === 'unknown' ? 'No recorded prices' : `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(cfg.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`, levelCls),
+    tile('Today', coveredCost(summary, 'day', $(summary.dayCredits)), summary.pricing?.day === 'unknown' ? 'No recorded prices' : `${coveredPercent(summary, 'day', formatBudgetPercent(status.dayPct) + '%')} of the ${formatCredits(status.dayBudget)}-credit daily budget`, status.dayPct >= 100 ? 'warn' : ''),
+    tile('This month', coveredCost(summary, 'month', $(summary.monthCredits)), summary.pricing?.month === 'unknown' ? 'No recorded prices' : `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(cfg.monthlyBudget)} credits · ${coveredPercent(summary, 'month', formatBudgetPercent(status.monthPct) + '%')}`, levelCls),
     ...(incompleteMonth(summary) ? [
       tile('Remaining', '—', 'Incomplete monthly pricing'),
       tile('Forecast', '—', 'Incomplete monthly pricing'),
