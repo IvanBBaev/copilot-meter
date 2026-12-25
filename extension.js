@@ -540,7 +540,7 @@ function activate(context) {
     try {
       const [summary, details] = await Promise.all([
         getSummary(cfg.dbPath, history(), queryOpts()),
-        getDetails(cfg.dbPath, panelPeriod, history(), { ...queryOpts(), isCurrent: current }),
+        getDetails(cfg.dbPath, panelPeriod, history(), { ...queryOpts(), isCurrent: current, includeChat: cfg.importHistory && cfg.showVscodeChat }),
       ]);
       if (!current()) return;
       p.webview.html = detailsHtml(summary, computeStatus(summary, cfg), details, cfg, cfg.importHistory ? historyStats : null, pausedUntil(), historyFailed);
@@ -784,7 +784,9 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
   const vt = v.totals || {};
   const toolSamples = Number(vt.toolRoundSamples || 0);
   const maxTok = maximumFor('promptTokens');
-  const vscodeHtml = Number(vt.requests || 0) === 0
+  const vscodeHtml = !cfg.importHistory && !vt.requests
+    ? '<p class="muted">Enable history import to see VS Code Chat usage.</p>'
+    : Number(vt.requests || 0) === 0
     ? '<p class="muted">No VS Code Chat requests with token data in this period.</p>'
     : `<div class="tiles">
         ${tile('Requests', int.format(vt.requests), `${int.format(vt.sessions)} chat sessions`)}
@@ -804,12 +806,15 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
           v.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.requests)}</td><td class="n">${tokens(r.promptTokens)}</td><td class="n">${tokens(r.outputTokens)}</td>${bar(r.promptTokens, maxTok(v.daily), `${r.day} · ${tokens(r.promptTokens)}`)}</tr>`))}</section>
       </div>`;
 
+  const chatNote = history && cfg.showVscodeChat
+    ? `, and ${int.format(history.vscodeRequests)} VS Code Chat requests from ${int.format(history.vscodeSessions)} sessions`
+    : '';
   const historyNote = !cfg.importHistory
     ? 'History import is disabled.'
     : historyFailed
     ? 'History import failed. Older usage may be incomplete. Select Re-import history to retry.'
     : history
-    ? `History: ${int.format(history.cliCalls)} older Copilot CLI calls from ${int.format(history.cliSessions)} sessions found only in session-state/events.jsonl, and ${int.format(history.vscodeRequests)} VS Code Chat requests from ${int.format(history.vscodeSessions)} sessions; rebuilt ${escapeHtml(localTime(history.builtAt))}.`
+    ? `History: ${int.format(history.cliCalls)} older Copilot CLI calls from ${int.format(history.cliSessions)} sessions found only in session-state/events.jsonl${chatNote}. Rebuilt ${escapeHtml(localTime(history.builtAt))}.`
     : 'History of older sessions is being imported…';
 
   /** @param {import('./settings').SettingDef} def */

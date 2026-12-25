@@ -315,6 +315,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
     }
   };
 
+  const chatQuery = opts.includeChat === false ? () => Promise.resolve([]) : q;
+
   const [
     totals, percentiles, byTokenType, byInitiator, byEffort, byModel, byFinish, byContext,
     byRepo, topSessions, topPrompts, hourly, weekday, daily, weekly, files, refs, prompts,
@@ -460,20 +462,20 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         SUM(e.total_nano_aiu) ${CR} AS credits, ${sessionCount} AS sessions,
         COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
       FROM ${datedCalls} GROUP BY month ORDER BY month DESC`),
-    q(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
+    chatQuery(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COUNT(v.tool_rounds) AS toolRoundSamples,
         SUM(v.multiplier) AS premiumRequests, COUNT(*) - COUNT(v.multiplier) AS missingMultipliers,
         AVG(v.prompt_tokens) AS avgPrompt, AVG(v.elapsed_ms) AS avgElapsedMs, ${timeRange('v.created_at')}
       FROM ${chats}`),
-    q(`WITH ${P} SELECT COALESCE(${usageLabel('v.model')}, '(unknown)') AS model,
+    chatQuery(`WITH ${P} SELECT COALESCE(${usageLabel('v.model')}, '(unknown)') AS model,
         COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC`),
-    q(`WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
+    chatQuery(`WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens
       FROM ${datedChats} GROUP BY day ORDER BY day DESC LIMIT 3700`),
-    q(`WITH ${P} SELECT COALESCE(NULLIF(v.workspace, ''), '(unknown)') AS workspace, COUNT(*) AS requests,
+    chatQuery(`WITH ${P} SELECT COALESCE(NULLIF(v.workspace, ''), '(unknown)') AS workspace, COUNT(*) AS requests,
         COUNT(DISTINCT v.session_id) AS sessions, SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`),
   ]);
@@ -490,6 +492,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
 
 /**
  * @typedef {Object} QueryOptions
+ * @property {boolean} [includeChat] Read VS Code Chat breakdowns unless explicitly hidden.
  * @property {() => boolean} [isCurrent] Skip queued detail reads when the view changes.
  * @property {number} [cycleStartDay] Billing cycle start day (1-28).
  * @property {number} [topN] Rows in the "top" tables.

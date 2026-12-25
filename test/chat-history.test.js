@@ -412,6 +412,26 @@ test('a clock rollback keeps previously imported chats out of current reports an
   assert.deepEqual(lifetime.daily, current.daily);
 });
 
+test('hidden chat skips all four chat queries and preserves CLI usage', async (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify({
+    sessionId: 'one', requests: [{ result: { metadata: { promptTokens: 10 } } }],
+  }));
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, "INSERT INTO assistant_usage_events (session_id, total_nano_aiu) VALUES ('cli', 1000000000)"]);
+  let reads = 0;
+  const isCurrent = () => { reads++; return true; };
+  const visible = await getDetails(f.dbPath, 'all', f.outPath, { isCurrent });
+  const full = reads;
+  reads = 0;
+  const hidden = await getDetails(f.dbPath, 'all', f.outPath, { isCurrent, includeChat: false });
+  assert.equal(visible.vscode.totals.promptTokens, 10);
+  assert.equal(hidden.totals.credits, 1);
+  assert.equal(reads, full - 4);
+  assert.deepEqual(hidden.vscode, { totals: {}, byModel: [], byWorkspace: [], daily: [] });
+});
+
 test('concurrent rebuilds use independent staging files', async (t) => {
   const f = fixture(t);
   const builds = await Promise.all([f.rebuild(), f.rebuild(), f.rebuild()]);

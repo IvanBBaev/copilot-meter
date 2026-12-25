@@ -25,7 +25,7 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
   /** @type {Map<string, unknown>} */
   const config = new Map([['importHistory', false]]);
   for (const [key, value] of Object.entries(settings)) config.set(key, value);
-  /** @type {Array<{period: string, isCurrent: () => boolean, resolve: (value: unknown) => void, reject: (error: string) => void}>} */
+  /** @type {Array<{period: string, includeChat?: boolean, isCurrent: () => boolean, resolve: (value: unknown) => void, reject: (error: string) => void}>} */
   const pending = [];
   const webview = {
     disposed: false,
@@ -72,8 +72,8 @@ function fixture(settings = {}, summary = undefined, getSummary = async () => su
     insights: () => [],
     getSummary,
     getDetails: (/** @type {string} */ db, /** @type {string} */ period, /** @type {string} */ path,
-      /** @type {{isCurrent: () => boolean}} */ opts) =>
-      new Promise((resolve, reject) => pending.push({ period, isCurrent: opts.isCurrent, resolve, reject })),
+      /** @type {{isCurrent: () => boolean, includeChat?: boolean}} */ opts) =>
+      new Promise((resolve, reject) => pending.push({ period, includeChat: opts.includeChat, isCurrent: opts.isCurrent, resolve, reject })),
   };
   // Exercise the extension's message handler without starting VS Code or touching a store.
   const history = { buildHistory: async (/** @type {{dbPath: string}} */ _opts) => ({ cliCalls: 1, cliSessions: 1, vscodeRequests: 1, vscodeSessions: 1, builtAt: new Date().toISOString() }) };
@@ -419,6 +419,24 @@ test('disabled history offers no inactive rebuild button or pending import messa
   const html = await renderDetails();
   assert.doesNotMatch(html, /id="rebuild"|is being imported|session-state\/\*/);
   assert.match(html, /History import is disabled/);
+  assert.match(html, /Enable history import to see VS Code Chat usage/);
+  assert.doesNotMatch(html, /No VS Code Chat requests/);
+});
+
+test('hiding VS Code Chat also hides rebuilt chat counts and skips the breakdowns', async () => {
+  const { commands, config, pending, webview } = fixture({ importHistory: true });
+  await commands.get('copilotMeter.rebuildHistory')();
+  const first = commands.get('copilotMeter.showDetails')();
+  pending[0].resolve(detailsData());
+  await first;
+  assert.ok(webview.html.includes('VS Code Chat requests from'));
+  config.set('showVscodeChat', false);
+  commands.get('configuration')({ affectsConfiguration: () => true });
+  pending[1].resolve(detailsData());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(webview.html.includes('older Copilot CLI calls'));
+  assert.ok(!webview.html.includes('VS Code Chat requests from'));
+  assert.equal(pending[1].includeChat, false);
 });
 
 test('failed history import leaves a retry available and clears the error after success', async () => {
