@@ -389,7 +389,9 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
         SUM(e.input_tokens) AS inputTokens, SUM(e.cache_read_tokens) AS cacheReadTokens,
         SUM(e.output_tokens) AS outputTokens, SUM(e.reasoning_tokens) AS reasoningTokens,
-        AVG(e.request_multiplier) AS multiplier, AVG(e.duration_ms) AS avgDurationMs
+        AVG(e.request_multiplier) FILTER (WHERE e.initiator = 'user') AS multiplier,
+        COUNT(*) FILTER (WHERE e.initiator = 'user' AND e.request_multiplier IS NULL) AS missingMultipliers,
+        AVG(e.duration_ms) AS avgDurationMs
       FROM ${E} GROUP BY 1 ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(e.finish_reason, '(none)') AS finishReason, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits
@@ -470,7 +472,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       FROM ${chats}`),
     chatQuery(`WITH ${P} SELECT COALESCE(${usageLabel('v.model')}, '(unknown)') AS model,
         COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
-        SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests
+        SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests,
+        COUNT(*) - COUNT(v.multiplier) AS missingMultipliers
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC`),
     chatQuery(`WITH ${P} SELECT date(v.created_at, 'localtime') AS day, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens

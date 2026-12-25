@@ -177,6 +177,20 @@ test('period cost and both premium request sections retain fractional amounts', 
   }
 });
 
+test('model multiplier averages flag missing user and chat measurements', async () => {
+  const html = await renderDetails({
+    byModel: [{ model: 'cli', calls: 5, multiplier: 0, missingMultipliers: 1 }],
+    vscode: {
+      totals: { requests: 3 },
+      byModel: [{ model: 'chat', requests: 3, multiplier: 0.25, missingMultipliers: 2 }],
+      byWorkspace: [], daily: [],
+    },
+  });
+  assert.ok(html.includes('Avg user multiplier'));
+  assert.ok(html.includes('>×0 · 1 missing</td>'));
+  assert.ok(html.includes('>×0.25 · 2 missing</td>'));
+});
+
 test('missing timing samples stay distinct from measured zero durations', async () => {
   const html = await renderDetails({
     totals: { avgDurationMs: null, avgTtftMs: 0 },

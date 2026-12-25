@@ -639,6 +639,7 @@ test('malformed archived CLI charges cannot change spend or premium requests', a
   assert.equal(totals.premiumRequests, 1.5);
   assert.equal(totals.missingMultipliers, 5);
   assert.equal(byModel[0].multiplier, 0.5);
+  assert.equal(byModel[0].missingMultipliers, 5);
 });
 
 test('invalid archived CLI measurements do not skew totals or discard recorded spend', async (t) => {
@@ -1046,6 +1047,8 @@ test('padded call categories agree across live and archived totals, groups and l
   assert.equal(d.totals.premiumRequests, 1.5);
   assert.equal(d.totals.missingMultipliers, 1);
   assert.equal(d.totals.compactions, 1);
+  assert.equal(d.byModel[0].multiplier, 0.75);
+  assert.equal(d.byModel[0].missingMultipliers, 1);
   assert.equal(d.byInitiator.find(r => r.initiator === 'user')?.calls, 3);
   assert.deepEqual(d.byEffort.map(r => [r.effort, r.calls]), [['max', 4]]);
   assert.deepEqual(d.byFinish.map(r => [r.finishReason, r.calls]), [['stop', 4]]);
@@ -1066,7 +1069,11 @@ test('missing premium multipliers remain unknown without counting non-user calls
     VALUES ('live', datetime('now'), 'user', NULL), ('live', datetime('now'), 'agent', 2),
       ('live', datetime('now'), 'agent', NULL);
   `]);
-  const { totals, vscode } = await getDetails(f.dbPath, 'all', f.outPath);
+  const { totals, vscode, byModel } = await getDetails(f.dbPath, 'all', f.outPath);
+  for (const row of [byModel[0], vscode.byModel[0]]) {
+    assert.equal(row.multiplier, null);
+    assert.equal(row.missingMultipliers, 1);
+  }
   for (const row of [totals, vscode.totals]) {
     assert.equal(row.premiumRequests, null);
     assert.equal(row.missingMultipliers, 1);
