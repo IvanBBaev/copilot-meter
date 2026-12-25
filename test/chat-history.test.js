@@ -1270,7 +1270,11 @@ test('CLI reports distinguish unpriced, free, partial and empty time windows', a
   const report = () => execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report'], {
     env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
   });
+  const reportJson = () => JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '../bin/cli.js'), 'report', '--json'], {
+    env: { ...process.env, COPILOT_HOME: root }, encoding: 'utf8',
+  }));
   assert.match(report(), /Last hour\s+\$0\.00\s+0 credits/);
+  assert.equal(typeof reportJson().status.forecastCredits, 'number');
   execFileSync('sqlite3', [db, `
     INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
     VALUES (1, 'sample', datetime('now'), NULL);
@@ -1279,13 +1283,22 @@ test('CLI reports distinguish unpriced, free, partial and empty time windows', a
   for (const label of ['Last hour', 'Today', 'Last 7 days', 'This month', 'Forecast']) {
     assert.match(missing.split('\n').find(line => line.startsWith(label)) ?? '', /—\s+No recorded prices/);
   }
+  const unpriced = reportJson();
+  assert.equal(unpriced.summary.pricing?.month, 'unknown');
+  assert.equal(unpriced.status.forecastCredits, null);
   execFileSync('sqlite3', [db, `
     INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
     VALUES (2, 'sample', datetime('now'), 0);
   `]);
   assert.match(report(), /Last hour\s+\$0\.00\s+0 credits \(partial\)/);
+  const partial = reportJson();
+  assert.equal(partial.summary.pricing?.month, 'partial');
+  assert.equal(partial.status.forecastCredits, null);
   execFileSync('sqlite3', [db, 'UPDATE assistant_usage_events SET total_nano_aiu = 0']);
   assert.doesNotMatch(report(), /partial|No recorded prices/);
+  const complete = reportJson();
+  assert.equal(complete.summary.pricing?.month, 'complete');
+  assert.equal(typeof complete.status.forecastCredits, 'number');
   execFileSync('sqlite3', [db, `
     UPDATE assistant_usage_events SET created_at = datetime('now', '-2 hours'), total_nano_aiu = NULL WHERE id = 1;
   `]);

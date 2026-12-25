@@ -106,7 +106,9 @@ async function report(asJson) {
   const n = (/** @type {number} */ v) => new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(v);
 
   if (asJson) {
-    console.log(JSON.stringify({ budget, summary, status }, null, 2));
+    const month = summary.pricing?.month;
+    const forecastCredits = month === 'partial' || month === 'unknown' ? null : status.forecastCredits;
+    console.log(JSON.stringify({ budget, summary, status: { ...status, forecastCredits } }, null, 2));
     return;
   }
   /** @param {string} label @param {string} period @param {number} amount @param {string} note */
