@@ -376,29 +376,29 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         AND batch BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER} AND batch = CAST(batch AS INTEGER)
         AND price >= 0 AND 1.0 * amount * price <= ${Number.MAX_VALUE}
       GROUP BY tokenType ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(e.initiator, '(unknown)') AS initiator, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT COALESCE(e.initiator, '(unknown)') AS initiator, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
       FROM ${E} GROUP BY 1 ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(e.reasoning_effort, '(none)') AS effort, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT COALESCE(e.reasoning_effort, '(none)') AS effort, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext,
         SUM(e.reasoning_tokens) AS reasoningTokens
       FROM ${E} GROUP BY effort ORDER BY credits DESC`),
     q(`WITH ${P} SELECT COALESCE(e.model, '(unknown)') AS model,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
         SUM(e.input_tokens) AS inputTokens, SUM(e.cache_read_tokens) AS cacheReadTokens,
         SUM(e.output_tokens) AS outputTokens, SUM(e.reasoning_tokens) AS reasoningTokens,
         AVG(e.request_multiplier) AS multiplier, AVG(e.duration_ms) AS avgDurationMs
       FROM ${E} GROUP BY 1 ORDER BY credits DESC`),
-    q(`WITH ${P} SELECT COALESCE(e.finish_reason, '(none)') AS finishReason, COUNT(*) AS calls,
+    q(`WITH ${P} SELECT COALESCE(e.finish_reason, '(none)') AS finishReason, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ${E} GROUP BY finishReason ORDER BY calls DESC`),
     q(`WITH ${P} SELECT
         CASE WHEN e.input_tokens IS NULL THEN 0 WHEN e.input_tokens < 50000 THEN 1 WHEN e.input_tokens < 100000 THEN 2
              WHEN e.input_tokens < 200000 THEN 3 WHEN e.input_tokens < 400000 THEN 4 ELSE 5 END AS bucket,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.total_nano_aiu) ${CR} AS avgCredits
+        COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.total_nano_aiu) ${CR} AS avgCredits
       FROM ${E} GROUP BY bucket ORDER BY bucket`),
     q(`WITH ${P} SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo,
-        ${sessionCount} AS sessions, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
+        ${sessionCount} AS sessions, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ev e JOIN p LEFT JOIN ses s ON s.id = e.session_id
       WHERE ${callFilter} GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
     q(`WITH ${P}, top AS (
@@ -413,7 +413,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         (SELECT reasoning_effort FROM ev x WHERE x.session_id = top.id AND julianday(x.created_at) <= julianday('now') ORDER BY julianday(x.created_at) DESC, x.event_id DESC LIMIT 1) AS effort
       FROM top CROSS JOIN p LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`),
     q(`WITH ${P}, top AS (
-        SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
                ${timeRange('e.created_at')}
         FROM ${E} AND ${identified} AND e.turn_index IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, substr(${promptText}, 1, 160) AS prompt, s.cwd AS cwd
@@ -575,20 +575,21 @@ function computeStatus(summary, budget, now = new Date()) {
 function insights(d) {
   const total = Number(d.totals.credits || 0);
   if (total <= 0) return [];
+  const complete = d.totals.pricedCalls == null || d.totals.pricedCalls === d.totals.calls;
   const out = [];
   /** @param {number} c */
   const pct = (c) => Math.round((c / total) * 100);
 
   const max = d.byEffort.find((r) => r.effort === 'max');
-  if (max && pct(max.credits) >= 30) {
+  if (complete && max && pct(max.credits) >= 30) {
     out.push(`Reasoning effort "max" accounts for ${pct(max.credits)}% of the cost. Using High or Auto for routine work cuts this the most.`);
   }
   const sub = d.byInitiator.find((r) => r.initiator === 'sub-agent');
-  if (sub && pct(sub.credits) >= 30) {
+  if (complete && sub && pct(sub.credits) >= 30) {
     out.push(`Sub-agents account for ${pct(sub.credits)}% of the cost (${Math.round(sub.calls).toLocaleString('en-US')} calls). Each sub-agent call resends its own context; fewer or narrower sub-agents save the most here.`);
   }
   const write = d.byTokenType.find((r) => r.tokenType === 'cache_write');
-  if (write && pct(write.credits) >= 25) {
+  if (complete && write && pct(write.credits) >= 25) {
     out.push(`Cache writes are ${pct(write.credits)}% of the cost: the context keeps changing, so the prompt cache is rebuilt often. Stable instructions and fewer context switches help.`);
   }
   const avgCtx = Number(d.totals.avgContext || 0);
@@ -603,7 +604,7 @@ function insights(d) {
     }
   }
   const big = d.byContext.find((r) => r.bucket === 5);
-  if (big && pct(big.credits) >= 30) {
+  if (complete && big && pct(big.credits) >= 30) {
     out.push(`Calls with at least 400K tokens of context are ${pct(big.credits)}% of the cost.`);
   }
   return out;

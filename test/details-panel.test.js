@@ -683,6 +683,26 @@ test('detail rows keep missing prices distinct from zero and floor historical bu
   }
 });
 
+test('partial breakdowns show subtotals without full cost shares or context averages', async () => {
+  const sample = { calls: 3, pricedCalls: 2, credits: 200 };
+  const html = await renderDetails({
+    totals: sample,
+    byInitiator: [{ ...sample, initiator: 'user' }],
+    byEffort: [{ ...sample, effort: 'max' }],
+    byModel: [{ ...sample, model: 'sample' }],
+    byFinish: [{ ...sample, finishReason: 'stop' }],
+    byContext: [{ ...sample, bucket: 5, avgCredits: 100 }],
+    byRepo: [{ ...sample, repo: 'sample' }],
+    topPrompts: [{ ...sample, turn: 1, sid: 'sample' }],
+  });
+  const rows = html.split('<tr>').map(r => r.split('</tr>')[0]).filter(r => r.includes('partial cost'));
+  assert.equal(rows.length, 7);
+  for (const row of rows) {
+    assert.ok(row.includes('$2.00 · partial cost (2 of 3 calls priced)'));
+    assert.doesNotMatch(row, />100\.0%|\$1\.00/);
+  }
+});
+
 test('incomplete calendar costs cannot imply full daily averages or budget percentages', async () => {
   const sample = { calls: 3, pricedCalls: 2, credits: 200 };
   const html = await renderDetails({

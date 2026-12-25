@@ -197,8 +197,8 @@ test('the initiator breakdown combines missing and empty labels before averaging
   ` });
   const details = await getDetails(f.dbPath, 'all', f.outPath);
   assert.deepEqual(details.byInitiator, [
-    { initiator: '(unknown)', calls: 2, credits: 3, avgContext: 15 },
-    { initiator: 'user', calls: 1, credits: 1, avgContext: 40 },
+    { initiator: '(unknown)', calls: 2, pricedCalls: 2, credits: 3, avgContext: 15 },
+    { initiator: 'user', calls: 1, pricedCalls: 1, credits: 1, avgContext: 40 },
   ]);
 });
 
@@ -297,17 +297,24 @@ test('Monday-based weeks stay together across both ISO year boundaries', async (
   ]);
 });
 
-test('calendar breakdowns count measured zero separately from missing prices', async (t) => {
+test('usage breakdowns count measured zero separately from missing prices', async (t) => {
   const f = fixture(t);
   await f.rebuild();
   f.createStore();
   execFileSync('sqlite3', [f.dbPath, `
     WITH prices(cost) AS (VALUES (1000000000), (0), (NULL))
-    INSERT INTO assistant_usage_events (session_id, created_at, total_nano_aiu)
-    SELECT 'sample', datetime('2026-01-05 12:00:00', 'utc'), cost FROM prices;
+    INSERT INTO assistant_usage_events (session_id, created_at, total_nano_aiu, turn_index, input_tokens)
+    SELECT 'sample', datetime('2026-01-05 12:00:00', 'utc'), cost, 1, 420000 FROM prices;
   `]);
   const d = await getDetails(f.dbPath, 'all', f.outPath);
-  for (const rows of [d.hourly, d.weekday, d.daily, d.weekly, d.monthly]) {
+  const notes = require('../usage').insights(d).join(' ');
+  assert.match(notes, /420K tokens/);
+  assert.doesNotMatch(notes, /100% of the cost/);
+  execFileSync('sqlite3', [f.dbPath, 'UPDATE assistant_usage_events SET total_nano_aiu = 0 WHERE total_nano_aiu IS NULL']);
+  const complete = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.match(require('../usage').insights(complete).join(' '), /100% of the cost/);
+  for (const rows of [d.hourly, d.weekday, d.daily, d.weekly, d.monthly, d.byInitiator,
+    d.byModel, d.byEffort, d.byFinish, d.byRepo, d.byContext, d.topPrompts]) {
     assert.deepEqual(rows.map(r => [r.calls, r.pricedCalls, r.credits]), [[3, 2, 1]]);
   }
 });
