@@ -1335,6 +1335,33 @@ test('model labels are trimmed before matching chat measurements and grouping CL
   assert.equal(summary.lastSession?.model, 'sample');
 });
 
+test('a retry on a different model cannot move measured chat usage into another period', async (t) => {
+  const f = fixture(t);
+  const now = Date.now();
+  const old = Date.UTC(2001, 0, 1);
+  const snapshot = { sessionId: 'one', requests: [
+    { requestId: 'retry', timestamp: now, result: { metadata: { resolvedModel: 'first', promptTokens: 10 } } },
+    { requestId: 'snapshot', timestamp: old, result: { metadata: { resolvedModel: 'first', promptTokens: 20 } } },
+    { requestId: 'same', timestamp: now, result: { metadata: { resolvedModel: 'first', promptTokens: 30 } } },
+  ] };
+  const journal = { sessionId: 'one', requests: [
+    { requestId: 'retry', result: { metadata: { resolvedModel: 'second', promptTokens: 12 } } },
+    { requestId: 'snapshot', modelId: 'second', timestamp: now },
+    { requestId: 'measured', modelId: 'first', result: { metadata: { promptTokens: 7 } } },
+    { requestId: 'measured', modelId: 'second', timestamp: now },
+    { requestId: 'same', result: { metadata: { resolvedModel: 'first', promptTokens: 32 } } },
+  ] };
+  fs.writeFileSync(path.join(f.chats, 'one.json'), JSON.stringify(snapshot));
+  fs.writeFileSync(path.join(f.chats, 'one.jsonl'), JSON.stringify({ kind: 0, v: journal }));
+  await f.rebuild();
+  f.createStore();
+  const recent = (await getDetails(f.dbPath, 'week', f.outPath)).vscode;
+  assert.equal(recent.totals.promptTokens, 32);
+  const all = (await getDetails(f.dbPath, 'all', f.outPath)).vscode;
+  assert.equal(all.totals.promptTokens, 71);
+  assert.equal(all.daily.length, 2);
+});
+
 test('a chat retry cannot inherit token counts measured on another model', async (t) => {
   const f = fixture(t);
   const snapshot = { sessionId: 'one', requests: ['a', 'b', 'c', 'd'].map(requestId => ({

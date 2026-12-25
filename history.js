@@ -296,6 +296,13 @@ function modelLabel(value) {
   return typeof value === 'string' ? value.trim() || null : null;
 }
 
+/** @param {unknown} a @param {unknown} b */
+function compatibleModels(a, b) {
+  return a == null || b == null || a === b;
+}
+
+/** @typedef {{ at: string|null, model: string|null }} JournalTime */
+
 /** @typedef {{ prompt_tokens: number|null, output_tokens: number|null } & Record<string, unknown>} ChatRow */
 
 /**
@@ -333,7 +340,7 @@ async function importVscodeChat(vscodeUserDir) {
   const sessions = new Map();
   // A journal can retain the request date without its measurements. Keep those
   // dates apart from measured sessions so they cannot create empty usage rows.
-  /** @type {Map<string, Map<string, string|null>>} */
+  /** @type {Map<string, Map<string, JournalTime>>} */
   const journalTimes = new Map();
   for (const { file, workspace } of files) {
     let state;
@@ -348,7 +355,7 @@ async function importVscodeChat(vscodeUserDir) {
     const sessionId = stableSession ?? `anonymous:${sessions.size}:${path.basename(file)}`;
     /** @type {Map<string, ChatRow>} */
     const seen = sessions.get(sessionId) ?? new Map();
-    /** @type {Map<string, string|null>} */
+    /** @type {Map<string, JournalTime>} */
     const times = journalTimes.get(sessionId) ?? new Map();
     const journal = file.endsWith('.jsonl');
     // Indexed journal edits and deletions can leave holes. Visit only stored
@@ -360,13 +367,16 @@ async function importVscodeChat(vscodeUserDir) {
       const outputTokens = wholeMeasurement(m.outputTokens);
       // Without a stable request id even identical token counts can be separate calls.
       const id = chatId(r?.requestId);
+      const model = modelLabel(m.resolvedModel) ?? modelLabel(r?.modelId);
       if (promptTokens === null && outputTokens === null) {
         if (journal && stableSession && id && r.timestamp != null && !times.has(id)) {
           const at = eventTimestamp(r.timestamp);
-          times.set(id, at);
+          times.set(id, { at, model });
           journalTimes.set(sessionId, times);
           const existing = seen.get(id);
-          if (existing && existing.created_at === undefined) existing.created_at = at;
+          if (existing && existing.created_at === undefined && compatibleModels(existing.model, model)) {
+            existing.created_at = at;
+          }
         }
         continue;
       }
@@ -375,13 +385,14 @@ async function importVscodeChat(vscodeUserDir) {
       // name, negative amount or malformed decimal must not create spend.
       const mult = typeof details === 'string'
         ? /(?:^|[\s•·])(\d+(?:\.\d+)?|\.\d+)[x×]\s*$/.exec(details) : null;
+      const time = id ? times.get(id) : undefined;
       const row = {
         session_id: sessionId,
         request_id: id,
-        created_at: id && times.has(id) && (!journal || r.timestamp == null)
-          ? times.get(id)
+        created_at: time && compatibleModels(time.model, model) && (!journal || r.timestamp == null)
+          ? time.at
           : r.timestamp == null ? undefined : eventTimestamp(r.timestamp),
-        model: modelLabel(m.resolvedModel) ?? modelLabel(r.modelId),
+        model,
         details,
         multiplier: mult ? measurement(Number(mult[1])) : null,
         prompt_tokens: promptTokens,
@@ -396,9 +407,11 @@ async function importVscodeChat(vscodeUserDir) {
       if (previous) {
         // A retry can reuse a request ID on a different model. Only fill
         // missing token counts when the model identities do not conflict.
-        if (previous.model == null || row.model == null || previous.model === row.model) {
+        if (compatibleModels(previous.model, row.model)) {
           previous.prompt_tokens ??= promptTokens;
           previous.output_tokens ??= outputTokens;
+          // Only missing dates can be filled. A future date is deliberately null.
+          if (previous.created_at === undefined) previous.created_at = row.created_at;
         }
         previous.model ??= row.model;
         // Do not attribute timing or pricing to a retry on another model.
@@ -409,11 +422,6 @@ async function importVscodeChat(vscodeUserDir) {
             previous.details = row.details;
             previous.multiplier = row.multiplier;
           }
-        }
-        // Only a missing time can be filled. A future journal time is deliberately
-        // stored as null and must stay out of dated reports until a later rebuild.
-        if (previous.created_at === undefined && row.created_at !== undefined) {
-          previous.created_at = row.created_at;
         }
         continue;
       }
