@@ -280,6 +280,25 @@ test('output speed uses matching token and elapsed-time measurements', async (t)
   assert.equal((await getDetails(f.dbPath, 'all', f.outPath)).totals.outputTokensPerSec, null);
 });
 
+test('calendar breakdowns agree across local midnight and count each monthly session once', async (t) => {
+  const f = fixture(t);
+  await f.rebuild();
+  f.createStore();
+  execFileSync('sqlite3', [f.dbPath, `
+    INSERT INTO assistant_usage_events (session_id, created_at, total_nano_aiu, input_tokens, output_tokens) VALUES
+      ('first', datetime('2025-01-05 23:59:59', 'utc'), 1000000000, 10, 4),
+      ('first', datetime('2025-01-06 00:00:00', 'utc'), 0, 12, 3),
+      ('second', datetime('2025-01-06 00:30:00', 'utc'), NULL, 3, 1),
+      (' ', datetime('2025-02-02 23:30:00', 'utc'), 2000000000, NULL, NULL);
+  `]);
+  const d = await getDetails(f.dbPath, 'all', f.outPath);
+  assert.deepEqual(d.hourly.map(r => [r.hour, r.calls, r.credits]), [[0, 2, 0], [23, 2, 3]]);
+  assert.deepEqual(d.weekday.map(r => [r.weekday, r.days]), [[0, 2], [1, 1]]);
+  assert.deepEqual(d.daily.map(r => [r.day, r.sessions]), [['2025-02-02', 0], ['2025-01-06', 2], ['2025-01-05', 1]]);
+  assert.deepEqual(d.monthly.map(r => [r.month, r.sessions, r.activeDays, r.inputTokens, r.outputTokens]),
+    [['2025-02', 0, 1, null, null], ['2025-01', 2, 2, 25, 8]]);
+});
+
 test('Monday-based weeks stay together across both ISO year boundaries', async (t) => {
   const f = fixture(t);
   await f.rebuild();

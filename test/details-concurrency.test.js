@@ -10,10 +10,12 @@ function fixture() {
   let active = 0;
   let peak = 0;
   let started = 0;
+  let calendarReads = 0;
   /** @param {string} command @param {string[]} args @param {unknown} options @param {Function} done */
   function execFile(command, args, options, done) {
     assert.equal(command, 'sqlite3');
     started++;
+    if (args.at(-1)?.includes("e.created_at, 'localtime'")) calendarReads++;
     peak = Math.max(peak, ++active);
     setImmediate(() => {
       active--;
@@ -26,7 +28,7 @@ function fixture() {
     require: (/** @type {string} */ name) => name === 'child_process' ? { execFile } : require(name),
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../usage'), 'utf8'), sandbox);
-  return { ...sandbox.module.exports, stats: () => ({ active, peak, started }) };
+  return { ...sandbox.module.exports, stats: () => ({ active, peak, started, calendarReads }) };
 }
 
 test('overlapping detail views share a bounded SQLite process budget', async () => {
@@ -34,6 +36,7 @@ test('overlapping detail views share a bounded SQLite process budget', async () 
   const views = await Promise.all([getDetails('one.db', 'all'), getDetails('two.db', 'today')]);
   assert.deepEqual(views.map(view => view.period), ['all', 'today']);
   assert.ok(stats().started > 30);
+  assert.equal(stats().calendarReads, 2);
   assert.equal(stats().active, 0);
   assert.ok(stats().peak <= 3, 'peak SQLite processes: ' + stats().peak);
 });

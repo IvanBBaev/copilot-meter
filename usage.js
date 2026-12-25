@@ -288,6 +288,7 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
   // Unattributed calls still count towards spend, but cannot identify a session or turn.
   const identified = `trim(e.session_id, ${SQL_WHITESPACE}) <> ''`;
   const sessionCount = `COUNT(DISTINCT e.session_id) FILTER (WHERE ${identified})`;
+  const calendarTotals = `COUNT(*) AS calls, COUNT(total_nano_aiu) AS pricedCalls, SUM(total_nano_aiu) ${CR} AS credits`;
   const datedCalls = `ev e, p WHERE ${datedFilter}`;
   // Both sums must describe the same calls. Use full duration when first-token timing is absent.
   const generationMs = '(e.duration_ms - COALESCE(e.time_to_first_token_ms, 0))';
@@ -319,8 +320,8 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
 
   const [
     totals, percentiles, byTokenType, byInitiator, byEffort, byModel, byFinish, byContext,
-    byRepo, topSessions, topPrompts, hourly, weekday, daily, weekly, files, refs, prompts,
-    monthly, vscTotals, vscByModel, vscDaily, vscByWorkspace,
+    byRepo, topSessions, topPrompts, calendar, files, refs, prompts,
+    vscTotals, vscByModel, vscDaily, vscByWorkspace,
   ] = await Promise.all([
     q(`WITH ${P} SELECT
         COUNT(*) AS calls,
@@ -423,25 +424,38 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       SELECT top.*, substr(${promptText}, 1, 160) AS prompt, s.cwd AS cwd
       FROM top LEFT JOIN trn t ON t.session_id = top.sid AND t.turn_index = top.turn
       LEFT JOIN ses s ON s.id = top.sid ORDER BY top.credits DESC`),
-    q(`WITH ${P} SELECT CAST(strftime('%H', e.created_at, 'localtime') AS INT) AS hour, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
-        SUM(e.total_nano_aiu) ${CR} AS credits
-      FROM ${datedCalls} GROUP BY hour ORDER BY hour`),
-    q(`WITH ${P} SELECT CAST(strftime('%w', e.created_at, 'localtime') AS INT) AS weekday, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT date(e.created_at, 'localtime')) AS days
-      FROM ${datedCalls} GROUP BY weekday ORDER BY weekday`),
-    q(`WITH ${P} SELECT date(e.created_at, 'localtime') AS day, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
-        SUM(e.output_tokens) AS outputTokens, ${sessionCount} AS sessions
-      FROM ${datedCalls} GROUP BY day ORDER BY day DESC LIMIT 3700`),
-    q(`WITH ${P}, dated AS (
-        SELECT date(e.created_at, 'localtime') AS day, e.total_nano_aiu AS cost FROM ${datedCalls}
+    // macOS localtime conversion is expensive. Share one conversion per call
+    // and one consistent read across the five calendar breakdowns.
+    q(`WITH ${P}, local AS MATERIALIZED (
+        SELECT datetime(e.created_at, 'localtime') AS stamp, e.session_id, e.total_nano_aiu,
+               e.input_tokens, e.output_tokens FROM ${datedCalls}
+      ), days AS NOT MATERIALIZED (
+        SELECT *, substr(stamp, 1, 10) AS day FROM local
       ), weeks AS (
-        -- The Thursday determines the ISO week-year, even on SQLite versions without %G and %V.
-        SELECT day, cost, date(day, '-3 days', 'weekday 4') AS thursday FROM dated
+        -- The Thursday determines the ISO week-year, even without %G and %V.
+        SELECT day, total_nano_aiu, date(day, '-3 days', 'weekday 4') AS thursday FROM days
+      ), buckets AS (
+        SELECT 'hour' AS kind, CAST(substr(stamp, 12, 2) AS INT) AS label,
+          ${calendarTotals}, NULL AS sessions, NULL AS inputTokens, NULL AS outputTokens,
+          NULL AS activeDays, NULL AS fromDay FROM local GROUP BY label
+        UNION ALL
+        SELECT 'weekday', CAST(strftime('%w', day) AS INT), ${calendarTotals},
+          NULL, NULL, NULL, COUNT(DISTINCT day), NULL FROM days GROUP BY 2
+        UNION ALL
+        SELECT * FROM (
+          SELECT 'day', day, ${calendarTotals}, ${sessionCount}, SUM(input_tokens), SUM(output_tokens),
+            NULL, NULL FROM days e GROUP BY day ORDER BY day DESC LIMIT 3700
+        )
+        UNION ALL
+        SELECT * FROM (
+          SELECT 'week', strftime('%Y-W', thursday) || printf('%02d', 1 + (strftime('%j', thursday) - 1) / 7),
+            ${calendarTotals}, NULL, NULL, NULL, NULL, MIN(day) FROM weeks GROUP BY 2 ORDER BY 2 DESC LIMIT 520
+        )
+        UNION ALL
+        SELECT 'month', substr(day, 1, 7), ${calendarTotals}, ${sessionCount}, SUM(input_tokens),
+          SUM(output_tokens), COUNT(DISTINCT day), NULL FROM days e GROUP BY 2
       )
-      SELECT strftime('%Y-W', thursday) || printf('%02d', 1 + (strftime('%j', thursday) - 1) / 7) AS week,
-        MIN(day) AS fromDay, COUNT(*) AS calls, COUNT(cost) AS pricedCalls, SUM(cost) ${CR} AS credits
-      FROM weeks GROUP BY week ORDER BY week DESC LIMIT 520`),
+      SELECT * FROM buckets ORDER BY kind, label DESC`),
     q(`WITH ${P} SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
       FROM session_files f, p WHERE ${fileFilter} GROUP BY tool ORDER BY files DESC`),
     q(`WITH ${P} SELECT r.ref_type AS refType, COUNT(*) AS count
@@ -460,10 +474,6 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
       SELECT (SELECT COUNT(*) FROM submitted) AS prompts, COUNT(*) AS matchedPrompts,
         COALESCE(SUM(calls), 0) AS promptCalls,
         CASE WHEN SUM(priced) = SUM(calls) THEN SUM(cost) ${CR} END AS promptCredits FROM matched`),
-    q(`WITH ${P} SELECT strftime('%Y-%m', e.created_at, 'localtime') AS month, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
-        SUM(e.total_nano_aiu) ${CR} AS credits, ${sessionCount} AS sessions,
-        COUNT(DISTINCT date(e.created_at, 'localtime')) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
-      FROM ${datedCalls} GROUP BY month ORDER BY month DESC`),
     chatQuery(`WITH ${P} SELECT COUNT(*) AS requests, COUNT(DISTINCT v.session_id) AS sessions,
         SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens,
         COALESCE(SUM(v.tool_rounds), 0) AS toolRounds, COUNT(v.tool_rounds) AS toolRoundSamples,
@@ -482,6 +492,23 @@ async function getDetails(dbPath, period, historyPath = '', opts = {}) {
         COUNT(DISTINCT v.session_id) AS sessions, SUM(v.prompt_tokens) AS promptTokens, SUM(v.output_tokens) AS outputTokens
       FROM ${chats} GROUP BY 1 ORDER BY promptTokens DESC LIMIT ${TOP}`),
   ]);
+
+  const hourly = [], weekday = [], daily = [], weekly = [], monthly = [];
+  for (const { kind, label, sessions, inputTokens, outputTokens, activeDays, fromDay, ...totals } of calendar) {
+    switch (kind) {
+      case 'hour': hourly.push({ hour: label, ...totals }); break;
+      case 'weekday': weekday.push({ weekday: label, days: activeDays, ...totals }); break;
+      case 'day':
+        daily.push({ day: label, sessions, inputTokens, outputTokens, ...totals });
+        break;
+      case 'week':
+        weekly.push({ week: label, fromDay, ...totals });
+        break;
+      case 'month': monthly.push({ month: label, activeDays, sessions, inputTokens, outputTokens, ...totals }); break;
+    }
+  }
+  hourly.reverse();
+  weekday.reverse();
 
   return {
     period,
