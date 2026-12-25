@@ -259,13 +259,17 @@ function eventTimestamp(value) {
   if (typeof value !== 'number' && typeof value !== 'string') return null;
   if (typeof value === 'string') {
     // Date treats short numeric strings as months or years and rolls invalid
-    // days into the next month. Check the source date before applying its offset.
+    // days into the next month. A bare year-month would silently become the
+    // first of that month. Check the source date before applying its offset.
     const text = value.trim();
-    if (/^[+-]?\d+(?:\.\d+)?$/.test(text)) return null;
-    const day = /^\d{4}-\d{2}-\d{2}/.exec(text)?.[0];
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(text) || /^\d{4}[-/]\d{1,2}$/.test(text)) return null;
+    const day = /^(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?!\d)/.exec(text);
     if (day) {
-      const midnight = new Date(day + 'T00:00:00Z');
-      if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(day)) return null;
+      const [y, m, d] = [day[1], day[3], day[4]].map(Number);
+      const midnight = new Date(0);
+      midnight.setUTCFullYear(y, m - 1, d);
+      if (midnight.getUTCFullYear() !== y || midnight.getUTCMonth() !== m - 1
+        || midnight.getUTCDate() !== d) return null;
     }
   }
   const date = new Date(value);
