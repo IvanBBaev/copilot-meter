@@ -467,10 +467,10 @@ function activate(context) {
     if (m > mPrev) {
       context.globalState.update(monthKey, m);
       if (d > dPrev) context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${m}% of the monthly AI credits used — ${coveredCost(summary, 'month', usd(summary.monthCredits, cfg))} this month, ${coveredCost(summary, 'day', usd(summary.dayCredits, cfg))} today.`, 'Details').then(openDetails);
+      vscode.window.showWarningMessage(`Copilot: ${coveredPercent(summary, 'month', formatBudgetPercent(status.monthPct) + '%')} of the monthly AI credits used — ${coveredCost(summary, 'month', usd(summary.monthCredits, cfg))} this month, ${coveredCost(summary, 'day', usd(summary.dayCredits, cfg))} today.`, 'Details').then(openDetails);
     } else if (d > dPrev) {
       context.globalState.update(dayKey, d);
-      vscode.window.showWarningMessage(`Copilot: ${d}% of today's budget used — ${coveredCost(summary, 'day', usd(summary.dayCredits, cfg))} today.`, 'Details').then(openDetails);
+      vscode.window.showWarningMessage(`Copilot: ${coveredPercent(summary, 'day', formatBudgetPercent(status.dayPct) + '%')} of today's budget used — ${coveredCost(summary, 'day', usd(summary.dayCredits, cfg))} today.`, 'Details').then(openDetails);
     }
   }
 

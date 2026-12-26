@@ -347,6 +347,19 @@ test('budget and session warnings are independent per store, including when swit
   assert.doesNotMatch(JSON.stringify([...state]), /second|fixture|session-store/);
 });
 
+test('threshold warnings show the actual covered percent, not the threshold', async () => {
+  const monthly = fixture({ notifyThresholds: true, monthlyBudget: 100, workdays: 20 }, { dayCredits: 1, monthCredits: 80 });
+  const daily = fixture(
+    { notifyThresholds: true, monthlyBudget: 100, workdays: 20 },
+    { dayCredits: 8, monthCredits: 20, pricing: { day: 'partial', month: 'partial' } },
+  );
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.match(monthly.warnings[0], /^Copilot: 80% of the monthly AI credits used/);
+  assert.match(daily.warnings[0], /^Copilot: at least 160% of today's budget used/);
+});
+
 test('a new monthly warning preserves the highest daily warning after a correction', async () => {
   const summary = { dayCredits: 10, monthCredits: 20 };
   const { commands, warnings } = fixture({ notifyThresholds: true, monthlyBudget: 100, workdays: 20 }, summary);
