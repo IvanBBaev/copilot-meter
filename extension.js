@@ -675,7 +675,9 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
       : '<p class="muted">No data for this period.</p>';
 
   /** @param {Record<string, any>} row */
-  const groupCost = (row) => $(row.credits) + pricingNote(row.pricedCalls, row.calls);
+  const groupCostText = (row) => usd(row.credits, cfg) + pricingNote(row.pricedCalls, row.calls);
+  /** @param {Record<string, any>} row */
+  const groupCost = (row) => escapeHtml(groupCostText(row));
   /** @param {Record<string, any>} row */
   const completeCost = (row) => row.credits != null && (row.pricedCalls == null || row.pricedCalls === row.calls);
   /** @param {Record<string, any>} row */
@@ -771,31 +773,31 @@ function detailsHtml(summary, status, d, cfg, history, pausedUntil, historyFaile
     ['Where the cost goes: token type', table(['Token type', '#Tokens', '#Cost', '#Share', ''],
       d.byTokenType.map((r) => `<tr><td>${escapeHtml(TOKEN_TYPES.get(r.tokenType) ?? r.tokenType)}</td><td class="n">${tokens(r.tokens)}</td><td class="n">${$(r.credits)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byTokenType), usd(r.credits, cfg))}</tr>`))],
     ['Who made the calls', table(['Initiator', '#Calls', '#Avg context', '#Cost', '#Share', ''],
-      d.byInitiator.map((r) => `<tr><td>${escapeHtml(r.initiator)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byInitiator), usd(r.credits, cfg))}</tr>`))],
+      d.byInitiator.map((r) => `<tr><td>${escapeHtml(r.initiator)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byInitiator), groupCostText(r))}</tr>`))],
     ['Reasoning effort', table(['Effort', '#Calls', '#Avg context', '#Reasoning tokens', '#Cost', '#Share', ''],
-      d.byEffort.map((r) => `<tr><td>${escapeHtml(r.effort)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${tokens(r.reasoningTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byEffort), usd(r.credits, cfg))}</tr>`))],
+      d.byEffort.map((r) => `<tr><td>${escapeHtml(r.effort)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.avgContext)}</td><td class="n">${tokens(r.reasoningTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byEffort), groupCostText(r))}</tr>`))],
     ['Models', table(['Model', '#Calls', '#Avg user multiplier', '#Input', '#Cache read', '#Output', '#Avg latency', '#Cost', '#Share', ''],
-      d.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${averageMultiplier(r)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.cacheReadTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${duration(r.avgDurationMs)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byModel), usd(r.credits, cfg))}</tr>`))],
+      d.byModel.map((r) => `<tr><td>${escapeHtml(r.model)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${averageMultiplier(r)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.cacheReadTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${duration(r.avgDurationMs)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byModel), groupCostText(r))}</tr>`))],
     ['Context size per call', table(['Context', '#Calls', '#Avg cost per call', '#Cost', '#Share', ''],
-      d.byContext.map((r) => `<tr><td>${CONTEXT_BUCKETS[/** @type {keyof typeof CONTEXT_BUCKETS} */ (r.bucket)]}</td><td class="n">${int.format(r.calls)}</td><td class="n">${completeCost(r) ? $(r.avgCredits) : '—'}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byContext), usd(r.credits, cfg))}</tr>`))],
+      d.byContext.map((r) => `<tr><td>${CONTEXT_BUCKETS[/** @type {keyof typeof CONTEXT_BUCKETS} */ (r.bucket)]}</td><td class="n">${int.format(r.calls)}</td><td class="n">${completeCost(r) ? $(r.avgCredits) : '—'}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byContext), groupCostText(r))}</tr>`))],
     ['Finish reasons', table(['Reason', '#Calls', '#Cost', '#Share'],
       d.byFinish.map((r) => `<tr><td>${escapeHtml(r.finishReason)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td></tr>`))],
     ['Repositories', table(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share', ''],
-      d.byRepo.map((r) => `<tr><td>${escapeHtml(r.repo)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byRepo), usd(r.credits, cfg))}</tr>`))],
+      d.byRepo.map((r) => `<tr><td>${escapeHtml(r.repo)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byRepo), groupCostText(r))}</tr>`))],
     ['Most expensive sessions', table(['Session', 'Folder', '#Prompts', '#Calls', '#Files', '#Max context', 'Effort', '#Cost', 'Last call'],
       d.topSessions.map((r) => `<tr><td class="wrap" title="${escapeHtml(r.id)}">${cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : escapeHtml((r.summary || r.id).slice(0, 110))}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.prompts)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${int.format(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${escapeHtml(r.effort || '—')}</td><td class="n">${groupCost(r)}</td><td>${escapeHtml(localTime(r.lastAt))}</td></tr>`))],
     ['Most expensive prompts', table(['Prompt', 'Folder', '#Calls', 'Ran for', '#Cost'],
       d.topPrompts.map((r) => `<tr><td class="wrap" title="${escapeHtml(`${r.sid} · turn ${r.turn}`)}">${cfg.hidePrompts ? `<span class="muted">(hidden · turn ${r.turn})</span>` : escapeHtml(r.prompt || `(turn ${r.turn})`)}</td><td>${escapeHtml(path.basename(r.cwd || ''))}</td><td class="n">${int.format(r.calls)}</td><td>${duration(Date.parse(r.lastAt) - Date.parse(r.firstAt))}</td><td class="n">${groupCost(r)}</td></tr>`))],
     ['Hour of day', table(['Hour', '#Calls', '#Cost', ''],
-      d.hourly.map((r) => `<tr><td>${String(r.hour).padStart(2, '0')}:00</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td>${bar(r.credits, maxOf(d.hourly), `${String(r.hour).padStart(2, '0')}:00 · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.hourly.map((r) => `<tr><td>${String(r.hour).padStart(2, '0')}:00</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td>${bar(r.credits, maxOf(d.hourly), `${String(r.hour).padStart(2, '0')}:00 · ${groupCostText(r)}`)}</tr>`))],
     ['Day of week', table(['Day', '#Days', '#Calls', '#Cost', '#Avg per day', ''],
-      d.weekday.map((r) => `<tr><td>${WEEKDAYS[r.weekday]}</td><td class="n">${int.format(r.days)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td><td class="n">${!completeCost(r) ? '—' : $(Number(r.credits) / Math.max(1, Number(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), usd(r.credits, cfg))}</tr>`))],
+      d.weekday.map((r) => `<tr><td>${WEEKDAYS[r.weekday]}</td><td class="n">${int.format(r.days)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td><td class="n">${!completeCost(r) ? '—' : $(Number(r.credits) / Math.max(1, Number(r.days)))}</td>${bar(r.credits, maxOf(d.weekday), groupCostText(r))}</tr>`))],
     ['Daily', table(['Day', '#Sessions', '#Calls', '#Input', '#Output', '#Cost', '#vs daily budget', ''],
-      d.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${budgetLabel(r, cfg.workdays)}</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.daily.map((r) => `<tr><td>${escapeHtml(r.day)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${budgetLabel(r, cfg.workdays)}</td>${bar(r.credits, maxOf(d.daily), `${r.day} · ${groupCostText(r)}`)}</tr>`))],
     ['Weekly', table(['Week', 'From', '#Calls', '#Cost', ''],
-      d.weekly.map((r) => `<tr><td>${escapeHtml(r.week)}</td><td>${escapeHtml(r.fromDay)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td>${bar(r.credits, maxOf(d.weekly), usd(r.credits, cfg))}</tr>`))],
+      d.weekly.map((r) => `<tr><td>${escapeHtml(r.week)}</td><td>${escapeHtml(r.fromDay)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${groupCost(r)}</td>${bar(r.credits, maxOf(d.weekly), groupCostText(r))}</tr>`))],
     ['Monthly', table(['Month', '#Active days', '#Sessions', '#Calls', '#Input', '#Cost', '#vs budget', ''],
-      d.monthly.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td class="n">${int.format(r.activeDays)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${budgetLabel(r)}</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${usd(r.credits, cfg)}`)}</tr>`))],
+      d.monthly.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td class="n">${int.format(r.activeDays)}</td><td class="n">${int.format(r.sessions)}</td><td class="n">${int.format(r.calls)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${groupCost(r)}</td><td class="n">${budgetLabel(r)}</td>${bar(r.credits, maxOf(d.monthly), `${r.month} · ${groupCostText(r)}`)}</tr>`))],
   ];
 
   // VS Code Chat records tokens per request but no cost, so it gets its own section without dollars.

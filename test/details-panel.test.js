@@ -784,6 +784,16 @@ test('partial breakdowns show subtotals without full cost shares or context aver
   }
 });
 
+test('renderDetails shows partial cost in chart tooltips', async () => {
+  const html = await renderDetails({
+    byModel: [{ model: 'demo', calls: 3, pricedCalls: 2, credits: 200 }],
+    daily: [{ day: 'example-day', calls: 3, pricedCalls: 2, credits: 200 }],
+  });
+
+  assert.ok(html.includes('title="$2.00 · partial cost (2 of 3 calls priced)"'));
+  assert.ok(html.includes('title="example-day · $2.00 · partial cost (2 of 3 calls priced)"'));
+});
+
 test('incomplete calendar costs cannot imply full daily averages or budget percentages', async () => {
   const sample = { calls: 3, pricedCalls: 2, credits: 200 };
   const html = await renderDetails({
