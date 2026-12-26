@@ -166,6 +166,23 @@ function hideHomes(v) {
 }
 
 /**
+ * Count code points like SQLite substr, after shortening home paths.
+ * @param {unknown} value
+ * @param {number} limit
+ */
+function excerpt(value, limit) {
+  const text = hideHomes(value);
+  let end = 0;
+  let count = 0;
+  for (const ch of text) {
+    if (count === limit) break;
+    end += ch.length;
+    count++;
+  }
+  return text.slice(0, end);
+}
+
+/**
  * The last part of a folder path or URI, so an export does not reveal where it is or the user name;
  * a home folder becomes "~". Repository names ("owner/name") are returned as they are.
  * @param {unknown} v
@@ -316,7 +333,7 @@ function markdownReport(d, ctx) {
     ['Session', 'Folder', ...(withText ? ['Summary'] : []), '#Calls', '#Cost', 'Last call (UTC)'],
     list('topSessions').map((r) => [
       mdCell(r.id), mdCell(folderName(r.cwd)),
-      ...(withText ? [mdCell(hideHomes(r.summary).slice(0, 110))] : []),
+      ...(withText ? [mdCell(excerpt(r.summary, 110))] : []),
       n(r.calls), groupUsd(r, cfg), mdCell(String(r.lastAt || '').slice(0, 16).replace('T', ' ')),
     ])
   ));
@@ -324,7 +341,7 @@ function markdownReport(d, ctx) {
   if (!withText) out.push('Prompt text is not included in this export.\n');
   out.push(mdTable(
     ['Session', '#Turn', ...(withText ? ['Prompt'] : []), '#Calls', '#Cost'],
-    list('topPrompts').map((r) => [mdCell(r.sid), n(r.turn), ...(withText ? [mdCell(hideHomes(r.prompt).slice(0, 160))] : []), n(r.calls), groupUsd(r, cfg)])
+    list('topPrompts').map((r) => [mdCell(r.sid), n(r.turn), ...(withText ? [mdCell(excerpt(r.prompt, 160))] : []), n(r.calls), groupUsd(r, cfg)])
   ));
 
   out.push('## Daily\n');

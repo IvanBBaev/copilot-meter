@@ -64,6 +64,19 @@ test('SEC-10: no prompt text or session summary unless asked for', () => {
   assert.match(withText, /SECRET SUMMARY/);
 });
 
+test('Markdown excerpts preserve the last code point at both character limits', () => {
+  const prompt = 'p'.repeat(159) + '🌍';
+  const summary = 's'.repeat(109) + '🚀';
+  const md = ex.markdownReport({
+    ...details,
+    topSessions: [{ ...details.topSessions[0], summary: summary + 'omitted' }],
+    topPrompts: [{ ...details.topPrompts[0], prompt: prompt + 'omitted' }],
+  }, { title: 'Report', label: 'This month', range, cfg, includePrompts: true, now: NOW });
+  assert.ok(md.includes(prompt));
+  assert.ok(md.includes(summary));
+  assert.doesNotMatch(md, /omitted/);
+});
+
 test('6.5: the Markdown report has a summary, budget and breakdown tables', () => {
   const md = ex.markdownReport(details, { title: 'Copilot Meter: monthly report', label: 'This billing month', range, cfg, includePrompts: false, now: NOW, budget: { budgetCredits: 1900, usedPct: 26.3, forecastCredits: 700, overCredits: 0 } });
   assert.match(md, /^# Copilot Meter: monthly report\n/);
