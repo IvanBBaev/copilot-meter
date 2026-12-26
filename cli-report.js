@@ -308,14 +308,22 @@ function table(headers, rows, align) {
 
 /**
  * One line of text without control characters (a session title must not drive the terminal),
- * shortened to `max` characters.
+ * shortened to `max` Unicode code points including the ellipsis.
  * @param {string} s
  * @param {number} max
  */
 function clip(s, max) {
   // eslint-disable-next-line no-control-regex
   const flat = s.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  if (max <= 0) return '';
+  if (flat.length <= max) return flat;
+  let end = 0;
+  let count = 0;
+  for (const ch of flat) {
+    if (++count > max) return `${flat.slice(0, end)}…`;
+    if (count < max) end += ch.length;
+  }
+  return flat;
 }
 
 /** @param {string} iso */

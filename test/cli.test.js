@@ -456,6 +456,14 @@ test('P4-11: control characters of session texts do not reach the terminal', () 
   assert.equal(clip('a\x1b[31mred\x07\x9b2J\nb', 60), 'a [31mred 2J b');
 });
 
+test('CLI excerpts count whole Unicode code points including the ellipsis', () => {
+  assert.equal(clip('a😀bc', 3), 'a😀…');
+  assert.equal(clip('a😀b', 3), 'a😀b');
+  assert.equal(clip('😀', 1), '😀');
+  assert.equal(clip('😀b', 1), '…');
+  assert.equal(clip('a', 0), '');
+});
+
 test('watch validates --interval and needs the store', () => {
   assert.deepEqual(parseWatchArgs([]), { ok: true, interval: 10 });
   assert.deepEqual(parseWatchArgs(['--interval=30']), { ok: true, interval: 30 });
