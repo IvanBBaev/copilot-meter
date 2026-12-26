@@ -55,6 +55,9 @@ jobs:
         run: npm run check
 
       - name: Test
+        # As in ci.yml. Without TZ, Windows keeps the zone a test has set after the test removes it.
+        env:
+          TZ: UTC
         run: npm run test:ci
 
   build:

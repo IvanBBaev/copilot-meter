@@ -7,6 +7,10 @@ dates are those of the first commit.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-26
+
+The same extension and command line as 0.5.1; only the release process changed. First version on npm.
+
 ## [0.5.1] - 2026-12-26
 
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
@@ -229,7 +233,8 @@ The extension is now called **Copilot Meter** everywhere; until 0.5.0 its displa
 
 - Status bar item with the dollar cost of Copilot CLI usage next to the Copilot icon.
 
-[Unreleased]: https://github.com/IvanBBaev/copilot-meter/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/IvanBBaev/copilot-meter/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/IvanBBaev/copilot-meter/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/IvanBBaev/copilot-meter/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/IvanBBaev/copilot-meter/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/IvanBBaev/copilot-meter/releases/tag/v0.4.0

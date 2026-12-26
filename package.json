@@ -2,7 +2,7 @@
   "name": "copilot-meter",
   "displayName": "Copilot Meter",
   "description": "See what GitHub Copilot CLI costs you in dollars, next to the Copilot icon, with budget alerts, opt-in hard stops and a full usage breakdown. Not affiliated with GitHub or Microsoft.",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "ivanbbaev",
   "author": "Ivan Baev",
   "license": "GPL-3.0-only",
