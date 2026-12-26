@@ -1513,3 +1513,17 @@ test('blank turns retain spend without skewing prompt averages or hiding the fir
   assert.equal(topSessions.find(row => row.id === 'archive')?.summary, 'First request');
   assert.deepEqual(topPrompts.map(row => row.prompt), ['Real', null, 'First request', null]);
 });
+
+test('subcommand help does not require a store or modify the Copilot home', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-help-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cli = path.join(__dirname, '../bin/cli.js');
+  const env = { ...process.env, COPILOT_HOME: home };
+  const usage = execFileSync(process.execPath, [cli, '--help'], { env, encoding: 'utf8' });
+  assert.match(usage, /Usage:/);
+  for (const args of [['report', '--json', '--help'], ['report', '-h'], ['install-hook', '--help'], ['uninstall-hook', '-h']]) {
+    const output = execFileSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' });
+    assert.equal(output, usage);
+    assert.deepEqual(fs.readdirSync(home), []);
+  }
+});

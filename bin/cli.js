@@ -134,6 +134,12 @@ async function report(asJson) {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
+  // Resolve help before dispatch so asking about a command cannot change files.
+  const subcommand = cmd === 'report' || cmd === 'install-hook' || cmd === 'uninstall-hook';
+  if (subcommand && (rest.includes('--help') || rest.includes('-h'))) {
+    help();
+    return;
+  }
   switch (cmd) {
     case 'install-hook':
       installHook();
