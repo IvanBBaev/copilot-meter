@@ -16,7 +16,7 @@ Markdown file there would be rendered as a public page of the landing site.
 | `attest` | Ubuntu | `id-token`, `attestations: write` | none | signed SLSA build provenance for every file in `SHA256SUMS` |
 | `marketplace` | Ubuntu, env `release` | `id-token: write` | `VSCE_PAT` (optional fallback) | `vsce publish --oidc --skip-duplicate` |
 | `open-vsx` | Ubuntu, env `release` | `id-token: write` | `OVSX_PAT` (first publish only) | `ovsx publish --skip-duplicate`, trusted publishing when no token is set |
-| `npm` | Ubuntu, env `release` | `id-token: write` | none | `npm publish` of the built tarball through trusted publishing (provenance is automatic); skipped when the version is already on npm |
+| `npm` | Ubuntu, env `release` | `id-token: write` | `NPM_TOKEN` (first publish only) | `npm publish` of the built tarball through trusted publishing (provenance is automatic); skipped when the version is already on npm |
 | `github-release` | Ubuntu, env `release` | `contents: write` | none (`GITHUB_TOKEN`) | creates the release for the tag, or replaces the assets of an existing one |
 
 - The four publish jobs run only on a tag and never on a dry run. Each waits for approval in the
@@ -65,7 +65,8 @@ Settings -> Environments -> New environment -> `release`:
   - `VSCE_PAT`: do **not** create it unless Marketplace trusted publishing fails (step 3). It must be an
     Azure DevOps PAT with organisation "All accessible organizations" and scope Marketplace -> Manage, and
     that kind of PAT stops working on 2027-01-27.
-- Delete any repository-level `VSCE_PAT`, `OVSX_PAT` or `NPM_TOKEN` secret left from the old workflow
+- Delete any repository-level `VSCE_PAT` or `OVSX_PAT` secret left from the old workflow, and `NPM_TOKEN` once
+  the first version is on npm (step 5)
   (Settings -> Secrets and variables -> Actions).
 
 ### 2. GitHub: rulesets
@@ -113,7 +114,10 @@ signed.
    runs `ovsx publish --trusted-publishing`. The extension must always keep at least one active version
    on Open VSX, or the token exchange fails.
 
-### 5. npm: first version by hand, then trusted publishing
+### 5. npm: first version with a token or by hand, then trusted publishing
+
+With an `NPM_TOKEN` secret (a granular token that may publish new packages and bypasses 2FA) the `npm` job
+publishes the first version; delete the secret and the token afterwards and go on with point 3. Without it:
 
 A trusted publisher can only be configured on a package that exists, so the very first version of
 `copilot-meter` is published once from your machine, with the exact tarball the workflow built:

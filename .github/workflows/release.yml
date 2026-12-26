@@ -12,7 +12,7 @@ name: Release
 # Authentication is secretless where the registry supports it (OIDC trusted publishing):
 #   Marketplace  vsce --oidc; optional fallback secret VSCE_PAT (Azure DevOps PAT, retiring 2027-01-27)
 #   Open VSX     ovsx trusted publishing; secret OVSX_PAT needed only until the extension exists there
-#   npm          trusted publishing only; no npm token
+#   npm          trusted publishing; secret NPM_TOKEN needed only until the package exists there
 # All secrets live in the "release" environment, never at repository level.
 
 on:
@@ -273,6 +273,7 @@ jobs:
         env:
           NAME: ${{ needs.build.outputs.name }}
           VERSION: ${{ needs.build.outputs.version }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
           cd dist
@@ -282,6 +283,15 @@ jobs:
           if [ "$published" = "$VERSION" ]; then
             echo "$NAME@$VERSION is already on npm, nothing to do"
             exit 0
+          fi
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "Authenticating with the NPM_TOKEN secret"
+            # npm expands the variable itself, so the token is never written to disk.
+            echo '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' > "$RUNNER_TEMP/npmrc"
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+          else
+            unset NPM_TOKEN
+            echo "Authenticating with npm trusted publishing (OIDC)"
           fi
           npm publish "./$NAME-$VERSION.tgz" --access public
 
