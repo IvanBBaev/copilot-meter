@@ -1290,12 +1290,17 @@ test('CLI reports distinguish unpriced, free, partial and empty time windows', a
     INSERT INTO assistant_usage_events (id, session_id, created_at, total_nano_aiu)
     VALUES (2, 'sample', datetime('now'), 0);
   `]);
-  assert.match(report(), /Last hour\s+\$0\.00\s+0 credits \(partial\)/);
+  const partialText = report();
+  assert.match(partialText, /Last hour\s+\$0\.00\s+0 credits \(partial\)/);
+  assert.match(partialText, /Today\s+.*· at least 0% of the .*daily budget \(partial\)/);
+  assert.match(partialText, /This month\s+.*· at least 0% \(partial\)/);
   const partial = reportJson();
   assert.equal(partial.summary.pricing?.month, 'partial');
   assert.equal(partial.status.forecastCredits, null);
   execFileSync('sqlite3', [db, 'UPDATE assistant_usage_events SET total_nano_aiu = 0']);
-  assert.doesNotMatch(report(), /partial|No recorded prices/);
+  const completeText = report();
+  assert.doesNotMatch(completeText, /partial|No recorded prices/);
+  assert.doesNotMatch(completeText, /at least/);
   const complete = reportJson();
   assert.equal(complete.summary.pricing?.month, 'complete');
   assert.equal(typeof complete.status.forecastCredits, 'number');

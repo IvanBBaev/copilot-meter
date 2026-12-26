@@ -120,9 +120,9 @@ async function report(asJson) {
     console.log(`${label.padEnd(12)}${value.padStart(12)}  ${text}`);
   }
   line('Last hour', 'hour', summary.hourCredits, `${formatSpentCredits(summary.hourCredits)} credits`);
-  line('Today', 'day', summary.dayCredits, `${formatSpentCredits(summary.dayCredits)} credits · ${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`);
+  line('Today', 'day', summary.dayCredits, `${formatSpentCredits(summary.dayCredits)} credits · ${summary.pricing?.day === 'partial' ? 'at least ' : ''}${formatBudgetPercent(status.dayPct)}% of the ${formatCredits(status.dayBudget)}-credit daily budget`);
   line('Last 7 days', 'week', summary.weekCredits, `${formatSpentCredits(summary.weekCredits)} credits`);
-  line('This month', 'month', summary.monthCredits, `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(budget.monthlyBudget)} credits · ${formatBudgetPercent(status.monthPct)}%`);
+  line('This month', 'month', summary.monthCredits, `${formatSpentCredits(summary.monthCredits)} / ${formatCredits(budget.monthlyBudget)} credits · ${summary.pricing?.month === 'partial' ? 'at least ' : ''}${formatBudgetPercent(status.monthPct)}%`);
   if (summary.pricing?.month === 'partial') console.log('Forecast               —  Incomplete monthly pricing');
   else line('Forecast', 'month', status.forecastCredits, 'at the current pace');
   const last = summary.lastSession;
