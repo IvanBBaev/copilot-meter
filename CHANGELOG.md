@@ -7,6 +7,8 @@ dates are those of the first commit.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
 **After updating:** reload or close every VS Code window, then run **Copilot Meter: Install / update
 Copilot CLI hook**. The hook is now version 11, and most changes to alerts and hard stops need it.
 
@@ -133,6 +135,7 @@ The extension is now called **Copilot Meter** everywhere; until 0.5.0 its displa
   working directory unless you add `--verbose`.
 - `report` shows the forecast with a range, or "not enough data yet".
 - `install-hook` takes `--runtime`, `--bash` and `--shell`, and tests the hook after installing it.
+- `--help` after a command prints the help and does nothing else.
 
 ### Fixed
 
@@ -153,13 +156,20 @@ The extension is now called **Copilot Meter** everywhere; until 0.5.0 its displa
 - A pause of the hard stops that ends on another day is shown with its date.
 - A price, token count or duration that was not recorded is shown as "—" (empty in CSV, `null` in JSON), not
   as 0, and a total with missing prices says "partial". Averages use only the calls that have both values.
+- While calls of a period have no recorded price, its percentage of the budget says "at least", and shares, the
+  forecast and what is left are shown as "—" (`null` in JSON).
+- The average multiplier of a model covers only your own requests, and says how many of them have none.
+- Models, efforts and other labels that differ only in the blanks around them are one group.
+- Old Copilot CLI logs: a reasoning effort that was reset is no longer carried on to later calls, and dates that
+  do not exist are treated as unknown.
+- VS Code chats: a retry on another model no longer lends its time to the request that was measured.
 - Budget percentages are rounded down: 100% means the budget is used up.
 - Usage dated in the future is left out of the current periods, and usage without a date counts only in
   "All time".
 - When VS Code keeps a chat in two files, the newer journal decides cost and time, and values missing there
   come from the other file. Negative and malformed charges in old Copilot CLI logs are ignored.
 - Switching to another session store no longer mixes in imported sessions of the previous one, also when an
-  import is running.
+  import is running, and clears the old amount while the new store is read.
 - When `config.env` contains a pause that was not set in VS Code, the extension puts the file right at the next
   refresh and notes it in the log.
 
@@ -219,6 +229,7 @@ The extension is now called **Copilot Meter** everywhere; until 0.5.0 its displa
 
 - Status bar item with the dollar cost of Copilot CLI usage next to the Copilot icon.
 
-[Unreleased]: https://github.com/IvanBBaev/copilot-meter/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/IvanBBaev/copilot-meter/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/IvanBBaev/copilot-meter/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/IvanBBaev/copilot-meter/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/IvanBBaev/copilot-meter/releases/tag/v0.4.0

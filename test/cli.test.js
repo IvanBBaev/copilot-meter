@@ -496,6 +496,39 @@ test('report: unpriced calls, blank sessions, odd timestamps and completed per c
   const text = h.run('report', '--period', 'month').stdout;
   assert.match(text, /free\? +— +— +—/);
   assert.match(text, /small +\$0\.00 +0\.0004/);
-  assert.match(text, /1 calls without a recorded cost · 99% of the 1,000-credit/);
-  assert.match(h.run('report').stdout, /This month .* 999\.9004 \/ 1,000 credits · 99%/);
+  assert.match(text, /1 calls without a recorded cost · at least 99% of the 1,000-credit/);
+  assert.match(h.run('report').stdout, /This month .* 999\.9004 \/ 1,000 credits · at least 99%/);
+  assert.equal(r.rows[0].share, null, 'no share of an incomplete total');
+});
+
+test('report: unpriced, partial and complete periods; the JSON has no forecast without all prices', () => {
+  const h = home();
+  h.usage('s', 0);
+  assert.doesNotMatch(h.run('report').stdout, /partial|no recorded prices|at least/);
+  assert.equal(typeof h.json('report', '--json').status.forecastCredits, 'number');
+  sqlite(h.db, 'UPDATE assistant_usage_events SET total_nano_aiu = NULL');
+  const none = h.run('report').stdout;
+  for (const label of ['Last hour', 'Today', 'Last 7 days', 'This month']) assert.match(none, new RegExp(`^${label} +— +no recorded prices$`, 'm'));
+  assert.equal(h.json('report', '--json').summary.pricing.month, 'unknown');
+  h.usage('s', 1);
+  const partial = h.run('report').stdout;
+  assert.match(partial, /^Today .*at least \d+% of the .*\(partial\)$/m);
+  assert.match(partial, /^Forecast +— +some calls/m);
+  assert.match(partial, /2 calls · partial cost \(1 of 2 calls priced\)/);
+  const st = h.json('report', '--json').status;
+  assert.deepEqual([st.forecastCredits, st.forecastLowCredits, st.forecastHighCredits], [null, null, null]);
+});
+
+test('--help of a command prints the help and changes nothing', () => {
+  const h = home();
+  h.config('TOKEN_ALERT_MONTHLY_BUDGET=1000\n');
+  for (const cmd of ['install-hook', 'uninstall-hook', 'hook-status', 'report', 'doctor', 'watch']) {
+    for (const flag of ['--help', '-h']) {
+      const r = h.run(cmd, flag);
+      assert.equal(r.status, 0, `${cmd} ${flag}`);
+      assert.match(r.stdout, /Usage:/);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(h.hookDir), ['config.env']);
+  assert.equal(fs.existsSync(path.join(h.dir, 'hooks', 'token-alert.json')), false);
 });

@@ -90,10 +90,15 @@ function isoOrNull(t) {
   if (typeof t !== 'number' && typeof t !== 'string') return null;
   if (typeof t === 'string') {
     // Date reads "12" as a month and rolls 31 April over to 1 May; neither is what was recorded.
-    if (/^\s*[+-]?[\d.]+\s*$/.test(t)) return null;
-    const day = /^\s*(\d{4}-\d\d-\d\d)/.exec(t)?.[1];
-    const midnight = new Date(`${day}T00:00:00Z`);
-    if (day && !(Number.isFinite(midnight.getTime()) && midnight.toISOString().startsWith(day))) return null;
+    // A bare year and month would become the first of that month.
+    if (/^\s*[+-]?[\d.]+\s*$/.test(t) || /^\s*\d{4}[-/]\d{1,2}\s*$/.test(t)) return null;
+    const day = /^\s*(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?!\d)/.exec(t);
+    if (day) {
+      const [y, m, d] = [day[1], day[3], day[4]].map(Number);
+      const midnight = new Date(0);
+      midnight.setUTCFullYear(y, m - 1, d);
+      if (midnight.getUTCFullYear() !== y || midnight.getUTCMonth() !== m - 1 || midnight.getUTCDate() !== d) return null;
+    }
   }
   const d = new Date(t);
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
@@ -122,6 +127,22 @@ function measurement(v) {
 function tokenCount(v) {
   const n = measurement(v);
   return Number.isSafeInteger(n) ? n : null;
+}
+
+/** A model name without the blanks around it, or null when it is none. @param {unknown} v */
+function modelLabel(v) {
+  return typeof v === 'string' ? v.trim() || null : null;
+}
+
+/**
+ * A recorded reasoning effort. Only one that is left out inherits the session's; null, a blank or
+ * anything but text means that none is set.
+ * @param {unknown} v
+ * @param {string|null} inherited
+ */
+function effortOf(v, inherited) {
+  if (v === undefined) return inherited;
+  return typeof v === 'string' ? v.trim() || null : null;
 }
 
 /**
@@ -162,7 +183,7 @@ function compactionCall(sessionId, turn, ev) {
     row: {
       session_id: sessionId,
       turn_index: turn < 0 ? null : turn,
-      model: u.model,
+      model: modelLabel(u.model),
       input_tokens: tokenCount(u.inputTokens),
       output_tokens: tokenCount(u.outputTokens),
       cache_read_tokens: tokenCount(u.cacheReadTokens),
@@ -249,10 +270,10 @@ async function importCliSessions(copilotDir, knownSessions, out) {
         switch (ev.type) {
           case 'session.start':
             start = { cwd: d.context?.cwd, gitRoot: d.context?.gitRoot, branch: d.context?.branch, startTime: d.startTime };
-            effort = d.reasoningEffort || effort;
+            effort = effortOf(d.reasoningEffort, null);
             break;
           case 'session.model_change':
-            effort = d.reasoningEffort || effort;
+            effort = effortOf(d.reasoningEffort, effort);
             break;
           case 'user.message': {
             // A prompt sent to a sub-agent belongs to the user's current turn (DATA-6).
@@ -267,7 +288,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
             records.push({ ids: [u.serviceRequestId, u.providerCallId, u.apiCallId], row: {
               session_id: id,
               turn_index: turn < 0 ? null : turn,
-              model: u.model,
+              model: modelLabel(u.model),
               input_tokens: tokenCount(u.inputTokens),
               output_tokens: tokenCount(u.outputTokens),
               cache_read_tokens: tokenCount(u.cacheReadTokens),
@@ -279,7 +300,7 @@ async function importCliSessions(copilotDir, knownSessions, out) {
               time_to_first_token_ms: measurement(u.timeToFirstTokenMs),
               initiator: u.initiator,
               api_endpoint: u.apiEndpoint,
-              reasoning_effort: u.reasoningEffort || effort,
+              reasoning_effort: effortOf(u.reasoningEffort, effort),
               finish_reason: u.finishReason,
               content_filter_triggered: [true, 1, 'true', '1'].includes(u.contentFilterTriggered) ? 1 : 0,
               token_details_json: cu.tokenDetails ? JSON.stringify(cu.tokenDetails) : null,
@@ -351,7 +372,10 @@ async function loadChatSession(file) {
     // Without an index the values are appended; without values the array is only cut.
     if (op.kind === 2 && ((op.v !== undefined && !Array.isArray(op.v)) || (op.i !== undefined && !(Number.isSafeInteger(op.i) && op.i >= 0)))) return;
     let target = state;
+    // An array has entries only: setting its "length" would cut off measured requests.
+    const isEntry = (/** @type {any} */ of, /** @type {string|number} */ k) => !Array.isArray(of) || (/^(0|[1-9]\d*)$/.test(String(k)) && Number(k) < 1e6);
     for (let i = 0; i < op.k.length - 1; i++) {
+      if (!isEntry(target, op.k[i])) return;
       if (!Object.hasOwn(target, op.k[i])) {
         if (op.kind === 3) return;
         target[op.k[i]] = typeof op.k[i + 1] === 'number' ? [] : {};
@@ -360,6 +384,7 @@ async function loadChatSession(file) {
       if (target === null || typeof target !== 'object') return;
     }
     const last = op.k[op.k.length - 1];
+    if (!isEntry(target, last)) return;
     if (op.kind === 1) {
       target[last] = op.v;
     } else if (op.kind === 2) {
@@ -486,12 +511,12 @@ function chatRows(state, file, workspace = '') {
       session_id: session,
       request_id: id,
       created_at: r.timestamp === null || r.timestamp === undefined ? undefined : isoOrNull(r.timestamp),
-      model: m.resolvedModel || r.modelId || null,
+      model: modelLabel(m.resolvedModel) ?? modelLabel(r.modelId),
       details,
       multiplier: mult ? measurement(Number(mult[1])) : null,
       prompt_tokens: tokenCount(m.promptTokens),
       output_tokens: tokenCount(m.outputTokens),
-      tool_rounds: Array.isArray(m.toolCallRounds) ? m.toolCallRounds.length : null,
+      tool_rounds: Array.isArray(m.toolCallRounds) ? Object.keys(m.toolCallRounds).length : null,
       elapsed_ms: measurement(r.result?.timings?.totalElapsed) ?? measurement(r.elapsedMs),
       agent: m.agentId || null,
       workspace,
@@ -523,16 +548,18 @@ function mergeChats(files) {
       merged.set(key, { ...row });
       continue;
     }
-    const createdAt = first.created_at === undefined ? row.created_at : first.created_at;
+    // A retry can reuse the id on another model, at another time.
+    const sameModel = first.model === null || row.model === null || first.model === row.model;
     if (!isMeasured(first)) {
-      Object.assign(first, row, { created_at: createdAt });
+      const createdAt = first.created_at === undefined || (!sameModel && isMeasured(row)) ? row.created_at : first.created_at;
+      if (first.created_at === undefined || isMeasured(row)) Object.assign(first, row, { created_at: createdAt });
       continue;
     }
-    first.created_at = createdAt;
+    if (sameModel && first.created_at === undefined) first.created_at = row.created_at;
     // What was charged was spent, whichever model answered in the end.
     first.credits ??= row.credits;
     // Everything else describes the answer of one model.
-    if (first.model !== null && row.model !== null && first.model !== row.model) continue;
+    if (!sameModel) continue;
     first.prompt_tokens ??= row.prompt_tokens;
     first.output_tokens ??= row.output_tokens;
     first.model ??= row.model;

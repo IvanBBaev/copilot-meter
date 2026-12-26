@@ -63,6 +63,54 @@ function usd(credits, cfg, compact = false) {
   return compact && value >= 100 ? usdWhole.format(value) : usdFull.format(value);
 }
 
+// Spend is known only as far as calls have a recorded price. summary.pricing says so per period:
+// 'complete' (also when it is absent), 'partial' or 'unknown' (calls, but not one price).
+
+/**
+ * The cost of a summary period, marked when it is only part of the spend.
+ * @param {Record<string, any>} summary
+ * @param {string} period month, week, day or hour
+ * @param {{ usdPerCredit?: number } & Record<string, any>} cfg
+ * @param {boolean} [compact]
+ */
+function periodUsd(summary, period, cfg, compact = false) {
+  const coverage = summary.pricing?.[period];
+  if (coverage === 'unknown') return NONE;
+  return `${usd(num(summary[`${period}Credits`]), cfg, compact)}${coverage === 'partial' ? ' (partial)' : ''}`;
+}
+
+/**
+ * A percentage of the budget with its sign: a lower bound when prices are missing.
+ * @param {Record<string, any>} summary
+ * @param {string} period
+ * @param {unknown} pct
+ */
+function periodPercent(summary, period, pct) {
+  const coverage = summary.pricing?.[period];
+  if (coverage === 'unknown') return NONE;
+  return `${coverage === 'partial' ? 'at least ' : ''}${percent(pct)}%`;
+}
+
+/** Whether the month lacks prices, so that what remains and the forecast are not known. @param {Record<string, any>} summary */
+function incompleteMonth(summary) {
+  return summary.pricing?.month === 'partial' || summary.pricing?.month === 'unknown';
+}
+
+/** Whether every call of a group has a price. @param {Record<string, any>} row calls, pricedCalls, credits */
+function fullyPriced({ credits, pricedCalls, calls }) {
+  return credits != null && (pricedCalls == null || num(pricedCalls) >= num(calls));
+}
+
+/** How much of a group's cost is recorded, when it is only a part. @param {Record<string, any>} row */
+function pricingNote({ credits, pricedCalls, calls }) {
+  return credits == null || fullyPriced({ credits, pricedCalls, calls }) ? '' : ` · partial cost (${int(pricedCalls)} of ${int(calls)} calls priced)`;
+}
+
+/** The cost of a group of calls and how much of it is recorded. @param {Record<string, any>} row @param {Record<string, any>} cfg */
+function groupUsd({ credits, pricedCalls, calls }, cfg) {
+  return usd(credits, cfg) + pricingNote({ credits, pricedCalls, calls });
+}
+
 /** @param {unknown} n */
 function tokens(n) {
   if (n === null || n === undefined) return NONE;
@@ -132,4 +180,4 @@ function plainText(s, max) {
 }
 
 module.exports = {
-  plainText, num, int, dec1, credits, percent, usd, tokens, duration, escapeHtml, escapeMd, localTime, untilTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };
+  plainText, num, int, dec1, credits, percent, usd, periodUsd, periodPercent, incompleteMonth, fullyPriced, pricingNote, groupUsd, tokens, duration, escapeHtml, escapeMd, localTime, untilTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };

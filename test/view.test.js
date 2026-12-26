@@ -368,3 +368,25 @@ test('the scale of a table is computed once, not once per row', () => {
   view.detailsHtml(/** @type {any} */ (model({ details: d })), 'n');
   assert.ok(reads <= 200 * 8, `${reads} reads for 200 rows`);
 });
+
+test('missing prices: partial groups say so and get no share, average or per cent of the budget', () => {
+  const d = plainDetails();
+  const row = { calls: 3, pricedCalls: 2, credits: 10 };
+  Object.assign(d, {
+    totals: { ...d.totals, credits: 10, calls: 3, pricedCalls: 2 },
+    byTokenType: [{ tokenType: 'constructor', tokens: 5, credits: 1 }],
+    byInitiator: [{ ...row, initiator: 'user' }], weekday: [{ ...row, weekday: 1, days: 1 }], daily: [{ ...row, day: '2026-12-21', sessions: 1 }],
+    byModel: [{ ...row, model: 'm', multiplier: 0.5, missingMultipliers: 2 }],
+  });
+  const sum = { ...summary, pricing: { month: 'partial', week: 'complete', day: 'complete', hour: 'unknown' } };
+  const html = markup(view.detailsHtml(/** @type {any} */ (model({ details: d, summary: sum }, cfg({ usdPerCredit: 0.01 }))), 'n'));
+  const partial = '\\$0\\.10 · partial cost \\(2 of 3 calls priced\\)';
+  assert.match(html, new RegExp(`<td>user</td><td class="n">3</td><td class="n">—</td><td class="n">${partial}</td><td class="n">—</td>`));
+  assert.match(html, new RegExp(`<td>Monday</td><td class="n">1</td><td class="n">3</td><td class="n">${partial}</td><td class="n">—</td>`));
+  assert.match(html, new RegExp(`Dec 21: ${partial} · 3 calls`), 'the chart, without a per cent');
+  assert.match(html, /<td>constructor<\/td>/);
+  assert.match(html, /×0\.5 · 2 missing/);
+  assert.match(tileText(html, 'This month')?.[1] || '', /at least 50%/);
+  for (const label of ['Remaining', 'Per day left', 'Forecast']) assert.deepEqual(tileText(html, label), ['—', 'some calls have no recorded price'], label);
+  assert.deepEqual(tileText(html, 'Last hour'), ['—', 'no recorded prices']);
+});

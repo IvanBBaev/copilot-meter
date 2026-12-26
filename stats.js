@@ -346,6 +346,8 @@ function insights(d) {
   const totals = d.totals || {};
   const total = num(totals.credits);
   if (total <= 0) return [];
+  // A share of an incomplete total would be wrong, and so would advice built on it.
+  const complete = totals.pricedCalls == null || num(totals.pricedCalls) >= num(totals.calls);
   /** @type {string[]} */
   const out = [];
   /** @param {unknown} c */
@@ -360,7 +362,7 @@ function insights(d) {
   const byContext = d.byContext || [];
 
   const max = byEffort.find((r) => r.effort === 'max');
-  if (max && pct(max.credits) >= 30) {
+  if (complete && max && pct(max.credits) >= 30) {
     let s = `Calls at reasoning effort "max" account for ${pct(max.credits)}% of the cost (${int(max.calls)} calls). This is their share of the spend, not what a lower effort would save.`;
     const output = byTokenType.find((r) => r.tokenType === 'output');
     if (output && num(output.tokens) > 0 && num(max.reasoningTokens) > 0) {
@@ -377,12 +379,12 @@ function insights(d) {
   }
 
   const sub = byInitiator.find((r) => r.initiator === 'sub-agent');
-  if (sub && pct(sub.credits) >= 30) {
+  if (complete && sub && pct(sub.credits) >= 30) {
     out.push(`Sub-agent calls account for ${pct(sub.credits)}% of the cost (${int(sub.calls)} calls). Fewer or narrower sub-agents may reduce it.`);
   }
 
   const write = byTokenType.find((r) => r.tokenType === 'cache_write');
-  if (write && pct(write.credits) >= 25) {
+  if (complete && write && pct(write.credits) >= 25) {
     let s = `Cache writes are ${pct(write.credits)}% of the cost.`;
     const inputTokens = num(totals.inputTokens);
     if (inputTokens > 0 && num(write.tokens) > 0) {
@@ -417,7 +419,7 @@ function insights(d) {
   }
 
   const big = byContext.find((r) => r.bucket === 5);
-  if (big && pct(big.credits) >= 30) {
+  if (complete && big && pct(big.credits) >= 30) {
     out.push(`Calls with at least 400K tokens of context are ${pct(big.credits)}% of the cost.`);
   }
   return out;

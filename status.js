@@ -7,7 +7,7 @@
  * copies these models onto the VS Code items; nothing here requires the `vscode` module.
  */
 
-const { num, int, credits, percent, usd, tokens, escapeMd, localTime, untilTime } = require('./format');
+const { num, int, credits, percent, usd, periodUsd, periodPercent, incompleteMonth, pricingNote, tokens, escapeMd, localTime, untilTime } = require('./format');
 const { FOREVER_CREDITS, noOverrides } = require('./hook-state');
 const { LIVE_WINDOW_MS } = require('./usage');
 
@@ -76,7 +76,7 @@ function liveSessions(summary, live) {
 }
 
 /** Cost and calls of several sessions together. @param {import('./usage').LastSession[]} list */
-const together = (list) => ({ credits: list.some((l) => l.credits != null) ? list.reduce((a, l) => a + num(l.credits), 0) : null, calls: list.reduce((a, l) => a + num(l.calls), 0) });
+const together = (list) => ({ credits: list.some((l) => l.credits != null) ? list.reduce((a, l) => a + num(l.credits), 0) : null, calls: list.reduce((a, l) => a + num(l.calls), 0), pricedCalls: list.reduce((a, l) => a + num(l.pricedCalls ?? l.calls), 0) });
 
 /**
  * What makes the live sessions expensive, in words.
@@ -111,6 +111,20 @@ function periodCredits(summary, live) {
 }
 
 /**
+ * The amount of a status-bar period; "(partial)" when some of its calls have no recorded price.
+ * @param {Summary} summary
+ * @param {Record<string, any>} cfg
+ * @param {boolean} live
+ * @param {string} period
+ * @param {boolean} [compact]
+ */
+function periodAmount(summary, cfg, live, period, compact = false) {
+  if (period !== 'session') return periodUsd(summary, period in PERIOD_WORDS ? period : 'month', cfg, compact);
+  const last = live ? summary.lastSession : null;
+  return last ? `${usd(last.credits, cfg, compact)}${pricingNote(last) ? ' (partial)' : ''}` : usd(0, cfg, compact);
+}
+
+/**
  * @param {Record<string, any>} cfg
  * @returns {string} The second period, or '' when none is shown.
  */
@@ -125,11 +139,9 @@ function secondPeriod(cfg) {
  * @param {boolean} live
  */
 function statusText(summary, cfg, live) {
-  const by = periodCredits(summary, live);
   const second = secondPeriod(cfg);
   const pulse = live && !cfg.statusBarLamps ? '$(pulse) ' : '';
-  const main = by[cfg.statusBarPeriod] ?? by.month;
-  return `${pulse}${second ? `${usd(by[second] ?? 0, cfg, true)} · ` : ''}${usd(main, cfg, true)}`;
+  return `${pulse}${second ? `${periodAmount(summary, cfg, live, second, true)} · ` : ''}${periodAmount(summary, cfg, live, cfg.statusBarPeriod, true)}`;
 }
 
 /**
@@ -151,13 +163,12 @@ function statusBackground(status) {
  * @param {boolean} live
  */
 function statusLabel(summary, status, cfg, live) {
-  const by = periodCredits(summary, live);
-  const main = String(cfg.statusBarPeriod in by ? cfg.statusBarPeriod : 'month');
+  const main = String(cfg.statusBarPeriod in PERIOD_WORDS ? cfg.statusBarPeriod : 'month');
   const second = secondPeriod(cfg);
-  const amounts = [`${usd(by[main], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (main)]}`];
-  if (second) amounts.unshift(`${usd(by[second], cfg)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (second)]}`);
+  const amounts = [`${periodAmount(summary, cfg, live, main)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (main)]}`];
+  if (second) amounts.unshift(`${periodAmount(summary, cfg, live, second)} ${PERIOD_WORDS[/** @type {keyof typeof PERIOD_WORDS} */ (second)]}`);
   const level = status.level === 'error' ? ', over the red limit' : status.level === 'warning' ? ', above the yellow limit' : '';
-  return `Copilot Meter: ${amounts.join(', ')}. ${percent(status.monthPct)} percent of the monthly budget used${level}.${live ? ' A Copilot CLI session is running.' : ''}`;
+  return `Copilot Meter: ${amounts.join(', ')}. ${summary.pricing?.month === 'unknown' ? 'No prices are recorded for this month' : `${summary.pricing?.month === 'partial' ? 'At least ' : ''}${percent(status.monthPct)} percent of the monthly budget used`}${level}.${live ? ' A Copilot CLI session is running.' : ''}`;
 }
 
 /**
@@ -173,27 +184,36 @@ function tooltipMarkdown(summary, status, cfg, live) {
   const month = num(summary.monthCredits);
   let md = `**Copilot Meter** · budget ${escapeMd(usd(budget, cfg))}/month (${credits(budget)} credits) · ${escapeMd(usd(1, cfg))}/credit\n\n`;
   md += '| | Cost | Credits | |\n|---|---:|---:|---|\n';
-  md += `| Last hour | ${usd(summary.hourCredits, cfg)} | ${credits(summary.hourCredits)} | burn rate per hour |\n`;
-  md += `| Today | ${usd(summary.dayCredits, cfg)} | ${credits(summary.dayCredits)} | ${percent(status.dayPct)}% of ${credits(status.dayBudget)}/day |\n`;
-  md += `| Last 7 days | ${usd(summary.weekCredits, cfg)} | ${credits(summary.weekCredits)} | |\n`;
-  md += `| This month | ${usd(month, cfg)} | ${credits(month)} | ${percent(status.monthPct)}% of ${credits(budget)} |\n`;
+  /** @param {string} label @param {'hour' | 'day' | 'week' | 'month'} period @param {string} note */
+  const row = (label, period, note) => {
+    const unknown = summary.pricing?.[period] === 'unknown';
+    md += `| ${label} | ${periodUsd(summary, period, cfg)} | ${unknown ? '—' : credits(num(summary[`${period}Credits`]))} | ${unknown ? 'no recorded prices' : note} |\n`;
+  };
+  row('Last hour', 'hour', 'burn rate per hour');
+  row('Today', 'day', `${periodPercent(summary, 'day', status.dayPct)} of ${credits(status.dayBudget)}/day`);
+  row('Last 7 days', 'week', '');
+  row('This month', 'month', `${periodPercent(summary, 'month', status.monthPct)} of ${credits(budget)}`);
+  const incomplete = incompleteMonth(summary);
   const chat = num(/** @type {any} */ (summary).chatMonthCredits);
   if (chat > 0) md += `| of it Local chat | ${usd(chat, cfg)} | ${credits(chat)} | where VS Code recorded a cost |\n`;
   if (status.overBudgetCredits > 0) {
-    md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${credits(status.overBudgetCredits)} | above your monthly budget |\n`;
+    md += `| Over budget | ${usd(status.overBudgetCredits, cfg)} | ${credits(status.overBudgetCredits)} | ${incomplete ? 'or more, ' : ''}above your monthly budget |\n`;
+  } else if (incomplete) {
+    md += '| Remaining | — | — | some calls have no recorded price |\n';
   } else {
     md += `| Remaining | ${usd(budget - month, cfg)} | ${credits(budget - month)} | this month |\n`;
   }
-  md += status.forecastInsufficientData
+  if (incomplete) md += '| Forecast | — | — | some calls have no recorded price |\n';
+  else md += status.forecastInsufficientData
     ? '| Forecast | — | — | not enough data yet |\n'
     : `| Forecast | ${usd(status.forecastCredits, cfg)} | ${int(status.forecastCredits)} | at month end, range ${usd(status.forecastLowCredits, cfg)} to ${usd(status.forecastHighCredits, cfg)} |\n`;
   const running = liveSessions(summary, live);
   if (last) {
     if (running.length > 1) {
       const all = together(running);
-      md += `| $(pulse) ${running.length} live sessions | ${usd(all.credits, cfg)} | ${credits(all.credits)} | ${int(all.calls)} calls |\n`;
+      md += `| $(pulse) ${running.length} live sessions | ${usd(all.credits, cfg)} | ${credits(all.credits)} | ${int(all.calls)} calls${pricingNote(all)} |\n`;
     }
-    md += `| ${running.length > 1 ? 'of it the latest' : live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${credits(last.credits)} | ${int(last.calls)} calls |\n`;
+    md += `| ${running.length > 1 ? 'of it the latest' : live ? '$(pulse) Live session' : 'Last session'} | ${usd(last.credits, cfg)} | ${credits(last.credits)} | ${int(last.calls)} calls${pricingNote(last)} |\n`;
     md += `\n${escapeMd(last.model || '?')} · effort **${escapeMd(last.effort || '—')}** · context ${tokens(last.contextTokens)} · ${escapeMd(localTime(last.lastAt))}`;
     if (running.length > 1) md += costlySettings(running, cfg).map((s) => `\n\n$(warning) Live sessions: ${s}.`).join('');
     else if (last.effort === 'max') md += '\n\n$(warning) Max reasoning effort is the most expensive setting.';
@@ -354,7 +374,8 @@ function lampStates(o) {
 
   /** @type {LampColor} */
   const budgetColor = status.level === 'error' ? 'error' : status.level === 'warning' ? 'warning' : 'ok';
-  const budgetTip = `Budget: ${percent(status.monthPct)}% of the month used (${usd(summary.monthCredits, cfg)}), ${percent(status.dayPct)}% of today's share`;
+  const missing = [summary.pricing?.month, summary.pricing?.day].some((c) => c === 'partial' || c === 'unknown');
+  const budgetTip = `Budget: ${periodPercent(summary, 'month', status.monthPct)} of the month used (${periodUsd(summary, 'month', cfg)}), ${periodPercent(summary, 'day', status.dayPct)} of today's share${missing ? '. Some calls have no recorded price; the limits count recorded costs only' : ''}`;
   const budgetWord = budgetColor === 'error' ? 'over the red limit' : budgetColor === 'warning' ? 'above the yellow limit' : 'within budget';
 
   const costly = costlySettings(running, cfg);
@@ -387,7 +408,7 @@ function lampStates(o) {
   const stopWord = stopProblem && stopProblem.level === 'error' && hs.state !== 'off' ? 'not enforced' : hs.state;
 
   const all = together(running);
-  const liveTip = running.length ? `${running.length > 1 ? `${running.length} live sessions` : 'Live session'}: ${usd(all.credits, cfg)} · ${int(all.calls)} calls` : 'No Copilot CLI session running';
+  const liveTip = running.length ? `${running.length > 1 ? `${running.length} live sessions` : 'Live session'}: ${usd(all.credits, cfg)} · ${int(all.calls)} calls${pricingNote(all)}` : 'No Copilot CLI session running';
 
   return {
     budget: { icon: 'spend-guard-dollar', color: budgetColor, tooltip: budgetTip, label: `Copilot Meter budget lamp, ${budgetWord}. ${budgetTip}`, command: details },

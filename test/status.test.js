@@ -306,3 +306,21 @@ test('hard stops without any limit are not called armed', () => {
   assert.match(lamps(cfg({ ...none, hardStopPromptCredits: 5 })).stop.tooltip, /armed/);
   assert.match(lamps(cfg(none), { problem: { level: 'error', text: 'Not installed.', fix: 'install' } }).stop.tooltip, /not enforced/);
 });
+
+test('missing prices: amounts are partial, percentages a lower bound, and there is no forecast', () => {
+  const c = cfg({ statusBarSecondPeriod: 'day' });
+  const sum = summary({ pricing: { month: 'partial', week: 'complete', day: 'unknown', hour: 'complete' } }, { pricedCalls: 5 });
+  const st = computeStatus(sum, toBudget(c), new Date(NOW));
+  assert.equal(s.statusText(sum, c, true), '— · $9.50 (partial)');
+  assert.equal(s.statusText(sum, cfg({ statusBarPeriod: 'session' }), true), '$0.42 (partial)');
+  assert.equal(s.statusText(summary({}, { credits: null }), cfg({ statusBarPeriod: 'session' }), true), '—');
+  assert.match(s.statusLabel(sum, st, c, true), /At least 50 percent/);
+  const md = s.tooltipMarkdown(sum, st, c, true);
+  assert.match(md, /\| Today \| — \| — \| no recorded prices \|/);
+  assert.match(md, /\| This month \| \$9\.50 \(partial\) \| 950 \| at least 50% of/);
+  assert.match(md, /\| Remaining \| — \|.*\n\| Forecast \| — \|/);
+  assert.match(md, /7 calls · partial cost \(5 of 7 calls priced\)/);
+  const lamps = s.lampStates({ summary: sum, status: st, cfg: c, live: true, now: NOW, hook: okHook, problem: null });
+  assert.match(lamps.budget.tooltip, /at least 50% of the month used .*recorded costs only/);
+  assert.match(lamps.live.tooltip, /partial cost/);
+});

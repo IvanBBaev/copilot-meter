@@ -20,7 +20,7 @@ const path = require('path');
 const usage = require('./usage');
 const { budgetPercent } = require('./stats');
 const { withChat } = require('./chat-budget');
-const { num, usd, credits, percent, escapeMd } = require('./format');
+const { num, usd, groupUsd, incompleteMonth, credits, percent, escapeMd } = require('./format');
 const { PRODUCT } = require('./alerts');
 
 const DAY_MS = 86400000;
@@ -255,7 +255,8 @@ const pctText = (p) => `${num(p) < 10 ? Math.floor(num(p) * 10) / 10 : percent(p
  * @property {Record<string, any>} cfg
  * @property {boolean} includePrompts
  * @property {Date} now
- * @property {{ budgetCredits: number, usedPct: number, forecastCredits?: number, overCredits: number, chatCredits?: number }} [budget] chatCredits: the VS Code Chat part.
+ * @property {{ budgetCredits: number, usedPct: number, forecastCredits?: number, overCredits: number, chatCredits?: number, incomplete?: boolean }} [budget] chatCredits: the VS Code Chat part.
+ *   incomplete: some calls have no recorded price, so the use is a lower bound.
  */
 
 /**
@@ -272,7 +273,7 @@ function markdownReport(d, ctx) {
   const total = num(t.credits);
   const calls = num(t.calls);
   const priced = num(t.pricedCalls ?? calls);
-  const share = (/** @type {unknown} */ c) => (c != null && total > 0 ? `${Math.round((num(c) / total) * 100)}%` : '—');
+  const share = (/** @type {unknown} */ c) => (c != null && total > 0 && priced >= calls ? `${Math.round((num(c) / total) * 100)}%` : '—');
   const list = (/** @type {string} */ k) => (Array.isArray(d[k]) ? d[k] : []);
   const out = [];
 
@@ -293,7 +294,7 @@ function markdownReport(d, ctx) {
   ];
   if (ctx.budget) {
     const b = ctx.budget;
-    summary.push(['Monthly budget', $(b.budgetCredits)], ['Budget used', pctText(b.usedPct)]);
+    summary.push(['Monthly budget', $(b.budgetCredits)], ['Budget used', `${b.incomplete ? 'at least ' : ''}${pctText(b.usedPct)}`]);
     if (num(b.chatCredits) > 0) summary.push(['Local chat, counted in the budget', $(b.chatCredits)]);
     if (b.forecastCredits !== undefined) summary.push(['Forecast to the end of the cycle', $(b.forecastCredits)]);
     if (num(b.overCredits) > 0) summary.push(['Over budget', $(b.overCredits)]);
@@ -301,13 +302,13 @@ function markdownReport(d, ctx) {
   out.push(mdTable(['Measure', '#Value'], summary));
 
   out.push('## Models\n');
-  out.push(mdTable(['Model', '#Calls', '#Cost', '#Share'], list('byModel').map((r) => [mdCell(r.model || '(unknown)'), n(r.calls), $(r.credits), share(r.credits)])));
+  out.push(mdTable(['Model', '#Calls', '#Cost', '#Share'], list('byModel').map((r) => [mdCell(r.model || '(unknown)'), n(r.calls), groupUsd(r, cfg), share(r.credits)])));
   out.push('## Reasoning effort\n');
-  out.push(mdTable(['Effort', '#Calls', '#Cost', '#Share'], list('byEffort').map((r) => [mdCell(r.effort), n(r.calls), $(r.credits), share(r.credits)])));
+  out.push(mdTable(['Effort', '#Calls', '#Cost', '#Share'], list('byEffort').map((r) => [mdCell(r.effort), n(r.calls), groupUsd(r, cfg), share(r.credits)])));
   out.push('## Who made the calls\n');
-  out.push(mdTable(['Initiator', '#Calls', '#Cost', '#Share'], list('byInitiator').map((r) => [mdCell(r.initiator), n(r.calls), $(r.credits), share(r.credits)])));
+  out.push(mdTable(['Initiator', '#Calls', '#Cost', '#Share'], list('byInitiator').map((r) => [mdCell(r.initiator), n(r.calls), groupUsd(r, cfg), share(r.credits)])));
   out.push('## Repositories\n');
-  out.push(mdTable(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share'], list('byRepo').map((r) => [mdCell(folderName(r.repo)), n(r.sessions), n(r.calls), $(r.credits), share(r.credits)])));
+  out.push(mdTable(['Repository / folder', '#Sessions', '#Calls', '#Cost', '#Share'], list('byRepo').map((r) => [mdCell(folderName(r.repo)), n(r.sessions), n(r.calls), groupUsd(r, cfg), share(r.credits)])));
 
   out.push('## Most expensive sessions\n');
   const withText = ctx.includePrompts;
@@ -316,18 +317,18 @@ function markdownReport(d, ctx) {
     list('topSessions').map((r) => [
       mdCell(r.id), mdCell(folderName(r.cwd)),
       ...(withText ? [mdCell(hideHomes(r.summary).slice(0, 110))] : []),
-      n(r.calls), $(r.credits), mdCell(String(r.lastAt || '').slice(0, 16).replace('T', ' ')),
+      n(r.calls), groupUsd(r, cfg), mdCell(String(r.lastAt || '').slice(0, 16).replace('T', ' ')),
     ])
   ));
   out.push('## Most expensive prompts\n');
   if (!withText) out.push('Prompt text is not included in this export.\n');
   out.push(mdTable(
     ['Session', '#Turn', ...(withText ? ['Prompt'] : []), '#Calls', '#Cost'],
-    list('topPrompts').map((r) => [mdCell(r.sid), n(r.turn), ...(withText ? [mdCell(hideHomes(r.prompt).slice(0, 160))] : []), n(r.calls), $(r.credits)])
+    list('topPrompts').map((r) => [mdCell(r.sid), n(r.turn), ...(withText ? [mdCell(hideHomes(r.prompt).slice(0, 160))] : []), n(r.calls), groupUsd(r, cfg)])
   ));
 
   out.push('## Daily\n');
-  out.push(mdTable(['Day', '#Calls', '#Sessions', '#Cost'], list('daily').map((r) => [mdCell(r.day), n(r.calls), n(r.sessions), $(r.credits)])));
+  out.push(mdTable(['Day', '#Calls', '#Sessions', '#Cost'], list('daily').map((r) => [mdCell(r.day), n(r.calls), n(r.sessions), groupUsd(r, cfg)])));
   return out.join('\n');
 }
 
@@ -402,7 +403,7 @@ async function queryRange(dbPath, historyPath, range, topN) {
   const TOP = Math.min(200, Math.max(1, Math.floor(Number(topN) || 15)));
   const q = (/** @type {string} */ sql) => usage.runQuery(dbPath, sql, historyPath);
   const by = (/** @type {string} */ expr, /** @type {string} */ as) =>
-    q(`SELECT ${expr} AS ${as}, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits FROM ev e WHERE ${W} GROUP BY 1 ORDER BY credits DESC`);
+    q(`SELECT ${expr} AS ${as}, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits FROM ev e WHERE ${W} GROUP BY 1 ORDER BY credits DESC`);
   const [totals, prompts, byModel, byEffort, byInitiator, byRepo, topSessions, topPrompts, daily] = await Promise.all([
     q(`SELECT COUNT(*) AS calls, COALESCE(SUM(e.total_nano_aiu), 0) ${CR} AS credits, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens,
@@ -412,20 +413,20 @@ async function queryRange(dbPath, historyPath, range, topN) {
       FROM ev e WHERE ${W}`),
     // As in the details view: the turns with a model call in the period.
     q(`SELECT COUNT(*) AS prompts FROM (SELECT 1 FROM ev e WHERE ${W} AND e.turn_index IS NOT NULL AND ${SID} IS NOT NULL GROUP BY e.session_id, e.turn_index)`),
-    by('e.model', 'model'),
+    by("COALESCE(e.model, '(unknown)')", 'model'),
     by("COALESCE(NULLIF(e.reasoning_effort, ''), '(none)')", 'effort'),
     by("COALESCE(NULLIF(e.initiator, ''), '(unknown)')", 'initiator'),
     q(`SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo, COUNT(DISTINCT ${SID}) AS sessions,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
+        COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits
       FROM ev e ${SES} WHERE ${W} GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`),
-    q(`SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits, MIN(e.created_at) AS firstAt,
+    q(`SELECT e.session_id AS id, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits, MIN(e.created_at) AS firstAt,
         MAX(e.created_at) AS lastAt, s.cwd AS cwd, s.summary AS summary
       FROM ev e ${SES} WHERE ${W} AND ${SID} IS NOT NULL GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP}`),
-    q(`WITH top AS (SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
+    q(`WITH top AS (SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits
         FROM ev e WHERE ${W} AND e.turn_index IS NOT NULL AND ${SID} IS NOT NULL GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*, (SELECT substr(t.user_message, 1, 160) FROM trn t WHERE t.session_id = top.sid AND t.turn_index = top.turn LIMIT 1) AS prompt
       FROM top ORDER BY top.credits DESC`),
-    q(`SELECT date(local_time(e.created_at)) AS day, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+    q(`SELECT date(local_time(e.created_at)) AS day, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
         COUNT(DISTINCT ${SID}) AS sessions
       FROM ev e WHERE ${W} GROUP BY day ORDER BY day DESC`),
   ]);
@@ -530,13 +531,13 @@ async function exportCommand(vscode, deps) {
         data = await queryRange(cfg.dbPath, historyPath, range, cfg.topN);
         const chatCredits = await chatInRange(cfg.dbPath, historyPath, range);
         const used = num(data.totals.credits) + chatCredits;
-        budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: budgetPercent(used, num(cfg.monthlyBudget)), overCredits: Math.max(0, used - num(cfg.monthlyBudget)), chatCredits };
+        budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: budgetPercent(used, num(cfg.monthlyBudget)), overCredits: Math.max(0, used - num(cfg.monthlyBudget)), chatCredits, incomplete: num(data.totals.pricedCalls) < num(data.totals.calls) };
       } else {
         data = await usage.getDetails(cfg.dbPath, what.id, historyPath, opts);
         if (what.cycle) {
           const summary = withChat(await usage.getSummary(cfg.dbPath, historyPath, opts));
           const st = usage.computeStatus(summary, usage.toBudget(cfg), now);
-          budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: st.monthPct, ...(st.forecastInsufficientData ? {} : { forecastCredits: st.forecastCredits }), overCredits: st.overBudgetCredits, chatCredits: summary.chatMonthCredits };
+          budget = { budgetCredits: num(cfg.monthlyBudget), usedPct: st.monthPct, ...(st.forecastInsufficientData || incompleteMonth(summary) ? {} : { forecastCredits: st.forecastCredits }), overCredits: st.overBudgetCredits, chatCredits: summary.chatMonthCredits, incomplete: incompleteMonth(summary) };
         }
       }
       const label = what.cycle ? (what.cycle === 'current' ? 'This billing month' : 'Previous billing month') : what.label;

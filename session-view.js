@@ -104,7 +104,7 @@ function bodyHtml(m) {
   const $ = (c) => e(usd(c, cfg));
   const total = num(s.credits);
   /** @param {unknown} c */
-  const share = (c) => (c != null && total > 0 ? `${((num(c) / total) * 100).toFixed(1)}%` : '—');
+  const share = (c) => (c != null && total > 0 && num(s.pricedCalls ?? s.calls) >= num(s.calls) ? `${((num(c) / total) * 100).toFixed(1)}%` : '—');
   const names = new Map(d.subagents.map((r) => [r.agentId, r.displayName || r.name]));
   /** @param {string|null} agentId */
   const who = (agentId) => (agentId ? (names.get(agentId) || `sub-agent ${agentId.slice(0, 8)}`) : 'main agent');

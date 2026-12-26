@@ -42,7 +42,7 @@ const close = (/** @type {number} */ a, /** @type {number} */ b) => assert.ok(Ma
 test('an empty store gives zeros, not NaN or a rejection', async () => {
   const dbPath = createStore(tempDir());
   const s = await getSummary(dbPath);
-  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0, importedMonthCredits: 0, importedDayCredits: 0, lastSession: null, liveSessions: [] });
+  assert.deepEqual(s, { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 0, dayCalls: 0, chatMonthCredits: 0, chatWeekCredits: 0, chatDayCredits: 0, chatHourCredits: 0, importedMonthCredits: 0, importedDayCredits: 0, pricing: { month: 'complete', week: 'complete', day: 'complete', hour: 'complete' }, lastSession: null, liveSessions: [] });
   const d = await getDetails(dbPath, 'all');
   assert.equal(d.totals.calls, 0);
   assert.equal(d.totals.credits, 0);
@@ -721,4 +721,42 @@ test('sessions imported for another store are left out until the history is rebu
 test('content filter hits count only affirmative flags', async () => {
   const dbPath = createStore(tempDir(), { events: [1, 0, 7, -1, 'true', 'false'].map((f) => ({ session_id: 's', content_filter_triggered: f })) });
   assert.equal((await getDetails(dbPath, 'all')).totals.contentFilterHits, 2);
+});
+
+test('labels are grouped without the blanks around them; multipliers average the user requests only', () => {
+  const s = { session_id: 's', created_at: new Date(Date.now() - 1000).toISOString() };
+  const db = storeOf([
+    { ...s, model: 'm', initiator: 'user', request_multiplier: 1, reasoning_effort: 'max', finish_reason: 'stop', credits: 1 },
+    { ...s, model: ' m\u00a0', initiator: ' user ', reasoning_effort: 'max', finish_reason: 'stop', credits: 1 },
+    { ...s, model: '\t', initiator: 'compaction\t', request_multiplier: 10, reasoning_effort: '\u2003max ', finish_reason: ' stop', credits: 0 },
+  ]);
+  const d = detailsSync(db, 'all');
+  assert.deepEqual(d.byModel.map((r) => [r.model, r.calls, r.multiplier, r.missingMultipliers]), [['m', 2, 1, 1], ['(unknown)', 1, null, 0]]);
+  assert.deepEqual(d.byInitiator.map((r) => [r.initiator, r.calls]), [['user', 2], ['compaction', 1]]);
+  assert.deepEqual([d.byEffort.length, d.byFinish.length, d.totals.compactions, d.totals.premiumRequests, d.topSessions[0].effort], [1, 1, 1, 1, 'max']);
+  const last = summarySync(db).lastSession;
+  assert.deepEqual([last?.effort, last?.model], ['max', null]);
+});
+
+test('every breakdown says how many of its calls have a price; shares need all of them', () => {
+  const s = { session_id: 's', turn_index: 1, input_tokens: 420000, created_at: new Date(Date.now() - 1000).toISOString() };
+  const partial = detailsSync(storeOf([{ ...s, credits: 1 }, { ...s, credits: 0 }, s]), 'all');
+  for (const rows of [partial.hourly, partial.weekday, partial.daily, partial.weekly, partial.monthly, partial.byInitiator, partial.byModel, partial.byEffort, partial.byFinish, partial.byRepo, partial.byContext, partial.topSessions, partial.topPrompts]) {
+    assert.deepEqual(rows.map((r) => [r.calls, r.pricedCalls, r.credits]), [[3, 2, 1]]);
+  }
+  assert.match(usage.insights(partial).join(' '), /420K tokens/);
+  assert.doesNotMatch(usage.insights(partial).join(' '), /% of the cost/);
+  assert.match(usage.insights(detailsSync(storeOf([{ ...s, credits: 1 }]), 'all')).join(' '), /100% of the cost/);
+});
+
+test('getSummary tells complete, partial and unknown periods apart', () => {
+  const at = (/** @type {number} */ ms) => new Date(Date.now() - ms).toISOString();
+  const pricing = (/** @type {any[]} */ events) => summarySync(storeOf(events)).pricing;
+  const s = { session_id: 's', created_at: at(1000) };
+  assert.deepEqual(pricing([]), { month: 'complete', week: 'complete', day: 'complete', hour: 'complete' });
+  assert.equal(pricing([s])?.hour, 'unknown');
+  assert.equal(pricing([s, { ...s, credits: 0 }])?.hour, 'partial');
+  const older = pricing([{ ...s, credits: 0 }, { ...s, created_at: at(26 * 3600000) }]);
+  assert.deepEqual([older?.hour, older?.week], ['complete', 'partial']);
+  assert.equal(summarySync(storeOf([s, { ...s, credits: 0 }])).lastSession?.pricedCalls, 1);
 });

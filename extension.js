@@ -1143,6 +1143,11 @@ function activate(context) {
       historyStats = null;
       historyError = '';
     }
+    // The read of the new source can wait behind one of the old source: do not show old figures meanwhile.
+    if (storeChanged || cfg.importHistory !== prev.importHistory) {
+      setItem({ text: '$(sync~spin)', tooltip: 'Copilot Meter: loading usage', label: 'Copilot Meter: loading usage', background: undefined });
+      hideLamps();
+    }
     // The month's chat cost belongs to the old billing month; the refresh below adds the new one.
     if (cfg.billingCycleStartDay !== prev.billingCycleStartDay) chat = { ...chat, month: 0 };
     // Chat no longer counts: the amounts in config.env would otherwise block until midnight (HS-9).

@@ -115,7 +115,7 @@ test('QA-7: odd field types and broken lines in events.jsonl are imported or ski
   assert.equal(stats.cliCalls, 2);
   const rows = query(o.outPath, 'SELECT model, input_tokens, request_multiplier, created_at, total_nano_aiu FROM extra_usage ORDER BY total_nano_aiu');
   assert.equal(rows.length, 2);
-  assert.equal(rows[1].model, '{"nested":true}');
+  assert.equal(rows[1].model, null, 'not a name');
   assert.equal(rows[1].request_multiplier, null);
   assert.equal(rows[1].created_at, null);
 });
@@ -538,4 +538,67 @@ test('concurrent rebuilds do not disturb each other, and a failed one leaves no 
   fs.mkdirSync(path.join(blocked, 'in the way'), { recursive: true });
   await assert.rejects(buildHistory({ ...o, outPath: blocked }));
   assert.deepEqual([fs.readdirSync(path.dirname(o.outPath)), fs.readdirSync(path.dirname(blocked))], [['history.db'], ['history.db']]);
+});
+
+test('reasoning effort: an omitted value inherits, null or a blank resets, anything but text is none', async () => {
+  const dir = tempDir();
+  writeSessionEvents(dir, 's', [
+    { type: 'session.start', data: { reasoningEffort: 'max' } },
+    usageRecord(1), usageRecord(1, { reasoningEffort: null }), usageRecord(1, { reasoningEffort: ' high ' }),
+    { type: 'session.model_change', data: {} }, usageRecord(1),
+    { type: 'session.model_change', data: { reasoningEffort: null } }, usageRecord(1), usageRecord(1, { reasoningEffort: ['max'] }), usageRecord(1, { reasoningEffort: '  ' }),
+  ]);
+  const o = opts(dir);
+  await buildHistory(o);
+  assert.deepEqual(query(o.outPath, 'SELECT reasoning_effort AS e FROM extra_usage ORDER BY rowid').map((/** @type {any} */ r) => r.e), ['max', null, 'high', 'max', null, null, null]);
+});
+
+test('a date without a day, or with one that does not exist, is unknown', async () => {
+  const dir = tempDir();
+  const bad = ['2023-02', '2023/02', '2023-2-29', '2023/02/29', '2023-02-29T10:00:00Z'];
+  writeSessionEvents(dir, 's', [...bad.map((t) => usageRecord(1, {}, t)), usageRecord(1, {}, '2024-02-29T23:59:59-05:00')]);
+  const o = opts(dir);
+  await buildHistory(o);
+  assert.deepEqual(query(o.outPath, 'SELECT created_at AS t FROM extra_usage ORDER BY rowid').map((/** @type {any} */ r) => r.t), [...bad.map(() => null), '2024-03-01T04:59:59.000Z']);
+});
+
+test('journal edits of an array property are ignored; holes are no requests and no tool rounds', async () => {
+  const dir = tempDir();
+  const chats = path.join(dir, 'vscode', 'workspaceStorage', 'w', 'chatSessions');
+  fs.mkdirSync(chats, { recursive: true });
+  const rounds = ['requests', 0, 'result', 'metadata', 'toolCallRounds'];
+  fs.writeFileSync(path.join(chats, 'one.jsonl'), [
+    { kind: 0, v: { sessionId: 'one', requests: [{ requestId: 'first', result: { metadata: { promptTokens: 1, toolCallRounds: [{}, {}] } } }] } },
+    { kind: 1, k: ['requests', 'length'], v: 0 },
+    { kind: 1, k: ['requests', 'name', 'x'], v: 1 },
+    { kind: 3, k: [...rounds, 0] },
+    { kind: 1, k: [...rounds, 50000], v: {} },
+    { kind: 1, k: ['requests', 100000], v: { requestId: 'later', result: { metadata: { promptTokens: 2, toolCallRounds: [{}] } } } },
+    { kind: 3, k: ['requests', 100000, 'result', 'metadata', 'toolCallRounds', 0] },
+  ].map((op) => JSON.stringify(op)).join('\n'));
+  const o = opts(dir);
+  await buildHistory(o);
+  assert.deepEqual(query(o.outPath, 'SELECT request_id AS id, tool_rounds AS r FROM vscode_requests ORDER BY request_id'), [{ id: 'first', r: 2 }, { id: 'later', r: 0 }]);
+});
+
+test('a retry on another model does not give a measured chat request its time', async () => {
+  const now = Date.now() - 1000;
+  const old = Date.UTC(2001, 0, 1);
+  const { rows } = await importChats({
+    'w/one.json': { sessionId: 'one', requests: [
+      chat('retry', { resolvedModel: 'first', promptTokens: 10 }, {}, { timestamp: now }),
+      chat('snapshot', { resolvedModel: 'first', promptTokens: 20 }, {}, { timestamp: old }),
+      chat('same', { resolvedModel: 'first', promptTokens: 30 }, {}, { timestamp: now }),
+    ] },
+    'w/one.jsonl': { sessionId: 'one', requests: [
+      chat('retry', { resolvedModel: 'second', promptTokens: 12 }), { requestId: 'snapshot', modelId: 'second', timestamp: now },
+      chat('measured', { promptTokens: 7 }, {}, { modelId: 'first' }), { requestId: 'measured', modelId: 'second', timestamp: now },
+      chat('same', { resolvedModel: ' first\u00a0', promptTokens: 32 }),
+    ] },
+  }, 'request_id AS id, model AS m, prompt_tokens AS p, created_at AS t');
+  const iso = (/** @type {number} */ t) => new Date(t).toISOString();
+  assert.deepEqual(rows, [
+    { id: 'measured', m: 'first', p: 7, t: null }, { id: 'retry', m: 'second', p: 12, t: null },
+    { id: 'same', m: 'first', p: 32, t: iso(now) }, { id: 'snapshot', m: 'first', p: 20, t: iso(old) },
+  ]);
 });

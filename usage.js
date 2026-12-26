@@ -75,6 +75,9 @@ function utcTime(column) {
 // Calls without a session count in every total but belong to no session or prompt. trim() alone
 // removes only spaces; these are the characters String.trim() removes.
 const BLANKS = 'char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)';
+/** SQL expression for a label calls are grouped by: without the blanks around it, NULL when nothing is left. @param {string} column */
+const label = (column) => `NULLIF(trim(${column}, ${BLANKS}), '')`;
+const LABEL_COLUMNS = ['model', 'initiator', 'reasoning_effort', 'finish_reason'];
 /** SQL expression for a session id, NULL when it is blank. @param {string} column */
 const sessionId = (column) => `CASE WHEN trim(${column}, ${BLANKS}) <> '' THEN ${column} END`;
 
@@ -99,8 +102,8 @@ const USAGE_COLUMN_LIST = [
 // Everything but the JSON column, which is most of the table's size and only the token-type split reads.
 const PERIOD_COLUMNS = USAGE_COLUMN_LIST.filter((c) => c !== 'token_details_json')
   .map((c) => (c === 'session_id' ? `${sessionId(c)} AS ${c}` : c)).join(', ');
-// The columns of the view ev: times in one form.
-const EV_COLUMNS = USAGE_COLUMN_LIST.map((c) => (c === 'created_at' ? `${utcTime(c)} AS ${c}` : c)).join(', ');
+// The columns of the view ev: times in one form, labels without blanks around them.
+const EV_COLUMNS = USAGE_COLUMN_LIST.map((c) => (c === 'created_at' ? `${utcTime(c)} AS ${c}` : LABEL_COLUMNS.includes(c) ? `${label(c)} AS ${c}` : c)).join(', ');
 
 const VSC_COLUMN_LIST = [
   'session_id', 'request_id', 'created_at', 'model', 'details', 'multiplier', 'prompt_tokens', 'output_tokens',
@@ -334,6 +337,7 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {string|null} cwd
  * @property {number|null} credits null when no call has a recorded price.
  * @property {number} calls
+ * @property {number} [pricedCalls] Calls with a recorded price, zero included. getSummary sets it.
  * @property {string|null} effort Reasoning effort of the latest call.
  * @property {string|null} model Model of the latest call.
  * @property {number|null} contextTokens Input tokens of the latest call (current context size).
@@ -347,6 +351,8 @@ function runQuery(dbPath, sql, historyPath) {
  * @property {number} hourCredits Last 60 minutes (burn rate per hour).
  * @property {number} monthCalls
  * @property {number} dayCalls
+ * @property {Record<'month'|'week'|'day'|'hour', 'complete'|'partial'|'unknown'>} [pricing] Whether every call of the period has a
+ *   recorded price, some have or none has. A period without calls is complete. getSummary sets it.
  * @property {number} [chatMonthCredits] Recorded cost of VS Code Chat requests over the same time as monthCredits, which
  *   does not include it. 0 when none is recorded or there is no usable history database. getSummary sets all four.
  * @property {number} [chatWeekCredits]
@@ -422,6 +428,8 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
         COALESCE(SUM(CASE WHEN e.created_at >= b.w THEN e.total_nano_aiu END), 0) ${CR} AS weekCredits,
         COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN e.total_nano_aiu END), 0) ${CR} AS dayCredits,
         COALESCE(SUM(CASE WHEN e.created_at >= b.h THEN e.total_nano_aiu END), 0) ${CR} AS hourCredits,
+        ${['m', 'w', 'd', 'h'].map((k) => `COUNT(CASE WHEN e.created_at >= b.${k} AND e.total_nano_aiu IS NULL THEN 1 END) AS ${k}Missing,
+        COUNT(CASE WHEN e.created_at >= b.${k} THEN e.total_nano_aiu END) AS ${k}Priced`).join(',\n        ')},
         COALESCE(SUM(CASE WHEN e.created_at >= b.m THEN 1 END), 0) AS monthCalls,
         COALESCE(SUM(CASE WHEN e.created_at >= b.d THEN 1 END), 0) AS dayCalls
       FROM ev e, b
@@ -437,10 +445,14 @@ function summarySync(dbPath, historyPath = '', opts = {}) {
       SELECT l.session_id AS id, l.at AS lastAt, s.summary AS summary, s.cwd AS cwd,
         (SELECT SUM(total_nano_aiu) FROM main.assistant_usage_events WHERE session_id = l.session_id) ${CR} AS credits,
         (SELECT COUNT(*) FROM main.assistant_usage_events WHERE session_id = l.session_id) AS calls,
-        u.reasoning_effort AS effort, u.model AS model, u.input_tokens AS contextTokens
+        (SELECT COUNT(total_nano_aiu) FROM main.assistant_usage_events WHERE session_id = l.session_id) AS pricedCalls,
+        ${label('u.reasoning_effort')} AS effort, ${label('u.model')} AS model, u.input_tokens AS contextTokens
       FROM l JOIN main.assistant_usage_events u ON u.id = l.row LEFT JOIN ses s ON s.id = l.session_id
       ORDER BY l.at DESC, l.row DESC`).all().map((/** @type {any} */ l) => /** @type {LastSession} */ ({ ...l }));
+    /** @param {string} k */
+    const coverage = (k) => (!t[`${k}Missing`] ? 'complete' : t[`${k}Priced`] ? 'partial' : 'unknown');
     return {
+      pricing: { month: coverage('m'), week: coverage('w'), day: coverage('d'), hour: coverage('h') },
       monthCredits: Number(t.monthCredits || 0),
       weekCredits: Number(t.weekCredits || 0),
       dayCredits: Number(t.dayCredits || 0),
@@ -473,7 +485,7 @@ function getSummary(dbPath, historyPath = '', opts = {}) {
  * @property {Record<string, any>} totals Calls, credits, tokens, latency, sessions, prompts and activity. totalDurationMs is
  *   model time, which counts parallel calls each; busyMs is the time with at least one call running, pricedBusyMs the same
  *   for the calls behind timedCredits. credits covers pricedCalls of the calls. A figure no call recorded is null, not 0,
- *   and so are the credits of a breakdown row without a priced call. promptCredits (of promptCalls) and sessionCredits
+ *   and so are the credits of a breakdown row without a priced call; every row has its own pricedCalls. promptCredits (of promptCalls) and sessionCredits
  *   are the cost of the calls that belong to a prompt or session, null unless all of those are priced.
  * @property {Record<string, any>} percentiles p50/p95 of latency and context size, p50/p90 of model calls per prompt.
  * @property {{ calls: number, credits: number }} [coldStarts] Calls that read less than 10% of their input from the prompt cache.
@@ -508,10 +520,10 @@ function getSummary(dbPath, historyPath = '', opts = {}) {
  * @param {boolean} hasHistory
  */
 function latestEffortSql(idExpr, hasHistory) {
-  const store = `(SELECT x.reasoning_effort FROM main.assistant_usage_events x WHERE x.session_id = ${idExpr} ORDER BY x.id DESC LIMIT 1)`;
+  const store = `(SELECT ${label('x.reasoning_effort')} FROM main.assistant_usage_events x WHERE x.session_id = ${idExpr} ORDER BY x.id DESC LIMIT 1)`;
   if (!hasHistory) return store;
   return `CASE WHEN EXISTS (SELECT 1 FROM main.assistant_usage_events m WHERE m.session_id = ${idExpr}) THEN ${store}
-    ELSE (SELECT x.reasoning_effort FROM h.extra_usage x WHERE x.session_id = ${idExpr} ORDER BY x.created_at DESC LIMIT 1) END`;
+    ELSE (SELECT ${label('x.reasoning_effort')} FROM h.extra_usage x WHERE x.session_id = ${idExpr} ORDER BY x.created_at DESC LIMIT 1) END`;
 }
 
 /**
@@ -619,8 +631,9 @@ function tokenTypeSplit(conn, filter) {
       const { tokenType: type, tokenCount: count, costPerBatch: price, batchSize: batch } = o;
       if (typeof type !== 'string' || !type.trim() || !Number.isSafeInteger(count) || count < 0) continue;
       if (!Number.isSafeInteger(batch) || batch < 1 || typeof price !== 'number' || price < 0 || !Number.isFinite(count * price)) continue;
-      let e = acc.get(type);
-      if (!e) acc.set(type, (e = { tokenType: type, tokens: 0, nano: 0 }));
+      const name = type.trim();
+      let e = acc.get(name);
+      if (!e) acc.set(name, (e = { tokenType: name, tokens: 0, nano: 0 }));
       e.tokens += count;
       e.nano += (count * price) / batch;
     }
@@ -720,33 +733,34 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
       FROM pe e WHERE e.input_tokens > 0 AND e.cache_read_tokens < e.input_tokens * 0.1`)[0];
     // Parsed here rather than with json_extract per element, which is four times slower.
     const byTokenType = q('byTokenType', () => tokenTypeSplit(conn, inPeriod('e.created_at')));
-    const byInitiator = q('byInitiator', `SELECT COALESCE(NULLIF(e.initiator, ''), '(unknown)') AS initiator, COUNT(*) AS calls,
+    const byInitiator = q('byInitiator', `SELECT COALESCE(e.initiator, '(unknown)') AS initiator, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext
       FROM pe e GROUP BY 1 ORDER BY credits DESC`);
-    const byEffort = q('byEffort', `SELECT COALESCE(NULLIF(e.reasoning_effort, ''), '(none)') AS effort, COUNT(*) AS calls,
+    const byEffort = q('byEffort', `SELECT COALESCE(e.reasoning_effort, '(none)') AS effort, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.input_tokens) AS avgContext,
         SUM(e.reasoning_tokens) AS reasoningTokens
       FROM pe e GROUP BY 1 ORDER BY credits DESC`);
-    const byModel = q('byModel', `SELECT e.model AS model, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+    const byModel = q('byModel', `SELECT COALESCE(e.model, '(unknown)') AS model, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
         SUM(e.input_tokens) AS inputTokens, SUM(e.cache_read_tokens) AS cacheReadTokens,
         SUM(e.output_tokens) AS outputTokens, SUM(e.reasoning_tokens) AS reasoningTokens,
-        AVG(e.request_multiplier) AS multiplier, AVG(e.duration_ms) AS avgDurationMs
-      FROM pe e GROUP BY e.model ORDER BY credits DESC`);
-    const byFinish = q('byFinish', `SELECT COALESCE(NULLIF(e.finish_reason, ''), '(none)') AS finishReason, COUNT(*) AS calls,
+        AVG(CASE WHEN e.initiator = 'user' THEN e.request_multiplier END) AS multiplier,
+        COUNT(CASE WHEN e.initiator = 'user' AND e.request_multiplier IS NULL THEN 1 END) AS missingMultipliers, AVG(e.duration_ms) AS avgDurationMs
+      FROM pe e GROUP BY 1 ORDER BY credits DESC`);
+    const byFinish = q('byFinish', `SELECT COALESCE(e.finish_reason, '(none)') AS finishReason, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits
       FROM pe e GROUP BY 1 ORDER BY calls DESC`);
     // Bucket 0: no context size recorded, so it is not counted as "> 400K" (QA-14).
     const byContext = q('byContext', `SELECT
         CASE WHEN e.input_tokens IS NULL THEN 0 WHEN e.input_tokens < 50000 THEN 1 WHEN e.input_tokens < 100000 THEN 2
              WHEN e.input_tokens < 200000 THEN 3 WHEN e.input_tokens < 400000 THEN 4 ELSE 5 END AS bucket,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.total_nano_aiu) ${CR} AS avgCredits
+        COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits, AVG(e.total_nano_aiu) ${CR} AS avgCredits
       FROM pe e GROUP BY bucket ORDER BY bucket`);
     const byRepo = q('byRepo', `SELECT COALESCE(NULLIF(s.repository, ''), s.cwd, '(unknown)') AS repo,
-        COUNT(DISTINCT e.session_id) AS sessions, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
+        COUNT(DISTINCT e.session_id) AS sessions, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits
       FROM pe e LEFT JOIN ses s ON s.id = e.session_id
       GROUP BY repo ORDER BY credits DESC LIMIT ${TOP}`);
     const topSessions = q('topSessions', `WITH top AS (
-        SELECT e.session_id AS id, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        SELECT e.session_id AS id, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
                MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt, MAX(e.input_tokens) AS maxContext,
                COUNT(DISTINCT e.turn_index) AS prompts
         FROM pe e WHERE e.session_id IS NOT NULL GROUP BY e.session_id ORDER BY credits DESC LIMIT ${TOP})
@@ -755,33 +769,33 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
         ${latestEffortSql('top.id', hasHistory)} AS effort
       FROM top LEFT JOIN ses s ON s.id = top.id ORDER BY top.credits DESC`);
     const topPrompts = q('topPrompts', `WITH top AS (
-        SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits,
+        SELECT e.session_id AS sid, e.turn_index AS turn, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits,
                MIN(e.created_at) AS firstAt, MAX(e.created_at) AS lastAt
         FROM pe e WHERE ${IN_PROMPT} GROUP BY e.session_id, e.turn_index ORDER BY credits DESC LIMIT ${TOP})
       SELECT top.*,
-        (SELECT substr(t.user_message, 1, 160) FROM trn t WHERE t.session_id = top.sid AND t.turn_index = top.turn LIMIT 1) AS prompt,
+        (SELECT substr(trim(t.user_message, ${BLANKS}), 1, 160) FROM trn t WHERE t.session_id = top.sid AND t.turn_index = top.turn LIMIT 1) AS prompt,
         (SELECT s.cwd FROM ses s WHERE s.id = top.sid LIMIT 1) AS cwd
       FROM top ORDER BY top.credits DESC`);
-    const hourly = q('hourly', `SELECT CAST(strftime('%H', e.lt) AS INT) AS hour, COUNT(*) AS calls,
+    const hourly = q('hourly', `SELECT CAST(strftime('%H', e.lt) AS INT) AS hour, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits
       FROM pe e WHERE e.lt IS NOT NULL GROUP BY hour ORDER BY hour`);
-    const weekday = q('weekday', `SELECT CAST(strftime('%w', e.lt) AS INT) AS weekday, COUNT(*) AS calls,
+    const weekday = q('weekday', `SELECT CAST(strftime('%w', e.lt) AS INT) AS weekday, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT date(e.lt)) AS days
       FROM pe e WHERE e.lt IS NOT NULL GROUP BY weekday ORDER BY weekday`);
-    const daily = q('daily', `SELECT date(e.lt) AS day, COUNT(*) AS calls,
+    const daily = q('daily', `SELECT date(e.lt) AS day, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, SUM(e.input_tokens) AS inputTokens,
         SUM(e.output_tokens) AS outputTokens, COUNT(DISTINCT e.session_id) AS sessions
       FROM pe e WHERE e.lt IS NOT NULL GROUP BY day ORDER BY day DESC LIMIT 3700`);
     // Grouped by the week's Monday, so a week across New Year stays one row (DATA-13).
     const weekly = q('weekly', `SELECT date(e.lt, 'weekday 0', '-6 days') AS week, MIN(date(e.lt)) AS fromDay,
-        COUNT(*) AS calls, SUM(e.total_nano_aiu) ${CR} AS credits
+        COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls, SUM(e.total_nano_aiu) ${CR} AS credits
       FROM pe e WHERE e.lt IS NOT NULL GROUP BY 1 ORDER BY 1 DESC LIMIT 520`)
       .map((r) => ({ ...r, week: r.week ? isoWeek(new Date(`${r.week}T12:00:00`)).label : null }));
     const files = has('session_files') ? q('files', `SELECT COALESCE(f.tool_name, '(unknown)') AS tool, COUNT(*) AS files
       FROM main.session_files f WHERE ${inPeriod(utcTime('f.first_seen_at'))} GROUP BY tool ORDER BY files DESC`) : [];
     const refs = has('session_refs') ? q('refs', `SELECT r.ref_type AS refType, COUNT(*) AS count
       FROM main.session_refs r WHERE ${inPeriod(utcTime('r.created_at'))} GROUP BY refType ORDER BY count DESC`) : [];
-    const monthly = q('monthly', `SELECT strftime('%Y-%m', e.lt) AS month, COUNT(*) AS calls,
+    const monthly = q('monthly', `SELECT strftime('%Y-%m', e.lt) AS month, COUNT(*) AS calls, COUNT(e.total_nano_aiu) AS pricedCalls,
         SUM(e.total_nano_aiu) ${CR} AS credits, COUNT(DISTINCT e.session_id) AS sessions,
         COUNT(DISTINCT date(e.lt)) AS activeDays, SUM(e.input_tokens) AS inputTokens, SUM(e.output_tokens) AS outputTokens
       FROM pe e WHERE e.lt IS NOT NULL GROUP BY month ORDER BY month DESC`);
@@ -793,8 +807,9 @@ function detailsSync(dbPath, period, historyPath = '', opts = {}) {
         SUM(v.credits) AS credits,
         COUNT(v.credits) AS requestsWithCost, COUNT(*) - COUNT(v.credits) AS requestsWithoutCost
       FROM vsc v WHERE ${inPeriod('v.created_at')}`);
-    const vscByModel = q('vscode.byModel', `SELECT COALESCE(v.model, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
+    const vscByModel = q('vscode.byModel', `SELECT COALESCE(${label('v.model')}, '(unknown)') AS model, COUNT(*) AS requests, SUM(v.prompt_tokens) AS promptTokens,
         SUM(v.output_tokens) AS outputTokens, AVG(v.multiplier) AS multiplier, SUM(v.multiplier) AS premiumRequests,
+        COUNT(*) - COUNT(v.multiplier) AS missingMultipliers,
         SUM(v.credits) AS credits,
         COUNT(v.credits) AS requestsWithCost, COUNT(*) - COUNT(v.credits) AS requestsWithoutCost
       FROM vsc v WHERE ${inPeriod('v.created_at')} GROUP BY 1 ORDER BY promptTokens DESC`);
@@ -841,6 +856,6 @@ function getDetails(dbPath, period, historyPath = '', opts = {}) {
  */
 
 module.exports = {
-  runQuery, getSummary, getDetails, querySync, summarySync, detailsSync, checkSchema, STORE_SCHEMA, utcTime, untilExpr, sessionId,
+  runQuery, getSummary, getDetails, querySync, summarySync, detailsSync, checkSchema, STORE_SCHEMA, utcTime, untilExpr, sessionId, label,
   computeStatus, toBudget, billingCycle, insights, PERIOD_LABELS, NANO_PER_CREDIT, LIVE_WINDOW_MS,
 };

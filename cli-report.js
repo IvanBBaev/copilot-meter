@@ -9,10 +9,10 @@
  */
 
 const fs = require('fs');
-const { getSummary, computeStatus, billingCycle, runQuery, utcTime, untilExpr, sessionId, NANO_PER_CREDIT } = require('./usage');
+const { getSummary, computeStatus, billingCycle, runQuery, utcTime, untilExpr, sessionId, label, NANO_PER_CREDIT } = require('./usage');
 const { withChat, chatFromConfig } = require('./chat-budget');
 const { budgetPercent } = require('./stats');
-const { num, int, credits, percent, usd } = require('./format');
+const { num, int, credits, percent, usd, periodPercent, incompleteMonth, pricingNote } = require('./format');
 
 /** @typedef {import('./usage').Summary} Summary */
 
@@ -188,7 +188,8 @@ function sqlTime(d) {
  * @property {number} calls
  * @property {number} sessions
  * @property {number | null} credits null when none of the calls has a recorded price.
- * @property {number} share Percent of the period's credits.
+ * @property {number} pricedCalls Calls with a recorded price.
+ * @property {number | null} share Percent of the period's credits; null when some of its calls have no price.
  * @property {string} firstAt
  * @property {string} lastAt
  * @property {string} [summary] Session summary (start of the first prompt), only with --verbose.
@@ -226,8 +227,8 @@ async function periodReport(db, req, budget, now = new Date()) {
 
   /** @type {Record<ReportGroup, string>} */
   const keys = {
-    model: `COALESCE(NULLIF(e.model, ''), '(unknown)')`,
-    effort: `COALESCE(NULLIF(e.reasoning_effort, ''), '(none)')`,
+    model: `COALESCE(${label('e.model')}, '(unknown)')`,
+    effort: `COALESCE(${label('e.reasoning_effort')}, '(none)')`,
     day: `COALESCE(date(${at}, 'localtime'), '(no date)')`,
     session: `COALESCE(${sid}, '(no session)')`,
     repo: `COALESCE(NULLIF(s.repository, ''), ${cwdFallback}'(no repository)')`,
@@ -237,7 +238,7 @@ async function periodReport(db, req, budget, now = new Date()) {
 
   const [rows, totals] = await Promise.all([
     runQuery(db, `SELECT ${keys[req.by]} AS key, COUNT(*) AS calls, COUNT(DISTINCT ${sid}) AS sessions,
-        SUM(e.total_nano_aiu) / ${NANO_PER_CREDIT}.0 AS credits,
+        SUM(e.total_nano_aiu) / ${NANO_PER_CREDIT}.0 AS credits, COUNT(e.total_nano_aiu) AS pricedCalls,
         MIN(${at}) AS firstAt, MAX(${at}) AS lastAt${extra}
       FROM assistant_usage_events e ${req.by === 'repo' || extra ? join : ''} ${where}
       GROUP BY key ORDER BY ${order}`),
@@ -247,6 +248,7 @@ async function periodReport(db, req, budget, now = new Date()) {
   ]);
   const t = totals[0] || {};
   const total = num(t.credits);
+  const complete = num(t.pricedCalls) >= num(t.calls);
   return {
     period: req.period,
     by: req.by,
@@ -261,7 +263,8 @@ async function periodReport(db, req, budget, now = new Date()) {
         calls: num(r.calls),
         sessions: num(r.sessions),
         credits: r.credits == null ? null : num(r.credits),
-        share: total > 0 ? (num(r.credits) / total) * 100 : 0,
+        pricedCalls: num(r.pricedCalls),
+        share: !complete ? null : total > 0 ? (num(r.credits) / total) * 100 : 0,
         firstAt: String(r.firstAt ?? ''),
         lastAt: String(r.lastAt ?? ''),
       };
@@ -345,7 +348,7 @@ function formatPeriodReport(r, budget, verbose) {
   }
   const rows = r.rows.map((row) => {
     const cells = [
-      clip(row.key, 48), usd(row.credits, budget), credits(row.credits), row.credits === null ? '—' : `${Math.round(row.share)}%`, int(row.calls),
+      clip(row.key, 48), `${usd(row.credits, budget)}${pricingNote(row) ? ' (partial)' : ''}`, credits(row.credits), row.share === null ? '—' : `${Math.round(row.share)}%`, int(row.calls),
       session ? shortTime(row.lastAt) : int(row.sessions),
     ];
     if (session && verbose) cells.push(clip(row.summary || '', 60));
@@ -357,7 +360,7 @@ function formatPeriodReport(r, budget, verbose) {
   let total = `Total ${usd(t.credits, budget)} · ${credits(t.credits)} credits · ${int(t.calls)} calls · ${int(t.sessions)} sessions`;
   if (t.pricedCalls < t.calls) total += ` · ${int(t.calls - t.pricedCalls)} calls without a recorded cost`;
   if (r.period === 'month' && !r.since && budget.monthlyBudget > 0) {
-    total += ` · ${percent(budgetPercent(num(t.credits), budget.monthlyBudget))}% of the ${credits(budget.monthlyBudget)}-credit monthly budget`;
+    total += ` · ${t.credits === null ? '—' : `${t.pricedCalls < t.calls ? 'at least ' : ''}${percent(budgetPercent(num(t.credits), budget.monthlyBudget))}%`} of the ${credits(budget.monthlyBudget)}-credit monthly budget`;
   }
   out.push(total);
   return out.join('\n');
@@ -373,12 +376,20 @@ function formatSummary(summary, budget, now = new Date()) {
   const chat = /** @type {any} */ (summary);
   const status = computeStatus(summary, budget, now);
   const u = (/** @type {number} */ c) => usd(c, budget).padStart(12);
+  /** @param {string} title @param {'hour' | 'day' | 'week' | 'month'} period @param {string} note */
+  const line = (title, period, note) => {
+    const coverage = summary.pricing?.[period];
+    const text = coverage === 'unknown' ? 'no recorded prices' : `${credits(num(summary[`${period}Credits`]))}${note}${coverage === 'partial' ? ' (partial)' : ''}`;
+    return `${title.padEnd(12)}${(coverage === 'unknown' ? '—' : usd(summary[`${period}Credits`], budget)).padStart(12)}  ${text}`;
+  };
   const lines = [
-    `Last hour   ${u(summary.hourCredits)}  ${credits(summary.hourCredits)} credits`,
-    `Today       ${u(summary.dayCredits)}  ${credits(summary.dayCredits)} credits · ${percent(status.dayPct)}% of the ${credits(status.dayBudget)}-credit daily budget`,
-    `Last 7 days ${u(summary.weekCredits)}  ${credits(summary.weekCredits)} credits`,
-    `This month  ${u(summary.monthCredits)}  ${credits(summary.monthCredits)} / ${credits(budget.monthlyBudget)} credits · ${percent(status.monthPct)}%`,
-    status.forecastInsufficientData
+    line('Last hour', 'hour', ' credits'),
+    line('Today', 'day', ` credits · ${periodPercent(summary, 'day', status.dayPct)} of the ${credits(status.dayBudget)}-credit daily budget`),
+    line('Last 7 days', 'week', ' credits'),
+    line('This month', 'month', ` / ${credits(budget.monthlyBudget)} credits · ${periodPercent(summary, 'month', status.monthPct)}`),
+    incompleteMonth(summary)
+      ? `Forecast    ${'—'.padStart(12)}  some calls of this month have no recorded price`
+      : status.forecastInsufficientData
       ? `Forecast    ${'-'.padStart(12)}  not enough data yet`
       : `Forecast    ${u(status.forecastCredits)}  at the current pace, range ${usd(status.forecastLowCredits, budget)} to ${usd(status.forecastHighCredits, budget)}`,
   ];
@@ -387,7 +398,7 @@ function formatSummary(summary, budget, now = new Date()) {
   }
   const last = summary.lastSession;
   if (last) {
-    lines.push(`Last session ${usd(last.credits, budget).padStart(11)}  ${int(last.calls)} calls · ${clip(String(last.model || '?'), 60)} · effort ${clip(String(last.effort || '-'), 20)} · ${new Date(last.lastAt).toLocaleString()}`);
+    lines.push(`Last session ${usd(last.credits, budget).padStart(11)}  ${int(last.calls)} calls${pricingNote(last)} · ${clip(String(last.model || '?'), 60)} · effort ${clip(String(last.effort || '-'), 20)} · ${new Date(last.lastAt).toLocaleString()}`);
   }
   return lines.join('\n');
 }
@@ -486,7 +497,8 @@ async function runReport(args, ctx) {
 
   const summary = await budgetSummary(ctx.db, values, budget);
   if (json) {
-    const status = computeStatus(summary, budget);
+    const st = computeStatus(summary, budget);
+    const status = incompleteMonth(summary) ? { ...st, forecastCredits: null, forecastLowCredits: null, forecastHighCredits: null } : st;
     out(JSON.stringify({ budget, summary: request.verbose ? summary : redactSummary(summary), status }, null, 2));
   } else {
     out(formatSummary(summary, budget));

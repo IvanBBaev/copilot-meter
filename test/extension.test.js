@@ -729,6 +729,18 @@ test('extension wiring', async (t) => {
     await setSettings({ dbPath: '' });
   });
 
+  await t.test('figures of the old source are cleared while the new one is being read', async () => {
+    const release = hold('getSummary');
+    const pending = setSettings({ importHistory: false });
+    await tick();
+    assert.equal(item().text, '$(sync~spin)');
+    release();
+    await pending;
+    await tick();
+    assert.notEqual(item().text, '$(sync~spin)');
+    await setSettings({ importHistory: true });
+  });
+
   await t.test('only the latest period is shown, and periods clicked past are not even read', async () => {
     await commands['copilotMeter.showDetails']();
     const release = hold('getDetails');

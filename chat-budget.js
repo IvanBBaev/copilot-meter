@@ -27,8 +27,12 @@ function withChat(summary) {
   const s = /** @type {Record<string, any>} */ (summary);
   const chat = (/** @type {string} */ k) => Math.max(0, num(s[k]));
   const [m, w, d, h] = ['chatMonthCredits', 'chatWeekCredits', 'chatDayCredits', 'chatHourCredits'].map(chat);
+  // A recorded chat cost makes a period with only unpriced CLI calls partly known.
+  const pricing = summary.pricing && { ...summary.pricing };
+  if (pricing) for (const [period, c] of /** @type {const} */ ([['month', m], ['week', w], ['day', d], ['hour', h]])) if (c > 0 && pricing[period] === 'unknown') pricing[period] = 'partial';
   return {
     ...summary,
+    ...(pricing ? { pricing } : {}),
     monthCredits: num(summary.monthCredits) + m, weekCredits: num(summary.weekCredits) + w,
     dayCredits: num(summary.dayCredits) + d, hourCredits: num(summary.hourCredits) + h,
     chatMonthCredits: m, chatWeekCredits: w, chatDayCredits: d, chatHourCredits: h,

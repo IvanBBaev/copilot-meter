@@ -133,6 +133,8 @@ function uninstallHook() {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
+  // Before anything runs: asking how a command works must not install or remove the hook.
+  if (['install-hook', 'uninstall-hook', 'hook-status', 'report', 'doctor', 'watch'].includes(cmd) && (rest.includes('--help') || rest.includes('-h'))) return help();
   switch (cmd) {
     case 'install-hook':
       installHook(rest);

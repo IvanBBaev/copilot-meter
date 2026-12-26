@@ -46,3 +46,11 @@ test('the CLI counts chat by the rules of the hook', () => {
   assert.deepEqual(chatFromConfig(v, new Date(2027, 0, 1), 15), { month: 40, day: 0 });
   assert.deepEqual(chatFromConfig({}, NOW, 1), { month: 0, day: 0 });
 });
+
+test('a recorded chat cost makes a period without CLI prices partly known', () => {
+  const base = { monthCredits: 0, weekCredits: 0, dayCredits: 0, hourCredits: 0, monthCalls: 1, dayCalls: 1, lastSession: null };
+  const pricing = /** @type {const} */ ({ month: 'unknown', week: 'complete', day: 'unknown', hour: 'unknown' });
+  const s = withChat(/** @type {any} */ ({ ...base, pricing, chatMonthCredits: 5, chatWeekCredits: 5 }));
+  assert.deepEqual(s.pricing, { month: 'partial', week: 'complete', day: 'unknown', hour: 'unknown' });
+  assert.equal(pricing.month, 'unknown', 'the input is not changed');
+});
