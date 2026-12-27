@@ -24,6 +24,16 @@ test('6.5: CSV fields are quoted per RFC 4180 and formulas are defused', () => {
   assert.equal(ex.toCsv([{ key: 'a', header: 'A' }, { key: 'b', header: 'B, b' }], [{ a: 1, b: 'x' }, { a: 2 }]), 'A,"B, b"\r\n1,x\r\n2,\r\n');
 });
 
+test('CSV protects formula prefixes after whitespace without trimming the original field', () => {
+  for (const text of ['  =1', ' +2', '\uFEFF-3', '\u00A0@name']) {
+    assert.equal(ex.csvCell(text), "'" + text);
+  }
+  assert.equal(ex.csvCell('\n=1'), "\"'\n=1\"");
+  assert.equal(ex.csvCell('  release-1'), '  release-1');
+  assert.equal(ex.csvCell(''), '');
+  assert.equal(ex.csvCell(-2), '-2');
+});
+
 test('6.5: the per-call CSV adds the dollar amount and has no text columns beyond model, repo and branch', () => {
   const csv = ex.callsCsv([{ createdAt: '2026-12-22T10:00:00.000Z', sessionId: 's1', model: 'gpt', credits: 12.5, repo: 'org/repo' }], cfg);
   const [head, row] = csv.split('\r\n');

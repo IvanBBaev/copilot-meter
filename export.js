@@ -109,7 +109,8 @@ function csvCell(v) {
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '';
   if (typeof v === 'boolean') return v ? 'true' : 'false';
   let s = String(v);
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  // Some importers discard leading whitespace before interpreting a formula.
+  if (/^[\t\r\n]/.test(s) || /^[=+\-@]/.test(s.trimStart())) s = `'${s}`;
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
