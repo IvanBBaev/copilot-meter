@@ -270,6 +270,19 @@ test('downsample keeps the peak of each stretch', () => {
   assert.equal(a.downsample(pts, 20).length, 10);
 });
 
+test('session picker and drill-down keep complete Unicode characters at their limits', async () => {
+  const cfg = { usdPerCredit: 0.01, hidePrompts: false };
+  const prefix = 'a'.repeat(79) + '😀';
+  const summary = prefix + 'b'.repeat(79) + '🚀';
+  const items = sv.sessionPickItems({ recent: [{ id: S1, summary }], top: [] }, cfg, -1);
+  assert.equal(items[1].label, prefix);
+  const drill = await a.getSessionDrill(fx.db, S1, { copilotDir: fx.dir });
+  const session = { ...drill.session, summary: summary + 'extra' };
+  const html = sv.sessionHtml({ cfg, drill: { ...drill, session } }, 'N');
+  assert.ok(html.includes(summary));
+  assert.ok(!html.includes(summary + 'extra'));
+});
+
 test('session view: escaped, CSP with nonces, no inline styles, hidePrompts', async () => {
   const drill = await a.getSessionDrill(fx.db, S1, { copilotDir: fx.dir });
   const cfg = { usdPerCredit: 0.01, hidePrompts: false };

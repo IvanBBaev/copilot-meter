@@ -20,7 +20,7 @@ const path = require('path');
 const usage = require('./usage');
 const { budgetPercent } = require('./stats');
 const { withChat } = require('./chat-budget');
-const { num, usd, groupUsd, incompleteMonth, credits, percent, escapeMd } = require('./format');
+const { num, usd, groupUsd, incompleteMonth, credits, percent, escapeMd, firstCodePoints } = require('./format');
 const { PRODUCT } = require('./alerts');
 
 const DAY_MS = 86400000;
@@ -171,15 +171,7 @@ function hideHomes(v) {
  * @param {number} limit
  */
 function excerpt(value, limit) {
-  const text = hideHomes(value);
-  let end = 0;
-  let count = 0;
-  for (const ch of text) {
-    if (count === limit) break;
-    end += ch.length;
-    count++;
-  }
-  return text.slice(0, end);
+  return firstCodePoints(hideHomes(value), limit);
 }
 
 /**

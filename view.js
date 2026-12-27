@@ -10,7 +10,7 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { num, int, dec1, credits, percent, usd, periodUsd, periodPercent, incompleteMonth, fullyPriced, pricingNote, groupUsd, tokens, duration, escapeHtml, localTime, untilTime } = require('./format');
+const { num, int, dec1, credits, percent, usd, periodUsd, periodPercent, incompleteMonth, fullyPriced, pricingNote, groupUsd, tokens, duration, firstCodePoints, escapeHtml, localTime, untilTime } = require('./format');
 const { insights, billingCycle, PERIOD_LABELS } = require('./usage');
 const { budgetPercent } = require('./stats');
 const { rowsWithChat } = require('./chat-budget');
@@ -533,7 +533,7 @@ function liveHtml(m) {
   const l = summary.lastSession;
   const e = escapeHtml;
   const ctxWarn = num(cfg.warnContextTokens) > 0 && num(l.contextTokens) >= num(cfg.warnContextTokens);
-  const what = cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : e(String(l.summary || '').slice(0, 160));
+  const what = cfg.hidePrompts ? '<span class="muted">(hidden)</span>' : e(firstCodePoints(String(l.summary || ''), 160));
   const facts = [
     `${int(l.calls)} model calls${pricingNote(l)}`,
     l.model ? e(l.model) : '',
@@ -730,7 +730,7 @@ function dataHtml(m) {
       ['Models', table(['Model', '#Calls', '#Avg user multiplier', '#Input', '#Cache read', '#Output', '#Avg latency', '#Cost', '#Share', ''],
         d.byModel.map((r) => `<tr>${pick(r.model, 'model')}<td class="n">${int(r.calls)}</td><td class="n">${mult(r)}</td><td class="n">${tokens(r.inputTokens)}</td><td class="n">${tokens(r.cacheReadTokens)}</td><td class="n">${tokens(r.outputTokens)}</td><td class="n">${duration(r.avgDurationMs)}</td><td class="n">${e(groupUsd(r, cfg))}</td><td class="n">${share(r.credits)}</td>${bar(r.credits, maxOf(d.byModel), groupUsd(r, cfg))}</tr>`), 'model')],
       ['Most expensive sessions', table(['Session', 'Folder', '#Prompts', '#Calls', '#Files', '#Max context', 'Effort', '#Cost', 'Last call'],
-        d.topSessions.map((r) => `<tr><td class="wrap" title="${e(r.id)}">${hidden ? '<span class="muted">(hidden)</span>' : e(String(r.summary || r.id || '').slice(0, 110))}</td><td>${e(path.basename(String(r.cwd || '')))}</td><td class="n">${int(r.prompts)}</td><td class="n">${int(r.calls)}</td><td class="n">${int(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${e(r.effort || '—')}</td><td class="n">${e(groupUsd(r, cfg))}</td><td>${e(localTime(r.lastAt))}</td></tr>`), 'session')],
+        d.topSessions.map((r) => `<tr><td class="wrap" title="${e(r.id)}">${hidden ? '<span class="muted">(hidden)</span>' : e(firstCodePoints(String(r.summary || r.id || ''), 110))}</td><td>${e(path.basename(String(r.cwd || '')))}</td><td class="n">${int(r.prompts)}</td><td class="n">${int(r.calls)}</td><td class="n">${int(r.files)}</td><td class="n">${tokens(r.maxContext)}</td><td>${e(r.effort || '—')}</td><td class="n">${e(groupUsd(r, cfg))}</td><td>${e(localTime(r.lastAt))}</td></tr>`), 'session')],
       ['Most expensive prompts', table(['Prompt', 'Folder', '#Calls', 'Ran for', '#Cost'],
         d.topPrompts.map((r) => `<tr><td class="wrap" title="${e(`${r.sid} · turn ${int(r.turn)}`)}">${hidden ? `<span class="muted">(hidden · turn ${int(r.turn)})</span>` : e(r.prompt || `(turn ${int(r.turn)})`)}</td><td>${e(path.basename(String(r.cwd || '')))}</td><td class="n">${int(r.calls)}</td><td>${duration(Date.parse(String(r.lastAt)) - Date.parse(String(r.firstAt)))}</td><td class="n">${e(groupUsd(r, cfg))}</td></tr>`), 'prompt')],
     ];

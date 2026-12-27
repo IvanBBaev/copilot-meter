@@ -18,7 +18,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { num, int, dec1, credits, usd, tokens, duration, escapeHtml, localTime } = require('./format');
+const { num, int, dec1, credits, usd, tokens, duration, firstCodePoints, escapeHtml, localTime } = require('./format');
 const analytics = require('./analytics');
 
 const e = escapeHtml;
@@ -109,7 +109,7 @@ function bodyHtml(m) {
   /** @param {string|null} agentId */
   const who = (agentId) => (agentId ? (names.get(agentId) || `sub-agent ${agentId.slice(0, 8)}`) : 'main agent');
 
-  const title = hidden ? '(hidden)' : String(s.summary || '').slice(0, 160) || '(no summary)';
+  const title = hidden ? '(hidden)' : firstCodePoints(String(s.summary || ''), 160) || '(no summary)';
   const where = [path.basename(String(s.cwd || '')), s.branch ? String(s.branch) : ''].filter(Boolean).join(' · ');
   const head = `<h1>${e(title)}</h1>
     <div class="muted">Session <code>${e(s.id)}</code>${where ? ` · ${e(where)}` : ''}${s.firstAt ? ` · ${e(localTime(s.firstAt))} – ${e(localTime(s.lastAt))}` : ''}</div>
@@ -263,7 +263,7 @@ function sessionHtml(m, nonce = crypto.randomBytes(16).toString('base64')) {
 function sessionPickItems(list, cfg, separatorKind) {
   /** @param {Record<string, any>} s */
   const item = (s) => ({
-    label: cfg.hidePrompts ? `Session ${String(s.id).slice(0, 8)}` : (String(s.summary || '').slice(0, 80) || `Session ${String(s.id).slice(0, 8)}`),
+    label: cfg.hidePrompts ? `Session ${String(s.id).slice(0, 8)}` : (firstCodePoints(String(s.summary || ''), 80) || `Session ${String(s.id).slice(0, 8)}`),
     description: `${usd(s.credits, cfg)} · ${int(s.calls)} calls`,
     detail: `${localTime(s.lastAt)}${s.cwd ? ` · ${path.basename(String(s.cwd))}` : ''} · ${s.id}`,
     sessionId: String(s.id),

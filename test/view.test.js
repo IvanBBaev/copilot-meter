@@ -161,6 +161,19 @@ function plainDetails(period = 'month') {
 }
 const liveSummary = { ...summary, lastSession: { id: 's', lastAt: new Date(NOW - 30000).toISOString(), summary: `LIVE${EVIL}`, cwd: '/r/proj', credits: 42, calls: 7, effort: 'max', model: 'm1', contextTokens: 500000 } };
 
+test('live and top session summaries keep whole characters at the display limit', () => {
+  const live = 'a'.repeat(159) + '😀';
+  const top = 'b'.repeat(109) + '🚀';
+  const details = plainDetails();
+  details.topSessions[0].summary = top + 'extra';
+  const summary = { ...liveSummary, lastSession: { ...liveSummary.lastSession, summary: live + 'extra' } };
+  const html = markup(view.detailsHtml(/** @type {any} */ (model({ summary, details })), 'n'));
+  for (const prefix of [live, top]) {
+    assert.ok(html.includes(prefix));
+    assert.ok(!html.includes(prefix + 'extra'));
+  }
+});
+
 test('4.3: live session, budget, period, insights, charts, breakdowns, then settings', () => {
   const html = markup(view.detailsHtml(/** @type {any} */ (model({ summary: liveSummary, details: plainDetails() })), 'n'));
   const order = ['Live Copilot CLI session', 'class="budget"', 'role="toolbar"', 'Spend over time', '>Breakdown<', 'Most expensive sessions', 'id="more-metrics"', '<details id="settings">'];

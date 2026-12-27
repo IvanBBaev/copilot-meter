@@ -179,5 +179,22 @@ function plainText(s, max) {
   return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\]\(/g, '] (').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
+/**
+ * A bounded prefix that keeps surrogate pairs intact.
+ * @param {string} text
+ * @param {number} limit
+ */
+function firstCodePoints(text, limit) {
+  if (text.length <= limit) return text;
+  let end = 0;
+  let count = 0;
+  for (const ch of text) {
+    if (count === limit) break;
+    end += ch.length;
+    count++;
+  }
+  return text.slice(0, end);
+}
+
 module.exports = {
-  plainText, num, int, dec1, credits, percent, usd, periodUsd, periodPercent, incompleteMonth, fullyPriced, pricingNote, groupUsd, tokens, duration, escapeHtml, escapeMd, localTime, untilTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };
+  firstCodePoints, plainText, num, int, dec1, credits, percent, usd, periodUsd, periodPercent, incompleteMonth, fullyPriced, pricingNote, groupUsd, tokens, duration, escapeHtml, escapeMd, localTime, untilTime, highestLevel, MONTH_LEVELS, DAY_LEVELS };
