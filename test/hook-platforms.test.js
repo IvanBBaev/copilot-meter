@@ -248,3 +248,27 @@ test('WIN-19: on Windows the folder of an unmapped sub-agent matches in any case
     assert.equal(d?.permissionDecision === 'deny', denied, `${platform} ${cwd}`);
   }
 });
+
+test('Windows: a folder name that is not ASCII reaches the hook whole through the registered PowerShell command', { skip: process.platform !== 'win32' }, () => {
+  const h = hookHome({ platform: 'win32', format: 'shell' });
+  const cwd = 'C:\\work\\Проект — ü 日本';
+  h.addSession(SESSION, cwd);
+  h.addUsage(SESSION, 500);
+  h.config({ HARD_STOP: 1, HARD_STOP_SESSION: 100, HARD_STOP_ASK: 0 });
+  const command = h.registration.hooks.preToolUse[0].powershell;
+  // Copilot CLI starts the first one, the Local agent of VS Code the second.
+  for (const [shell, flags] of /** @type {[string, string[]][]} */ ([
+    ['pwsh.exe', ['-NoProfile', '-NonInteractive']],
+    [path.join(String(process.env.SystemRoot), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo']],
+  ])) {
+    for (const windowsHide of [false, true]) {
+      h.expireCache();
+      // PowerShell runs a .cmd file only with PATHEXT set: the whole environment, as Copilot CLI passes it.
+      const env = /** @type {Record<string, string>} */ ({ ...process.env, ...h.env() });
+      assertScratch(h.home, h.hookDir, env);
+      const r = spawnSync(shell, [...flags, '-Command', command], { input: JSON.stringify({ sessionId: `agent-unmapped-${windowsHide}`, cwd }), env, encoding: 'utf8', timeout: 60000, windowsHide });
+      // The session is found by its folder only when the name arrives undamaged.
+      assert.equal(decision(String(r.stdout).trim())?.permissionDecision, 'deny', `${shell} hidden ${windowsHide}: ${r.stdout}${r.stderr}`);
+    }
+  }
+});

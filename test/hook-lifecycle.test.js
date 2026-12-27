@@ -383,11 +383,11 @@ test('WIN-2: the cmd.exe command line holds no character cmd.exe would act on, f
 test('Windows: the PowerShell command runs the launcher, and pipes a runtime it starts directly', () => {
   assert.equal(
     winEntry("C:\\Users\\Ann O'Neil\\hooks", undefined, 'shell').powershell,
-    "$env:TOKEN_ALERT_RUNTIME = 'C:\\Users\\Ann O''Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'; $env:ELECTRON_RUN_AS_NODE = '1'; $input | & 'C:\\Users\\Ann O''Neil\\hooks\\token-alert.cmd' preToolUse; exit 0",
+    "$env:TOKEN_ALERT_RUNTIME = 'C:\\Users\\Ann O''Neil\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'; $env:ELECTRON_RUN_AS_NODE = '1'; & 'C:\\Users\\Ann O''Neil\\hooks\\token-alert.cmd' preToolUse; exit 0",
   );
   assert.equal(
     winEntry('C:\\R&D', { path: 'C:\\Code.exe', kind: 'electron' }, 'shell').powershell,
-    "$env:ELECTRON_RUN_AS_NODE = '1'; $input | & 'C:\\Code.exe' 'C:\\R&D\\token-alert.js' preToolUse | Write-Output; exit 0",
+    "$env:ELECTRON_RUN_AS_NODE = '1'; & 'C:\\Code.exe' 'C:\\R&D\\token-alert.js' preToolUse | Write-Output; exit 0",
   );
 });
 
@@ -405,10 +405,10 @@ test('Windows: paths in the PowerShell command are single-quoted words, whatever
     });
     if (/\.cmd/.test(command)) {
       assert.deepEqual(words, [runtime, `${hookDir}\\token-alert.cmd`], user);
-      assert.equal(rest, '$env:TOKEN_ALERT_RUNTIME = WORD; $input | & WORD preToolUse; exit 0', user);
+      assert.equal(rest, '$env:TOKEN_ALERT_RUNTIME = WORD; & WORD preToolUse; exit 0', user);
     } else {
       assert.deepEqual(words, [runtime, `${hookDir}\\token-alert.js`], user);
-      assert.equal(rest, '$input | & WORD WORD preToolUse | Write-Output; exit 0', user);
+      assert.equal(rest, '& WORD WORD preToolUse | Write-Output; exit 0', user);
     }
   }
 });

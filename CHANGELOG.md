@@ -11,6 +11,9 @@ dates are those of the first commit.
 
 - For up to ten seconds after the hook was installed from VS Code, a reached hard stop was refused with
   "VS Code is not open" instead of being asked about.
+- Windows: folder names and prompts that are not plain English letters reached the hook damaged. The
+  hard-stop dialog showed the folder as garbage, and a session that is looked up by its folder was not
+  found. **Install the hook again** to get the fix; the extension offers it when hard stops are on.
 
 ## [0.5.2] - 2026-12-26
 
