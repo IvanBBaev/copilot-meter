@@ -59,13 +59,15 @@ function writeWhole(file, text, exclusive) {
  * Tells the hook that a VS Code window can answer. Does nothing when the hook is not installed.
  * @param {string} stateDir
  * @param {number} now Epoch ms.
+ * @returns {boolean} Whether it was written.
  */
 function heartbeat(stateDir, now) {
   const hookDir = path.dirname(stateDir);
   // After a removal the folder stays for a while; it must not fill up again.
-  if (!fs.existsSync(hookDir) || hookRemoved(path.dirname(path.dirname(hookDir)))) return;
+  if (!fs.existsSync(hookDir) || hookRemoved(path.dirname(path.dirname(hookDir)))) return false;
   fs.mkdirSync(stateDir, { recursive: true });
   writeWhole(path.join(stateDir, 'vscode-alive'), `${Math.floor(now / 1000)}\n`, false);
+  return true;
 }
 
 /**
@@ -188,8 +190,9 @@ class AskWatcher {
    */
   poll(o) {
     if (Math.abs(o.now - this.lastBeat) >= HEARTBEAT_MS) {
-      heartbeat(o.stateDir, o.now);
-      this.lastBeat = o.now;
+      // Without a hook nothing is written, and the next poll tries again: a hook installed a moment
+      // later would otherwise take VS Code for closed and refuse without asking.
+      if (heartbeat(o.stateDir, o.now)) this.lastBeat = o.now;
     }
     const lease = (/** @type {string} */ id) => path.join(o.alertDir, `ask-${id}`);
     const open = openAsks(o.stateDir, o.now);

@@ -7,6 +7,11 @@ dates are those of the first commit.
 
 ## [Unreleased]
 
+### Fixed
+
+- For up to ten seconds after the hook was installed from VS Code, a reached hard stop was refused with
+  "VS Code is not open" instead of being asked about.
+
 ## [0.5.2] - 2026-12-26
 
 The same extension and command line as 0.5.1; only the release process changed. First version on npm.

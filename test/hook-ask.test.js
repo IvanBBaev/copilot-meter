@@ -100,6 +100,17 @@ test('heartbeat: every ten seconds, and only next to an installed hook', () => {
   assert.equal(fs.existsSync(path.dirname(none)), false);
 });
 
+test('heartbeat: written by the first poll after the hook is installed, not ten seconds later', () => {
+  const s = setup();
+  const stateDir = path.join(s.dir, 'later', 'state');
+  const w = new ask.AskWatcher();
+  const o = { stateDir, alertDir: s.alertDir, focused: true };
+  w.poll({ ...o, now: NOW });
+  fs.mkdirSync(path.dirname(stateDir));
+  w.poll({ ...o, now: NOW + ask.POLL_MS });
+  assert.equal(fs.readFileSync(path.join(stateDir, 'vscode-alive'), 'utf8').trim(), String(SEC + ask.POLL_MS / 1000));
+});
+
 test('the dialog has the reason, the amounts and what continuing means in paragraphs of their own', () => {
   const base = { id: ID, at: SEC, expires: SEC + 60, both: false };
   const day = ask.dialogOf({ ...base, text: "Today's usage is 550 AI credits ($5.50). Limit: 200 ($2.00). Session $1.00 · today $5.50 · month $5.50.", allow: 'Allow $20.00 more today' });
