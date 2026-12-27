@@ -181,8 +181,16 @@ function excerpt(value, limit) {
  * @param {unknown} v
  */
 function folderName(v) {
-  const s = String(v ?? '');
-  if (!/^(?:[/\\~]|[A-Za-z]:[/\\]|[A-Za-z][\w+.-]*:\/\/)/.test(s)) return s;
+  let s = String(v ?? '');
+  if (/^(?:[A-Za-z][\w+.-]*:\/\/|file:\/)/i.test(s)) {
+    // Only the path identifies the folder. Remote authorities and view state are private.
+    try {
+      s = decodeURIComponent(new URL(s).pathname);
+    } catch {
+      return '';
+    }
+    if (!s || s === '/') return '';
+  } else if (!/^(?:[/\\~]|[A-Za-z]:[/\\])/.test(s)) return s;
   const parts = s.split(/[/\\]+/).filter(Boolean);
   if (s === os.homedir() || /^(?:users|home)$/i.test(parts[parts.length - 2] || '')) return '~';
   return parts.pop() || s;

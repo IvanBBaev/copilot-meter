@@ -212,6 +212,23 @@ test('6.5: the export command writes the chosen format to the chosen file', asyn
   assert.ok(!vs3.shown.some((s) => s.info || s.error));
 });
 
+test('workspace URIs export only the folder, without authority, query or fragment', () => {
+  const remote = 'vscode-remote://ssh-remote+box/home/person/project?view=/private/state#fragment';
+  assert.equal(ex.folderName(remote), 'project');
+  assert.equal(ex.folderName('file:///Users/person/My%20Repo?ref=test'), 'My Repo');
+  assert.equal(ex.folderName('file:///%55sers/person#view'), '~');
+  assert.equal(ex.folderName('vscode-remote://ssh-remote+box/'), '');
+  assert.equal(ex.folderName('https://example.test?view=local'), '');
+  assert.equal(ex.folderName('file:///home/person/%zz'), '');
+  assert.equal(ex.folderName('/work/notes#1'), 'notes#1');
+  const input = { byRepo: [{ repo: remote }], topSessions: [{ cwd: remote, workspace: remote }] };
+  assert.deepEqual(ex.sanitizeDetails(input, false), {
+    byRepo: [{ repo: 'project' }],
+    topSessions: [{ cwd: 'project', workspace: 'project' }],
+  });
+  assert.equal(input.byRepo[0].repo, remote);
+});
+
 test('P4-10: exports hold folder names, never paths or the user name', () => {
   assert.equal(ex.folderName('/Users/jane.doe/secret-client'), 'secret-client');
   assert.equal(ex.folderName('/Users/jane.doe'), '~');
