@@ -62,8 +62,9 @@ extension, for the daily and monthly limits, after each history import.
 
 ## Requirements
 
-- **macOS, Windows or Linux.** The automated tests run on all three, but by hand it has been used
-  only on macOS: on Windows and Linux please
+- **macOS, Windows or Linux.** The automated tests run on all three. In daily use it has been only on
+  macOS. On Windows the extension, the command line and the hook were tried in a real VS Code with
+  made-up usage data, not yet with a Copilot CLI session. On Windows and Linux please
   [report](https://github.com/IvanBBaev/copilot-meter/issues) what you find.
 - **GitHub Copilot CLI** or Copilot Chat in VS Code. Copilot CLI and "Copilot" sessions write their usage to
   `~/.copilot` (on Windows `%USERPROFILE%\.copilot`), or to `$COPILOT_HOME`.
