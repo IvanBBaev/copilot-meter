@@ -408,7 +408,7 @@ test('Windows: paths in the PowerShell command are single-quoted words, whatever
       assert.equal(rest, '$env:TOKEN_ALERT_RUNTIME = WORD; & WORD preToolUse; exit 0', user);
     } else {
       assert.deepEqual(words, [runtime, `${hookDir}\\token-alert.js`], user);
-      assert.equal(rest, '& WORD WORD preToolUse | Write-Output; exit 0', user);
+      assert.equal(rest, '& WORD WORD preToolUse; exit 0', user);
     }
   }
 });

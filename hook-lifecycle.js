@@ -518,9 +518,10 @@ function buildRegistration(o) {
     // The program inherits stdin. Passed on with "$input |", the UTF-8 payload is decoded in the
     // console's code page first, which breaks every folder name and prompt that is not ASCII; only
     // using $input makes PowerShell read stdin at all. PowerShell does not wait for a GUI program
-    // (Code.exe) unless its output is piped; cmd.exe does. exit 0: a failure to start anything
-    // must not deny the tool call.
-    const powershell = `${psEnv}& ${launch ? `${psQuote(launcher)} ${event}` : `${psQuote(rt.path)} ${psQuote(script)} ${event} | Write-Output`}; exit 0`;
+    // (Code.exe) unless its output is piped; cmd.exe does. Only then is it piped: PowerShell waits for
+    // the end of the pipe, which a popup the hook leaves behind holds open until it is closed.
+    // exit 0: a failure to start anything must not deny the tool call.
+    const powershell = `${psEnv}& ${launch ? `${psQuote(launcher)} ${event}` : `${psQuote(rt.path)} ${psQuote(script)} ${event}${electron ? ' | Write-Output' : ''}`}; exit 0`;
     /** @type {Record<string, unknown>} */
     let entry;
     if (o.format !== 'exec') {

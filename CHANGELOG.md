@@ -14,6 +14,9 @@ dates are those of the first commit.
 - Windows: folder names and prompts that are not plain English letters reached the hook damaged. The
   hard-stop dialog showed the folder as garbage, and a session that is looked up by its folder was not
   found. **Install the hook again** to get the fix; the extension offers it when hard stops are on.
+- Windows: with `hookPopups` on and a home folder whose path has `%` or `^` in it (or `&` and no space),
+  Copilot CLI waited for the hook until the popup was closed. This is fixed for a hook that runs on
+  Node.js, not yet for one that runs on VS Code.
 
 ## [0.5.2] - 2026-12-26
 
